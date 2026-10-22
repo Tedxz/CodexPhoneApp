@@ -224,7 +224,7 @@ class FakeBrowserSocket extends EventEmitter {
   close(code?: number) {
     this.closedCode = code;
     this.readyState = WebSocket.CLOSED;
-    this.emit('close');
+    this.emit('close', code ?? 1006);
   }
   terminate() {
     this.close();
@@ -233,6 +233,128 @@ class FakeBrowserSocket extends EventEmitter {
     this.emit('pong');
   }
 }
+
+test('diagnostics authenticate, remain available offline and omit request and backend secrets', async () => {
+  const f = await fixture();
+  try {
+    for (const path of ['/api/v1/diagnostics', '/api/v1/targets/local/diagnostics'])
+      assert.equal((await f.request(path)).status, 401);
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'secret-phone')!;
+    const cookie = 'codex_phone=' + paired.token;
+    const snapshot = await f.request('/api/v1/threads/secret-thread?cursor=secret-cursor', {
+      cookie,
+    });
+    f.codex.connection = {
+      connected: false,
+      sharedBackend: true,
+      message: 'secret-backend /private/path 100.99.1.1',
+    };
+    f.codex.emit('event', { type: 'connection', connection: f.codex.connection });
+    assert.equal((await f.request('/api/v1/models', { cookie })).status, 503);
+    const response = await f.request('/api/v1/diagnostics', { cookie });
+    assert.equal(response.status, 200);
+    const report = response.json();
+    assert.equal(report.version, 1);
+    assert.equal(report.client, 'gateway');
+    const request = report.events.find((event: any) => event.operation === 'snapshot');
+    assert.equal(request.layer, 'http');
+    assert.equal(request.status, 200);
+    assert.equal(request.bytes, Buffer.byteLength(snapshot.data));
+    assert.ok(request.durationMs >= 0);
+    assert.ok(
+      report.events.some((event: any) => event.operation === 'models' && event.status === 503),
+    );
+    assert.ok(
+      report.events.some(
+        (event: any) => event.layer === 'backend' && event.outcome === 'unavailable',
+      ),
+    );
+    for (const secret of [
+      'secret-',
+      '/private/',
+      '100.99.',
+      paired.token,
+      paired.device.id,
+      'phone.example',
+    ])
+      assert.equal(response.data.includes(secret), false, secret);
+    assert.equal((await f.request('/api/v1/targets/local/diagnostics', { cookie })).status, 200);
+    f.gateway.auth.revoke(paired.device.id);
+    assert.equal((await f.request('/api/v1/diagnostics', { cookie })).status, 401);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('diagnostics record websocket reply sizes, errors, close codes and backpressure per device', async () => {
+  const f = await fixture();
+  try {
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+    const other = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Other')!;
+    const cookie = 'codex_phone=' + paired.token;
+    const ws = connectBrowser(f, cookie);
+    ws.emit(
+      'message',
+      Buffer.from(
+        JSON.stringify({
+          id: 'private-request-id',
+          method: 'thread.subscribe',
+          params: { threadId: 'private-thread-id' },
+        }),
+      ),
+    );
+    await delay(5);
+    const reply = ws.sent.find((message) => message.id === 'private-request-id')!;
+    ws.emit('error', new Error('secret-socket-error'));
+    ws.bufferedAmount = 3 * 1024 * 1024;
+    f.codex.emit('event', { type: 'thread.changed', threadId: 'private-thread-id' });
+    assert.equal(ws.closedCode, 1013);
+    const report = await f.request('/api/v1/diagnostics', { cookie });
+    const events = report.json().events;
+    const rpc = events.find((event: any) => event.action === 'reply');
+    assert.equal(rpc.operation, 'thread.subscribe');
+    assert.equal(rpc.outcome, 'success');
+    assert.equal(rpc.bytes, Buffer.byteLength(JSON.stringify(reply)));
+    assert.ok(rpc.durationMs >= 0);
+    for (const action of ['open', 'error', 'backpressure', 'close'])
+      assert.ok(
+        events.some((event: any) => event.layer === 'websocket' && event.action === action),
+      );
+    assert.ok(events.some((event: any) => event.action === 'close' && event.closeCode === 1013));
+    assert.ok(!report.data.includes('private-'));
+    assert.ok(!report.data.includes('secret-socket-error'));
+    const isolated = await f.request('/api/v1/diagnostics', {
+      cookie: 'codex_phone=' + other.token,
+    });
+    assert.ok(isolated.json().events.every((event: any) => event.layer === 'backend'));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('diagnostics distinguish heartbeat timeout from an ordinary websocket close', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = await fixture();
+  try {
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+    const cookie = 'codex_phone=' + paired.token;
+    const ws = connectBrowser(f, cookie);
+    ws.ping = () => {};
+    t.mock.timers.tick(15_000);
+    t.mock.timers.tick(15_000);
+    assert.equal(ws.readyState, WebSocket.CLOSED);
+    const events = (await f.request('/api/v1/diagnostics', { cookie })).json().events;
+    assert.ok(
+      events.some(
+        (event: any) =>
+          event.action === 'heartbeat' && event.outcome === 'timeout' && event.closeCode === 1006,
+      ),
+    );
+  } finally {
+    await f.cleanup();
+    t.mock.timers.reset();
+  }
+});
 
 function connectBrowser(
   f: Awaited<ReturnType<typeof fixture>>,

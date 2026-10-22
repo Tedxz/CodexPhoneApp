@@ -5,6 +5,8 @@ import {
   Bootstrap, ClientType, Device, DevicePage, ErrorReply, ModelPage, PairReply,
   ThreadPage, ThreadSnapshot, UploadResult, WorkspacePage, TargetPage
 } from '../model/Protocol';
+import { diagnosticLog } from './Diagnostics';
+import { diagnosticOperation, utf8Bytes, sanitizeDiagnosticReport } from '../model/Diagnostics';
 import { extractSessionCookie, isSessionCookie, normalizeOrigin, safeImagePath } from './Endpoint';
 
 interface ClientIdentityInput {
@@ -96,6 +98,10 @@ export class GatewayApi {
     return this.parse(await this.targetJson(path)) as ThreadSnapshot;
   }
 
+  async diagnostics(): Promise<string> {
+    return sanitizeDiagnosticReport(await this.targetJson('/diagnostics', 5000), 'gateway');
+  }
+
   async models(): Promise<ModelPage> {
     return this.parse(await this.targetJson('/models')) as ModelPage;
   }
@@ -137,6 +143,11 @@ export class GatewayApi {
   }
 
   private async request(path: string, method: http.RequestMethod, body?: string | ArrayBuffer, contentType: string = 'application/json', binary: boolean = false, timeoutMs: number = 60000): Promise<http.HttpResponse> {
+    const startedAt = Date.now();
+    const operation = diagnosticOperation(path);
+    let responseStatus: number = 0;
+    let responseBytes: number = 0;
+    diagnosticLog.record({ at: startedAt, layer: 'http', action: 'request', outcome: 'start', operation: operation });
     const task = http.createHttp();
     let redirectBlocked = false;
     // Gateways serve these endpoints directly. On older systems, cancel when
@@ -167,6 +178,8 @@ export class GatewayApi {
     if (deviceInfo.sdkApiVersion >= 23) options.maxRedirects = 0;
     try {
       const response = await task.request(`${this.origin}${path}`, options);
+      responseStatus = response.responseCode;
+      responseBytes = response.result instanceof ArrayBuffer ? response.result.byteLength : utf8Bytes(this.responseText(response));
       if (redirectBlocked || (response.responseCode >= 300 && response.responseCode < 400)) {
         throw new GatewayError('网关地址发生跳转，请直接填写最终访问地址后重新配对。', 502);
       }
@@ -178,8 +191,10 @@ export class GatewayApi {
         } catch { /* Keep the status if a reverse proxy returns HTML. */ }
         throw new GatewayError(message, response.responseCode);
       }
+      diagnosticLog.record({ at: Date.now(), layer: 'http', action: 'response', outcome: 'success', operation: operation, status: responseStatus, durationMs: Date.now() - startedAt, bytes: responseBytes });
       return response;
     } catch (caught) {
+      diagnosticLog.record({ at: Date.now(), layer: 'http', action: 'response', outcome: 'failure', operation: operation, status: responseStatus, durationMs: Date.now() - startedAt, bytes: responseBytes });
       if (caught instanceof GatewayError) throw caught;
       if (redirectBlocked) throw new GatewayError('网关地址发生跳转，请填写最终地址。', 502);
       throw new GatewayError('无法连接电脑，请检查网关地址、局域网或 Tailscale 连接。', 0);

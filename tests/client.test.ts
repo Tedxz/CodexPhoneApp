@@ -1,7 +1,8 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
-import { LiveClient } from '../web/api.js';
+import { api, LiveClient, LiveCommandError, LiveReadError } from '../web/api.js';
+import { diagnostics } from '../web/diagnostics.js';
 
 class BrowserSocket {
   static OPEN = 1;
@@ -10,6 +11,7 @@ class BrowserSocket {
   static instances: BrowserSocket[] = [];
   readyState = BrowserSocket.CONNECTING;
   failSend = false;
+  sent: string[] = [];
   onopen?: () => void;
   onmessage?: (event: { data: string }) => void;
   onclose?: (event: { code: number }) => void;
@@ -25,8 +27,9 @@ class BrowserSocket {
     this.readyState = BrowserSocket.CLOSED;
     this.onclose?.({ code: 1000 });
   }
-  send() {
+  send(payload: string) {
     if (this.failSend) throw new Error('Socket closed between readyState check and send');
+    this.sent.push(payload);
   }
 }
 function setup(t: TestContext, routePrefix = '') {
@@ -37,6 +40,8 @@ function setup(t: TestContext, routePrefix = '') {
     ]),
   );
   BrowserSocket.instances = [];
+  diagnostics.clear();
+  globalThis.fetch = async () => new Response('{}');
   Object.defineProperty(globalThis, 'WebSocket', {
     configurable: true,
     writable: true,
@@ -176,4 +181,122 @@ test('target sockets and authentication probes remain bound to the same machine'
   await tick();
   assert.deepEqual(requests, ['/api/v1/targets/remote-a/bootstrap']);
   assert.equal(calls.unauthorized, 1);
+});
+
+test('lost reads are sync errors while dispatched writes remain uncertain and are never replayed', async (t) => {
+  const { client, calls, socket } = setup(t);
+  client.connect();
+  socket().open();
+  const read = assert.rejects(
+    client.command('thread.subscribe', { threadId: 'private-thread' }),
+    LiveReadError,
+  );
+  const write = assert.rejects(
+    client.command('turn.send', { threadId: 'private-thread', text: 'secret prompt' }),
+    LiveCommandError,
+  );
+  const previous = socket();
+  previous.close();
+  await Promise.all([read, write]);
+  assert.equal(calls.statuses.at(-1), false);
+  client.connect();
+  socket().open();
+  assert.equal(socket().sent.length, 0);
+  assert.equal(previous.sent.length, 2);
+  const report = diagnostics.export('web');
+  assert.ok(!report.includes('private-thread'));
+  assert.ok(!report.includes('secret prompt'));
+  assert.ok(
+    JSON.parse(report).events.some(
+      (event: { action: string; closeCode?: number }) =>
+        event.action === 'close' && event.closeCode === 1000,
+    ),
+  );
+});
+
+test('unavailable and synchronously failed writes are definitely unsent, with reconnect after send failure', async (t) => {
+  const { client, calls, socket } = setup(t);
+  await assert.rejects(
+    client.command('turn.send', { text: 'once' }),
+    (error: Error) => !(error instanceof LiveCommandError) && error.message.includes('操作未发送'),
+  );
+  client.connect();
+  socket().open();
+  socket().failSend = true;
+  await assert.rejects(client.command('thread.subscribe', { threadId: 't' }), LiveReadError);
+  assert.equal(calls.statuses.at(-1), false);
+  await delay(1050);
+  assert.equal(BrowserSocket.instances.length, 2);
+  assert.equal(socket().sent.length, 0);
+});
+
+test('timeouts distinguish reads, write recovery requests and writes without automatically replaying', async (t) => {
+  const { client, socket } = setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  client.connect();
+  socket().open();
+  const read = assert.rejects(client.command('thread.subscribe', { threadId: 't' }), LiveReadError);
+  const retry = assert.rejects(
+    client.command('thread.subscribe', { threadId: 't', retryWrite: true }),
+    LiveCommandError,
+  );
+  const write = assert.rejects(client.command('turn.send', { text: 'once' }), LiveCommandError);
+  t.mock.timers.tick(45000);
+  await Promise.all([read, retry, write]);
+  assert.equal(socket().sent.length, 3);
+  assert.equal((client as unknown as { pending: Map<string, unknown> }).pending.size, 0);
+});
+
+test('backend rejection is definite while OUTCOME_UNKNOWN is retained as write uncertainty', async (t) => {
+  const { client, socket } = setup(t);
+  client.connect();
+  socket().open();
+  for (const code of ['INVALID_INPUT', 'OUTCOME_UNKNOWN']) {
+    const pending = client.command('turn.send', { text: 'secret' });
+    const { id } = JSON.parse(socket().sent.at(-1)!);
+    socket().onmessage?.({
+      data: JSON.stringify({ id, error: { code, message: 'backend message' } }),
+    });
+    await assert.rejects(
+      pending,
+      (error: Error) => error instanceof LiveCommandError === (code === 'OUTCOME_UNKNOWN'),
+    );
+  }
+  const pendingRead = client.command('thread.subscribe', { threadId: 't' });
+  const { id } = JSON.parse(socket().sent.at(-1)!);
+  socket().onmessage?.({
+    data: JSON.stringify({ id, error: { code: 'NOT_FOUND', message: 'missing' } }),
+  });
+  await assert.rejects(pendingRead, (error: Error) => !(error instanceof LiveReadError));
+});
+
+test('HTTP diagnostics record UTF-8 response bytes and safe route categories without request or error content', async (t) => {
+  setup(t);
+  const body = JSON.stringify({
+    error: { message: 'secret backend path /home/private' },
+    text: '中文',
+  });
+  globalThis.fetch = async () => new Response(body, { status: 503 });
+  await assert.rejects(
+    api('/targets/private-machine/threads/private-thread?cursor=private-cursor', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer secret-token' },
+      body: 'secret prompt',
+    }),
+  );
+  const exported = diagnostics.export('web');
+  const report = JSON.parse(exported);
+  assert.equal(report.events.length, 1);
+  assert.equal(report.events[0].operation, 'snapshot');
+  assert.equal(report.events[0].status, 503);
+  assert.equal(report.events[0].bytes, Buffer.byteLength(body, 'utf8'));
+  for (const secret of [
+    'private-machine',
+    'private-thread',
+    'private-cursor',
+    'secret-token',
+    'secret prompt',
+    '/home/private',
+  ])
+    assert.ok(!exported.includes(secret));
 });

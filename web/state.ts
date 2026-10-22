@@ -15,12 +15,18 @@ export function mergeItems(
   const entries = new Map(old.map((item) => [item.id, item]));
   for (const item of incoming) {
     const previous = entries.get(item.id);
-    entries.set(
-      item.id,
-      !validMessageTime(item.createdAt) && validMessageTime(previous?.createdAt)
-        ? { ...item, createdAt: previous.createdAt }
-        : item,
-    );
+    entries.set(item.id, {
+      ...item,
+      ...(!validMessageTime(item.createdAt) && validMessageTime(previous?.createdAt)
+        ? { createdAt: previous.createdAt }
+        : {}),
+      ...(item.questions === undefined && previous?.questions !== undefined
+        ? { questions: previous.questions }
+        : {}),
+      ...(item.answeredQuestionIds === undefined && previous?.answeredQuestionIds !== undefined
+        ? { answeredQuestionIds: previous.answeredQuestionIds }
+        : {}),
+    });
   }
   const order = prepend ? [...incoming, ...old] : [...old, ...incoming];
   // A gateway restart can lose an unpersisted tool item while the browser

@@ -9,6 +9,8 @@ import { AuthError, AuthStore, PairingLimiter, sessionToken, sessionCookie } fro
 import { MAX_IMAGE_BYTES } from './uploads.js';
 import type { CodexAdapter } from './codex.js';
 import { TargetManager, type TargetRuntime } from './targets.js';
+import { GatewayDiagnostics } from './diagnostics.js';
+import { diagnosticOperation, utf8Bytes } from '../shared/diagnostics.js';
 import type {
   ConversationItem,
   ClientType,
@@ -59,11 +61,6 @@ async function body(req: IncomingMessage, max: number): Promise<Buffer> {
   }
   return Buffer.concat(chunks);
 }
-function json(res: ServerResponse, status: number, value: unknown) {
-  res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(value));
-}
-
 export function createGateway(
   config: Config,
   backend: CodexAdapter | Pick<TargetManager, 'all' | 'get' | 'close'>,
@@ -71,6 +68,8 @@ export function createGateway(
   const targets = 'all' in backend ? backend : new TargetManager(config, backend);
   const auth = new AuthStore(config.dataDir);
   const limiter = new PairingLimiter();
+  const diagnostics = new GatewayDiagnostics();
+  let closing = false;
   const origins = new Set(config.allowedOrigins);
   const hosts = new Set(config.allowedOrigins.map((x) => new URL(x).host));
   const secure = config.publicUrl.startsWith('https:') || !!config.tls;
@@ -153,20 +152,41 @@ export function createGateway(
       eventCursor: { ...cursors.get(target.id)! },
     };
   }
-  function send(ws: WebSocket, message: unknown) {
-    if (ws.readyState !== WebSocket.OPEN) return;
+  function send(ws: WebSocket, message: unknown): number {
+    if (ws.readyState !== WebSocket.OPEN) return 0;
     if (ws.bufferedAmount > 2 * 1024 * 1024) {
+      const client = clients.get(ws);
+      if (client)
+        diagnostics.record(client.device.id, client.target.id, {
+          at: Date.now(),
+          layer: 'websocket',
+          action: 'backpressure',
+          outcome: 'failure',
+          bytes: ws.bufferedAmount,
+          closeCode: 1013,
+        });
       ws.close(1013, 'Client too slow; reconnect');
-      return;
+      return 0;
     }
-    ws.send(JSON.stringify(message));
+    const content = JSON.stringify(message);
+    ws.send(content);
+    return utf8Bytes(content);
   }
   function revokeSockets() {
     for (const [ws, client] of clients)
-      if (!auth.authenticate(client.token)) ws.close(4001, 'Device revoked or expired');
+      if (!auth.authenticate(client.token)) {
+        ws.close(4001, 'Device revoked or expired');
+        diagnostics.removeDevice(client.device.id);
+      }
   }
   const listeners = targets.all().map((target) => {
+    let backendConnected = target.connection.connected;
+    diagnostics.backend(target.id, backendConnected);
     const onEvent = (event: GatewayEvent) => {
+      if (event.type === 'connection' && backendConnected !== target.connection.connected) {
+        backendConnected = target.connection.connected;
+        diagnostics.backend(target.id, backendConnected);
+      }
       const cursor = cursors.get(target.id)!;
       cursor.seq++;
       // Each target is an independent stream. Legacy and scoped clients for local share its cursor.
@@ -190,7 +210,18 @@ export function createGateway(
   });
 
   const handler = async (req: IncomingMessage, res: ServerResponse) => {
+    const startedAt = Date.now();
+    let selectedDevice: Device | undefined;
     let selectedTarget: TargetRuntime | undefined;
+    let responseBytes = 0;
+    let responseStatus = 200;
+    function json(response: ServerResponse, status: number, value: unknown) {
+      const content = JSON.stringify(value);
+      responseBytes = utf8Bytes(content);
+      responseStatus = status;
+      response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+      response.end(content);
+    }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cache-Control', 'no-store');
@@ -233,6 +264,7 @@ export function createGateway(
       }
       if (path.startsWith('/api/')) {
         const device = deviceFor(req);
+        selectedDevice = device;
         if (path === '/api/v1/devices/current/identify' && method === 'POST') {
           if (!req.headers['content-type']?.startsWith('application/json'))
             throw new HttpError(415, '需要 JSON 请求');
@@ -249,6 +281,7 @@ export function createGateway(
         if (path === '/api/v1/logout' && method === 'POST') {
           auth.revokeSession(sessionToken(req.headers.cookie));
           revokeSockets();
+          diagnostics.removeDevice(device.id);
           res.setHeader('Set-Cookie', sessionCookie('', secure, true));
           return json(res, 200, { ok: true });
         }
@@ -260,6 +293,7 @@ export function createGateway(
         if (deviceMatch && method === 'DELETE') {
           auth.revoke(deviceMatch[1]);
           revokeSockets();
+          diagnostics.removeDevice(deviceMatch[1]);
           return json(res, 200, { ok: true });
         }
         if (path === '/api/v1/targets' && method === 'GET')
@@ -271,6 +305,8 @@ export function createGateway(
         const codex = target.codex;
         const uploads = target.uploads;
         if (targetMatch) path = '/api/v1' + targetMatch[2];
+        if (path === '/api/v1/diagnostics' && method === 'GET')
+          return json(res, 200, diagnostics.report(device.id, target.id));
         if (path === '/api/v1/bootstrap' && method === 'GET')
           return json(res, 200, {
             device,
@@ -323,7 +359,9 @@ export function createGateway(
           const image = uploads.get(imageMatch[1]);
           if (!image) throw new HttpError(404, '图片不存在');
           res.setHeader('Content-Type', image.mime);
-          res.end(readFileSync(image.path));
+          const content = readFileSync(image.path);
+          responseBytes = content.length;
+          res.end(content);
           return;
         }
         throw new HttpError(404, '接口不存在', 'NOT_FOUND');
@@ -352,7 +390,9 @@ export function createGateway(
         '.webmanifest': 'application/manifest+json',
       };
       res.setHeader('Content-Type', mime[extname(target)] || 'application/octet-stream');
-      res.end(method === 'HEAD' ? undefined : readFileSync(target));
+      const content = method === 'HEAD' ? undefined : readFileSync(target);
+      responseBytes = content?.length ?? 0;
+      res.end(content);
     } catch (error) {
       if (res.headersSent) {
         res.end();
@@ -373,6 +413,20 @@ export function createGateway(
           message: status === 500 ? '请求失败，请查看连接状态后重试' : e.message,
         },
       });
+    } finally {
+      // Only authenticated, target-scoped requests belong in an exported device report.
+      // No request IDs, URL strings, query parameters, headers or payloads are retained.
+      if (selectedDevice && selectedTarget)
+        diagnostics.record(selectedDevice.id, selectedTarget.id, {
+          at: Date.now(),
+          layer: 'http',
+          action: 'request',
+          outcome: responseStatus < 400 ? 'success' : 'failure',
+          operation: diagnosticOperation(req.url || '/'),
+          durationMs: Date.now() - startedAt,
+          bytes: responseBytes,
+          status: responseStatus,
+        });
     }
   };
   const server = config.tls
@@ -389,20 +443,60 @@ export function createGateway(
     perMessageDeflate: false,
   });
   server.on('upgrade', (req, socket, head) => {
+    let upgradeDevice: Device | undefined;
+    let upgradeTarget: TargetRuntime | undefined;
     try {
       validateOrigin(req, true);
       const device = deviceFor(req);
+      upgradeDevice = device;
       const targetMatch = /^\/api\/v1\/targets\/([^/]+)\/ws$/.exec(req.url || '');
       const legacy = req.url === '/api/v1/ws';
       if (!legacy && !targetMatch) throw new HttpError(404, 'Not found');
       const target = targetFor(legacy ? 'local' : decodeURIComponent(targetMatch![1]));
+      upgradeTarget = target;
       const token = sessionToken(req.headers.cookie)!;
       if (clients.size >= 12) throw new HttpError(429, '连接数过多');
       wss.handleUpgrade(req, socket, head, (ws) => {
+        const openedAt = Date.now();
         const client = { device, token, target, legacy, busy: 0, alive: true };
         clients.set(ws, client);
-        ws.on('error', () => {});
-        ws.on('close', () => clients.delete(ws));
+        diagnostics.record(device.id, target.id, {
+          at: openedAt,
+          layer: 'websocket',
+          action: 'open',
+          outcome: 'success',
+        });
+        ws.on('error', () => {
+          diagnostics.record(client.device.id, target.id, {
+            at: Date.now(),
+            layer: 'websocket',
+            action: 'error',
+            outcome: 'failure',
+          });
+        });
+        ws.on('close', (closeCode: number) => {
+          clients.delete(ws);
+          if (closing) return;
+          let authorized = false;
+          try {
+            authorized = !!auth.authenticate(token);
+          } catch {
+            // A diagnostic must never make a normal socket shutdown throw.
+            return;
+          }
+          if (!authorized) {
+            diagnostics.removeDevice(client.device.id);
+            return;
+          }
+          diagnostics.record(client.device.id, target.id, {
+            at: Date.now(),
+            layer: 'websocket',
+            action: 'close',
+            outcome: closeCode === 1000 || closeCode === 1001 ? 'success' : 'failure',
+            closeCode,
+            durationMs: Date.now() - openedAt,
+          });
+        });
         ws.on('pong', () => {
           client.alive = true;
           try {
@@ -419,7 +513,9 @@ export function createGateway(
           event: { type: 'connection', connection: target.connection },
         });
         ws.on('message', async (data) => {
+          const startedAt = Date.now();
           let id = '';
+          let operation = 'other';
           try {
             const current = auth.touch(token);
             if (!current) {
@@ -431,6 +527,7 @@ export function createGateway(
             id = text(request.id, '请求 ID', 100);
             if (client.busy >= 8) throw new HttpError(429, '操作过于频繁');
             const method = text(request.method, '方法', 50);
+            operation = method;
             const params = object(request.params);
             const cacheKey = JSON.stringify([current.id, target.id, id]);
             const digest = createHash('sha256')
@@ -478,17 +575,44 @@ export function createGateway(
                       : {}),
                   }
                 : result;
-            send(ws, { id, result: response });
+            const bytes = send(ws, { id, result: response });
+            diagnostics.record(client.device.id, target.id, {
+              at: Date.now(),
+              layer: 'websocket',
+              action: 'reply',
+              outcome: bytes ? 'success' : 'unavailable',
+              operation,
+              durationMs: Date.now() - startedAt,
+              bytes,
+            });
           } catch (error) {
             const e = error as Error & { code?: string };
-            send(ws, {
+            const bytes = send(ws, {
               id,
               error: { code: e.code || 'REQUEST_FAILED', message: e.message || '操作失败' },
+            });
+            diagnostics.record(client.device.id, target.id, {
+              at: Date.now(),
+              layer: 'websocket',
+              action: 'reply',
+              outcome: 'failure',
+              operation,
+              durationMs: Date.now() - startedAt,
+              bytes,
+              status: error instanceof HttpError ? error.status : undefined,
             });
           }
         });
       });
     } catch (error) {
+      if (upgradeDevice && upgradeTarget)
+        diagnostics.record(upgradeDevice.id, upgradeTarget.id, {
+          at: Date.now(),
+          layer: 'websocket',
+          action: 'connect',
+          outcome: 'failure',
+          status: error instanceof HttpError ? error.status : 403,
+        });
       socket.end(
         `HTTP/1.1 ${error instanceof HttpError ? error.status : 403} Rejected\r\nConnection: close\r\n\r\n`,
       );
@@ -598,8 +722,16 @@ export function createGateway(
   const heartbeat = setInterval(() => {
     revokeSockets();
     for (const [ws, client] of clients) {
-      if (!client.alive) ws.terminate();
-      else {
+      if (!client.alive) {
+        diagnostics.record(client.device.id, client.target.id, {
+          at: Date.now(),
+          layer: 'websocket',
+          action: 'heartbeat',
+          outcome: 'timeout',
+          closeCode: 1006,
+        });
+        ws.terminate();
+      } else {
         client.alive = false;
         ws.ping();
       }
@@ -612,10 +744,12 @@ export function createGateway(
     handler,
     wsServer: wss,
     async close() {
+      closing = true;
       clearInterval(heartbeat);
       authWatcher?.close();
       for (const { target, onEvent } of listeners) target.codex.off('event', onEvent);
       for (const ws of clients.keys()) ws.terminate();
+      diagnostics.clear();
       wss.close();
       await targets.close();
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));

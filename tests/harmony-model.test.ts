@@ -8,6 +8,8 @@ import type {
   ConversationItem,
   Device,
   EventEnvelope,
+  PendingRequest,
+  QuestionAnswer,
   SessionSettings,
   ThreadSnapshot,
   ThreadSummary,
@@ -920,7 +922,7 @@ test('Harmony reconnects once after a native send failure without replaying unce
     const pendingRead = client.command('thread.subscribe', '{"threadId":"thread"}');
     await Promise.all([
       assert.rejects(uncertain, /结果/),
-      assert.rejects(pendingRead, /结果尚未确认/),
+      assert.rejects(pendingRead, /会话同步未完成/),
     ]);
     assert.deepEqual(statuses, [true, false]);
     assert.equal(first.closed, 1);
@@ -1058,7 +1060,19 @@ interface NativeAppStore {
   attachments: { id: string; url: string; name: string; localUri: string }[];
   settings: SessionSettings;
   models: object[];
+  ready: boolean;
   readOnly: boolean;
+  writerReadOnly: boolean;
+  historyOnly: boolean;
+  syncFailed: boolean;
+  syncing: boolean;
+  lastSyncedAt: number;
+  outcomeUnknown: boolean;
+  creationOutcomeUnknown: boolean;
+  syncView: { phase: string; label: string; detail: string; canWrite: boolean };
+  confirmOutcome(): void;
+  confirmCreationOutcome(): void;
+  exportDiagnostics(): Promise<string>;
   retryingWrite: boolean;
   snapshot?: ThreadSnapshot;
   threads: ThreadSummary[];
@@ -1085,11 +1099,15 @@ interface NativeAppStore {
   initialize(context: StoreContext): Promise<void>;
   refresh(): Promise<void>;
   send(): Promise<void>;
+  createThread(projectId: string): Promise<void>;
   loadOlder(): Promise<void>;
   loadDevices(): Promise<void>;
   revokeDevice(id: string): Promise<void>;
   interrupt(): Promise<void>;
   answerRequest(id: string, decision: string, answers: object[]): Promise<void>;
+  answerAsyncQuestions(itemId: string, answers: QuestionAnswer[]): Promise<void>;
+  asyncQuestionRequests(item: ConversationItem): PendingRequest[];
+  asyncAnswerState(item: ConversationItem): string;
   forget(): Promise<void>;
   dispose(): void;
 }
@@ -1210,6 +1228,8 @@ function mockedStore() {
       return responses.revoke(id);
     }
   }
+  class FakeLiveReadError extends Error {}
+  class FakeLiveCommandError extends Error {}
   class FakeLive implements NativeLive {
     closed = false;
     connected = false;
@@ -1253,7 +1273,14 @@ function mockedStore() {
     ],
     ['@kit.ImageKit', { image: {} }],
     ['../transport/GatewayApi', { GatewayApi: FakeGateway, GatewayError: FakeGatewayError }],
-    ['../transport/NativeLiveClient', { NativeLiveClient: FakeLive }],
+    [
+      '../transport/NativeLiveClient',
+      {
+        NativeLiveClient: FakeLive,
+        LiveReadError: FakeLiveReadError,
+        LiveCommandError: FakeLiveCommandError,
+      },
+    ],
     [
       '../transport/SessionVault',
       {
@@ -1331,6 +1358,8 @@ function mockedStore() {
     activate,
     unauthorized: () => new FakeGatewayError('旧登录已失效', 401),
     gatewayError: (status: number) => new FakeGatewayError('identity unavailable', status),
+    liveReadError: () => new FakeLiveReadError('连接中断，会话同步未完成。'),
+    liveCommandError: () => new FakeLiveCommandError('操作结果尚未确认'),
   };
 }
 
@@ -2012,7 +2041,7 @@ test('Harmony native store ignores device/history replies from a login that has 
 });
 
 test('Harmony stale mutation replies cannot refresh a replacement login or clear its in-flight action state', async () => {
-  for (const operation of ['interrupt', 'answer', 'revoke']) {
+  for (const operation of ['interrupt', 'answer', 'async-answer', 'revoke']) {
     for (const outcome of ['success', 'failure']) {
       const { store, responses, activate } = mockedStore();
       activate();
@@ -2031,6 +2060,7 @@ test('Harmony stale mutation replies cannot refresh a replacement login or clear
       };
       store.selected = 'thread';
       store.snapshot = snapshot('old', 1);
+      if (operation === 'async-answer') store.snapshot = asyncQuestionSnapshot();
       store.snapshot.thread.activeTurnId = 'turn';
       try {
         const work =
@@ -2038,7 +2068,9 @@ test('Harmony stale mutation replies cannot refresh a replacement login or clear
             ? store.interrupt()
             : operation === 'answer'
               ? store.answerRequest('request', 'accept', [])
-              : store.revokeDevice('phone');
+              : operation === 'async-answer'
+                ? store.answerAsyncQuestions('message', asyncQuestionAnswers())
+                : store.revokeDevice('phone');
         assert.equal(store.busy, true);
         await store.forget();
         assert.equal(store.busy, false);
@@ -2607,5 +2639,787 @@ test('Harmony late inline workspace replies cannot enter another machine', async
     assert.deepEqual(store.workspacePage('/a').threads, []);
   } finally {
     store.dispose();
+  }
+});
+
+test('Harmony reads the latest history over HTTP when the live subscription disconnects, then restores live access', async () => {
+  const { store, responses, activate, liveReadError } = mockedStore();
+  activate();
+  const writes: string[] = [];
+  let reads = 0;
+  responses.command = async (method) => {
+    writes.push(method);
+    throw liveReadError();
+  };
+  responses.snapshot = async (id, cursor) => {
+    reads++;
+    assert.equal(id, 'thread');
+    assert.equal(cursor, undefined);
+    return snapshot('完整的最后一段'.repeat(5000), 4);
+  };
+  try {
+    await store.chooseThread('thread');
+    assert.equal(store.error, '');
+    assert.equal(store.snapshot?.items[0].text, '完整的最后一段'.repeat(5000));
+    assert.equal(store.readOnly, true);
+    assert.equal(store.historyOnly, true);
+    assert.equal(store.snapshot?.readOnly, undefined);
+    assert.equal(store.writerReadOnly, false);
+    assert.equal(store.syncView.phase, 'history');
+    assert.equal(reads, 1);
+    assert.deepEqual(writes, ['thread.subscribe']);
+    responses.command = async () => JSON.stringify(snapshot('live restored', 5));
+    await store.refresh();
+    assert.equal(store.readOnly, false);
+    assert.equal(store.snapshot?.items[0].text, 'live restored');
+    assert.equal(store.snapshot?.warning, undefined);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony refreshes history while WebSocket is offline and discards fallback replies after selecting another thread', async () => {
+  const { store, responses, activate, liveReadError } = mockedStore();
+  activate();
+  store.live = false;
+  store.screen = 'chat';
+  store.selected = 'thread';
+  store.snapshot = snapshot('stale', 1);
+  responses.command = async () => {
+    throw liveReadError();
+  };
+  const delayed = deferred<ThreadSnapshot>();
+  let reads = 0;
+  responses.snapshot = async () => {
+    reads++;
+    return delayed.promise;
+  };
+  try {
+    const refresh = store.refresh();
+    for (let i = 0; i < 10 && !reads; i++) await Promise.resolve();
+    assert.equal(reads, 1);
+    store.selected = 'other-thread';
+    store.snapshot = {
+      ...snapshot('replacement', 2),
+      thread: { ...snapshot('', 1).thread, id: 'other-thread' },
+    };
+    delayed.resolve(snapshot('late history', 4));
+    await refresh;
+    assert.equal(store.snapshot?.items[0].text, 'replacement');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony HTTP recovery never conceals backend errors or an explicit editing retry failure', async () => {
+  for (const explicitRetry of [false, true]) {
+    const { store, responses, activate, liveReadError } = mockedStore();
+    activate();
+    let reads = 0;
+    responses.snapshot = async () => {
+      reads++;
+      return snapshot('unexpected', 4);
+    };
+    responses.command = async () => {
+      throw explicitRetry ? liveReadError() : new Error('backend permission denied');
+    };
+    try {
+      if (explicitRetry) {
+        store.selected = 'thread';
+        store.snapshot = { ...snapshot('previous', 1), readOnly: true };
+        await store.tryResumeEditing();
+      } else {
+        await store.chooseThread('thread');
+      }
+      assert.equal(reads, 0);
+      assert.match(store.error, explicitRetry ? /会话同步未完成/ : /permission denied/);
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony distinguishes an open live channel from a completed synchronization and keeps the last success time on failure', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const delayed = deferred<string>();
+  const started = deferred<void>();
+  responses.command = async () => {
+    started.resolve();
+    return delayed.promise;
+  };
+  try {
+    const opening = store.chooseThread('thread');
+    await started.promise;
+    assert.equal(store.live, true);
+    assert.equal(store.syncView.phase, 'syncing');
+    assert.equal(store.syncView.canWrite, false);
+    assert.equal(store.lastSyncedAt, 0);
+    delayed.resolve(JSON.stringify(snapshot('complete', 4)));
+    await opening;
+    assert.equal(store.syncView.phase, 'live');
+    assert.equal(store.syncView.canWrite, true);
+    assert.ok(store.lastSyncedAt > 0);
+    const last = store.lastSyncedAt;
+    responses.command = async () => {
+      throw new Error('backend failure');
+    };
+    await store.refresh();
+    assert.equal(store.syncView.phase, 'error');
+    assert.equal(store.lastSyncedAt, last);
+    assert.equal(store.syncView.canWrite, false);
+    responses.command = async () => JSON.stringify(snapshot('recovered', 5));
+    await store.refresh();
+    assert.equal(store.syncView.phase, 'live');
+    assert.equal(store.error, '');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony preserves uncertain send state across sync until the user confirms, but definite rejections stay definite', async () => {
+  for (const uncertain of [true, false]) {
+    const { store, responses, activate, liveCommandError } = mockedStore();
+    activate();
+    store.selected = 'thread';
+    store.screen = 'chat';
+    store.snapshot = snapshot('old', 1);
+    store.draft = 'do not replay';
+    let sends = 0;
+    responses.command = async (method) => {
+      if (method === 'turn.send') {
+        sends++;
+        throw uncertain ? liveCommandError() : new Error('permission denied');
+      }
+      return JSON.stringify(snapshot('synced', 4));
+    };
+    try {
+      await store.send();
+      assert.equal(store.outcomeUnknown, uncertain);
+      await store.refresh();
+      assert.equal(store.outcomeUnknown, uncertain);
+      assert.equal(store.syncView.phase, uncertain ? 'confirming' : 'live');
+      store.confirmOutcome();
+      assert.equal(store.outcomeUnknown, false);
+      assert.equal(sends, 1);
+      assert.equal(store.draft, 'do not replay');
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony submits question options and free text under their question IDs and synchronizes only after acknowledgement', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const waiting = snapshot('waiting for answers', 1);
+  waiting.pendingRequests = [
+    {
+      id: 'request',
+      threadId: 'thread',
+      kind: 'userInput',
+      title: 'Two questions',
+      detail: '',
+      questions: [
+        { id: 'colour', question: 'Choose a colour', options: [{ label: 'Green' }] },
+        { id: 'reason', question: 'Explain your choice' },
+      ],
+    },
+  ];
+  const acknowledged = deferred<string>();
+  const commands: { method: string; params: object }[] = [];
+  let subscribed = 0;
+  responses.command = async (method, params) => {
+    commands.push({ method, params: JSON.parse(params) as object });
+    if (method === 'request.respond') return acknowledged.promise;
+    assert.equal(method, 'thread.subscribe');
+    return JSON.stringify(++subscribed === 1 ? waiting : snapshot('answers received', 2));
+  };
+  const answers = [
+    { id: 'colour', answers: ['Green'] },
+    { id: 'reason', answers: ['绿色更清楚。\nKeep the original punctuation: "yes".'] },
+  ];
+  try {
+    await store.chooseThread('thread');
+    assert.equal(store.syncView.canWrite, true);
+    assert.ok(store.lastSyncedAt > 0);
+    const answering = store.answerRequest('request', '', answers);
+    assert.equal(store.busy, true);
+    assert.equal(store.snapshot?.pendingRequests.length, 1);
+    assert.equal(subscribed, 1);
+    await store.answerRequest('request', '', answers);
+    assert.deepEqual(commands, [
+      { method: 'thread.subscribe', params: { threadId: 'thread' } },
+      {
+        method: 'request.respond',
+        params: {
+          requestId: 'request',
+          answers: { colour: ['Green'], reason: [answers[1].answers[0]] },
+        },
+      },
+    ]);
+    acknowledged.resolve('{}');
+    await answering;
+    assert.equal(store.busy, false);
+    assert.equal(store.error, '');
+    assert.equal(store.outcomeUnknown, false);
+    assert.deepEqual(store.snapshot?.pendingRequests, []);
+    assert.equal(store.snapshot?.items[0].text, 'answers received');
+    assert.equal(subscribed, 2);
+    assert.deepEqual(commands[2], {
+      method: 'thread.subscribe',
+      params: { threadId: 'thread' },
+    });
+    assert.deepEqual(answers[0], { id: 'colour', answers: ['Green'] });
+  } finally {
+    acknowledged.resolve('{}');
+    store.dispose();
+  }
+});
+
+test('Harmony cannot submit question answers while read-only, offline or waiting for a usable synchronization', async () => {
+  const blocked: [string, (store: NativeAppStore) => void][] = [
+    [
+      'writer read-only',
+      (store) => {
+        store.snapshot!.readOnly = true;
+      },
+    ],
+    [
+      'HTTP history only',
+      (store) => {
+        store.historyOnly = true;
+      },
+    ],
+    [
+      'live transport offline',
+      (store) => {
+        store.live = false;
+      },
+    ],
+    [
+      'backend offline',
+      (store) => {
+        store.boot!.connection.connected = false;
+      },
+    ],
+    [
+      'snapshot still syncing',
+      (store) => {
+        store.syncing = true;
+      },
+    ],
+    [
+      'latest sync failed',
+      (store) => {
+        store.syncFailed = true;
+      },
+    ],
+    [
+      'client unavailable',
+      (store) => {
+        store.client = undefined;
+      },
+    ],
+    [
+      'another command pending',
+      (store) => {
+        store.busy = true;
+      },
+    ],
+    [
+      'editing recovery pending',
+      (store) => {
+        store.retryingWrite = true;
+      },
+    ],
+  ];
+  for (const [reason, block] of blocked) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    let calls = 0;
+    try {
+      await store.chooseThread('thread');
+      assert.equal(store.syncView.canWrite, true, reason);
+      const before = store.snapshot;
+      responses.command = async () => {
+        calls++;
+        return '{}';
+      };
+      block(store);
+      await store.answerRequest('request', '', [{ id: 'colour', answers: ['Green'] }]);
+      assert.equal(calls, 0, reason);
+      assert.equal(store.snapshot, before, reason);
+      assert.equal(store.outcomeUnknown, false, reason);
+      assert.equal(store.error, '', reason);
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony keeps uncertain question submission visible across synchronization without automatically replaying it', async () => {
+  const { store, responses, activate, liveCommandError } = mockedStore();
+  activate();
+  const waiting = snapshot('question awaiting an answer', 1);
+  waiting.pendingRequests = [
+    { id: 'request', threadId: 'thread', kind: 'userInput', title: 'Choose', detail: '' },
+  ];
+  const commands: string[] = [];
+  let subscribed = 0;
+  responses.command = async (method) => {
+    commands.push(method);
+    if (method === 'request.respond') throw liveCommandError();
+    assert.equal(method, 'thread.subscribe');
+    return JSON.stringify(++subscribed === 1 ? waiting : snapshot('answer accepted', 2));
+  };
+  try {
+    await store.chooseThread('thread');
+    await store.answerRequest('request', '', [{ id: 'colour', answers: ['Green'] }]);
+    assert.equal(store.busy, false);
+    assert.equal(store.outcomeUnknown, true);
+    assert.equal(store.snapshot?.pendingRequests.length, 1);
+    assert.match(store.notice, /结果尚未确认/);
+    assert.deepEqual(commands, ['thread.subscribe', 'request.respond']);
+    await store.refresh();
+    assert.deepEqual(store.snapshot?.pendingRequests, []);
+    assert.equal(store.snapshot?.items[0].text, 'answer accepted');
+    assert.equal(store.outcomeUnknown, true);
+    assert.equal(store.syncView.phase, 'confirming');
+    assert.match(store.notice, /结果尚未确认/);
+    store.confirmOutcome();
+    assert.equal(store.outcomeUnknown, false);
+    assert.equal(store.syncView.phase, 'live');
+    assert.deepEqual(commands, ['thread.subscribe', 'request.respond', 'thread.subscribe']);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony can export metadata-only diagnostics even without an available gateway', async () => {
+  const { store, activate } = mockedStore();
+  activate();
+  try {
+    const serialized = await store.exportDiagnostics();
+    const report = JSON.parse(serialized);
+    assert.equal(report.version, 1);
+    assert.equal(report.client.client, 'harmony');
+    assert.equal(report.gateway, null);
+    assert.ok(Array.isArray(report.client.events));
+    for (const privateValue of ['example.com', token, 'thread', 'do not replay']) {
+      assert.equal(serialized.includes(privateValue), false);
+    }
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony a superseded sync rejection cannot undo a successful editing recovery', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 'thread';
+  store.snapshot = { ...snapshot('read-only', 1), readOnly: true };
+  const old = deferred<string>();
+  const started = deferred<void>();
+  responses.command = async (_method, params) => {
+    if (JSON.parse(params).retryWrite)
+      return JSON.stringify({ ...snapshot('editable', 5), readOnly: false });
+    started.resolve();
+    return old.promise;
+  };
+  try {
+    const refresh = store.refresh();
+    await started.promise;
+    await store.tryResumeEditing();
+    const lastSuccess = store.lastSyncedAt;
+    old.reject(new Error('stale connection failure'));
+    await refresh;
+    assert.equal(store.readOnly, false);
+    assert.equal(store.syncView.phase, 'live');
+    assert.equal(store.lastSyncedAt, lastSuccess);
+    assert.equal(store.error, '');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony a chat history fallback or sync failure cannot disable healthy workspace actions', () => {
+  for (const historyOnly of [true, false]) {
+    const { store, activate } = mockedStore();
+    activate();
+    store.screen = 'chat';
+    store.historyOnly = historyOnly;
+    store.syncFailed = !historyOnly;
+    try {
+      assert.equal(store.ready, false);
+      store.screen = 'new';
+      assert.equal(store.ready, true);
+      store.screen = 'threads';
+      assert.equal(store.ready, true);
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony uncertain creation survives refresh and prevents duplicate creation until acknowledged', async () => {
+  const { store, responses, activate, liveCommandError } = mockedStore();
+  activate();
+  store.screen = 'new';
+  let creates = 0;
+  responses.command = async () => {
+    creates++;
+    throw liveCommandError();
+  };
+  try {
+    await store.createThread('project');
+    assert.equal(store.creationOutcomeUnknown, true);
+    assert.equal(store.syncView.phase, 'confirming');
+    await store.refresh();
+    await store.createThread('project');
+    assert.equal(creates, 1);
+    assert.equal(store.creationOutcomeUnknown, true);
+    store.confirmCreationOutcome();
+    assert.equal(store.creationOutcomeUnknown, false);
+    assert.equal(store.error, '');
+    assert.equal(creates, 1);
+  } finally {
+    store.dispose();
+  }
+});
+
+function asyncQuestionSnapshot(seq = 1): ThreadSnapshot {
+  const current = snapshot('请选择颜色并说明原因', seq);
+  current.thread.activeTurnId = 'active-turn';
+  current.items[0].questions = [
+    {
+      id: JSON.stringify(['request_user_input_async', 'call_async', 0]),
+      question: '选择哪种颜色？',
+      options: [{ label: '绿色', description: '清楚易辨认' }],
+    },
+    { id: JSON.stringify(['request_user_input_async', 'call_async', 1]), question: '原因？' },
+  ];
+  return current;
+}
+
+function asyncQuestionAnswers(current = asyncQuestionSnapshot()): QuestionAnswer[] {
+  return current.items[0].questions!.map((question, index) => ({
+    id: question.id,
+    answers: [index === 0 ? '绿色' : '第一行\n第二行，包含 "引号"。'],
+  }));
+}
+
+test('Harmony async answers block an active task without its turn ID and idle answers omit expectedTurnId', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const current = asyncQuestionSnapshot();
+  delete current.thread.activeTurnId;
+  responses.command = async () => JSON.stringify(current);
+  const sends: object[] = [];
+  try {
+    await store.chooseThread('thread');
+    responses.command = async (method, params) => {
+      if (method === 'turn.send') {
+        sends.push(JSON.parse(params) as object);
+        return '{}';
+      }
+      return JSON.stringify(current);
+    };
+    await store.answerAsyncQuestions('message', asyncQuestionAnswers());
+    assert.equal(sends.length, 0);
+    assert.equal(store.busy, false);
+    assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), '');
+    assert.equal(store.error, '当前任务状态尚未同步，请刷新后再提交回答。');
+    store.snapshot!.thread.status = 'idle';
+    await store.answerAsyncQuestions('message', asyncQuestionAnswers());
+    assert.equal(sends.length, 1);
+    assert.equal('expectedTurnId' in sends[0], false);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony async questions send the desktop reply wrapper without touching the composer and wait for accepted history', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const current = asyncQuestionSnapshot();
+  const accepted = asyncQuestionSnapshot(2);
+  accepted.items.push({
+    id: 'reply',
+    turnId: 'active-turn',
+    type: 'userMessage',
+    role: 'user',
+    text: '绿色',
+    answeredQuestionIds: current.items[0].questions!.map((question) => question.id),
+  });
+  const answer = deferred<string>();
+  const commands: { method: string; params: object }[] = [];
+  let reads = 0;
+  responses.command = async (method, params) => {
+    commands.push({ method, params: JSON.parse(params) as object });
+    return method === 'turn.send'
+      ? answer.promise
+      : JSON.stringify(++reads === 1 ? current : accepted);
+  };
+  try {
+    await store.chooseThread('thread');
+    const item = store.snapshot!.items[0];
+    store.draft = '这份草稿不能被回答覆盖';
+    store.attachments = [{ id: 'image', url: '/image', name: 'image', localUri: '/local' }];
+    store.settings = { model: 'my-model', effort: 'high', mode: 'plan' };
+    const savedAttachments = store.attachments;
+    const savedSettings = store.settings;
+    const answers = asyncQuestionAnswers(current);
+    assert.deepEqual(store.asyncQuestionRequests(item)[0].questions, current.items[0].questions);
+    const sending = store.answerAsyncQuestions(item.id, answers);
+    assert.equal(store.asyncAnswerState(item), 'sending');
+    await store.answerAsyncQuestions(item.id, answers);
+    assert.equal(commands.length, 2);
+    assert.deepEqual(commands[1], {
+      method: 'turn.send',
+      params: {
+        threadId: 'thread',
+        imageIds: [],
+        expectedTurnId: 'active-turn',
+        text: `<send_user_message_question_reply>\n${JSON.stringify(current.items[0].questions!.map((question, index) => ({ questionItemId: question.id, question: question.question, answer: answers[index].answers[0] })))}\n</send_user_message_question_reply>`,
+      },
+    });
+    answer.resolve('{}');
+    await sending;
+    assert.equal(store.asyncAnswerState(item), 'answered');
+    assert.deepEqual(store.asyncQuestionRequests(item), []);
+    assert.equal(store.draft, '这份草稿不能被回答覆盖');
+    assert.equal(store.attachments, savedAttachments);
+    assert.equal(store.settings, savedSettings);
+    await store.answerAsyncQuestions(item.id, answers);
+    assert.equal(commands.filter((command) => command.method === 'turn.send').length, 1);
+  } finally {
+    answer.resolve('{}');
+    store.dispose();
+  }
+});
+
+test('Harmony async answers keep acknowledged submissions blocked when synchronization fails or history has not caught up', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const current = asyncQuestionSnapshot();
+  responses.command = async () => JSON.stringify(current);
+  let sends = 0;
+  try {
+    await store.chooseThread('thread');
+    const item = store.snapshot!.items[0];
+    responses.command = async (method) => {
+      if (method === 'turn.send') {
+        sends++;
+        return '{}';
+      }
+      throw new Error('sync unavailable');
+    };
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    assert.equal(store.asyncAnswerState(item), 'sent');
+    assert.equal(store.outcomeUnknown, false);
+    assert.match(store.notice, /回答已发送/);
+    responses.command = async () =>
+      JSON.stringify({ ...current, eventCursor: { epoch: 'epoch', seq: 2 } });
+    await store.refresh();
+    store.confirmOutcome();
+    assert.equal(store.asyncAnswerState(item), 'sent');
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    assert.equal(sends, 1);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony async uncertain answers survive thread switches and reconnect without replay and only current-thread confirmation releases them', async () => {
+  const { store, responses, activate, liveCommandError } = mockedStore();
+  activate();
+  let sends = 0;
+  responses.command = async (method, params) => {
+    if (method === 'turn.send') {
+      sends++;
+      throw liveCommandError();
+    }
+    const current = asyncQuestionSnapshot(2);
+    current.thread.id = (JSON.parse(params) as { threadId: string }).threadId;
+    return JSON.stringify(current);
+  };
+  try {
+    await store.chooseThread('thread');
+    const item = store.snapshot!.items[0];
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    assert.equal(store.asyncAnswerState(item), 'unknown');
+    assert.equal(store.outcomeUnknown, true);
+    await store.refresh();
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    await store.chooseThread('other');
+    store.confirmOutcome();
+    await store.chooseThread('thread');
+    assert.equal(store.asyncAnswerState(item), 'unknown');
+    assert.equal(store.outcomeUnknown, true);
+    assert.equal(sends, 1);
+    store.confirmOutcome();
+    assert.equal(store.asyncAnswerState(item), '');
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    assert.equal(sends, 2);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony async answers recover definite failures and accepted history clears uncertainty without replay', async () => {
+  const { store, responses, activate, liveCommandError } = mockedStore();
+  activate();
+  const current = asyncQuestionSnapshot();
+  responses.command = async () => JSON.stringify(current);
+  try {
+    await store.chooseThread('thread');
+    const item = store.snapshot!.items[0];
+    responses.command = async () => {
+      throw new Error('permission denied');
+    };
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    assert.equal(store.asyncAnswerState(item), '');
+    assert.equal(store.outcomeUnknown, false);
+    responses.command = async () => {
+      throw liveCommandError();
+    };
+    await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
+    assert.equal(store.asyncAnswerState(item), 'unknown');
+    const accepted = asyncQuestionSnapshot(3);
+    accepted.items.push({
+      id: 'reply',
+      turnId: 'active-turn',
+      type: 'userMessage',
+      role: 'user',
+      text: '绿色',
+      answeredQuestionIds: asyncQuestionAnswers().map((answer) => answer.id),
+    });
+    responses.command = async () => JSON.stringify(accepted);
+    await store.refresh();
+    assert.equal(store.asyncAnswerState(item), 'answered');
+    assert.equal(store.outcomeUnknown, false);
+    assert.equal(store.error, '');
+    assert.match(store.notice, /回答已确认/);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony async answers reject incomplete input, already-answered IDs, and unusable sessions before dispatch', async () => {
+  const blockers: ((store: NativeAppStore) => void)[] = [
+    (store) => {
+      store.snapshot!.readOnly = true;
+    },
+    (store) => {
+      store.historyOnly = true;
+    },
+    (store) => {
+      store.live = false;
+    },
+    (store) => {
+      store.boot!.connection.connected = false;
+    },
+    (store) => {
+      store.syncing = true;
+    },
+    (store) => {
+      store.syncFailed = true;
+    },
+    (store) => {
+      store.busy = true;
+    },
+    (store) => {
+      store.retryingWrite = true;
+    },
+    (store) => {
+      store.sending = true;
+    },
+    (store) => {
+      store.client = undefined;
+    },
+  ];
+  for (const block of blockers) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    responses.command = async () => JSON.stringify(asyncQuestionSnapshot());
+    try {
+      await store.chooseThread('thread');
+      let sends = 0;
+      responses.command = async () => {
+        sends++;
+        return '{}';
+      };
+      block(store);
+      await store.answerAsyncQuestions('message', asyncQuestionAnswers());
+      assert.equal(sends, 0);
+    } finally {
+      store.dispose();
+    }
+  }
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const current = asyncQuestionSnapshot();
+  current.items.push({
+    id: 'partial',
+    turnId: 'active-turn',
+    type: 'userMessage',
+    role: 'user',
+    text: '绿色',
+    answeredQuestionIds: [current.items[0].questions![0].id],
+  });
+  responses.command = async () => JSON.stringify(current);
+  try {
+    await store.chooseThread('thread');
+    let sends = 0;
+    responses.command = async () => {
+      sends++;
+      return '{}';
+    };
+    assert.equal(store.asyncQuestionRequests(store.snapshot!.items[0])[0].questions!.length, 1);
+    await store.answerAsyncQuestions('message', []);
+    assert.match(store.error, /回答所有问题/);
+    await store.answerAsyncQuestions('message', asyncQuestionAnswers());
+    assert.match(store.error, /未知或重复/);
+    assert.equal(sends, 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony async answer late responses do not overwrite another thread after selection changes', async () => {
+  for (const unknown of [false, true]) {
+    const { store, responses, activate, liveCommandError } = mockedStore();
+    activate();
+    const answer = deferred<string>();
+    let reads = 0;
+    responses.command = async (method, params) => {
+      if (method === 'turn.send') return answer.promise;
+      reads++;
+      const current = asyncQuestionSnapshot(reads);
+      current.thread.id = (JSON.parse(params) as { threadId: string }).threadId;
+      return JSON.stringify(current);
+    };
+    try {
+      await store.chooseThread('thread');
+      const sending = store.answerAsyncQuestions('message', asyncQuestionAnswers());
+      await store.chooseThread('other');
+      store.notice = 'keep this notice';
+      store.draft = 'keep this draft';
+      if (unknown) answer.reject(liveCommandError());
+      else answer.resolve('{}');
+      await sending;
+      assert.equal(store.snapshot!.thread.id, 'other');
+      assert.equal(store.notice, 'keep this notice');
+      assert.equal(store.draft, 'keep this draft');
+      assert.equal(store.outcomeUnknown, false);
+      assert.equal(reads, 2);
+      await store.chooseThread('thread');
+      assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), unknown ? 'unknown' : 'sent');
+    } finally {
+      answer.resolve('{}');
+      store.dispose();
+    }
   }
 });

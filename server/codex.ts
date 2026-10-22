@@ -7,6 +7,7 @@ import type {
   ConversationItem,
   CreateThreadInput,
   GatewayEvent,
+  InputQuestion,
   ModelOption,
   PendingRequest,
   RequestAnswer,
@@ -95,6 +96,76 @@ const itemTimestamp = (value: unknown): number | undefined =>
   value <= 8_640_000_000_000_000
     ? value
     : undefined;
+const isAcceptedUserItem = (raw: ObjectValue): boolean =>
+  raw.type === 'userMessage' || (raw.type === 'steeringUserMessage' && raw.status === 'accepted');
+
+const asyncQuestions = (raw: ObjectValue): InputQuestion[] | undefined => {
+  if (raw.delivery !== 'async' || !str(raw.id)) return undefined;
+  const questions = array(raw.questions).flatMap((value, index): InputQuestion[] => {
+    const question = record(value);
+    if (!str(question.title).trim()) return [];
+    if (
+      question.options != null &&
+      (!Array.isArray(question.options) ||
+        question.options.some((option) => typeof option !== 'string' || !option.trim()))
+    )
+      return [];
+    const options = array(question.options).map((label) => ({ label: label as string }));
+    return [
+      {
+        // Desktop identifies a question by its original position, including
+        // invalid/unsupported siblings that this adapter cannot render.
+        id: JSON.stringify(['request_user_input_async', raw.id, index]),
+        question: question.title as string,
+        ...(options.length ? { options } : {}),
+      },
+    ];
+  });
+  return questions.length ? questions : undefined;
+};
+
+const asyncQuestionReply = (
+  text: string,
+): { text: string; answeredQuestionIds: string[] } | undefined => {
+  const match =
+    /^\s*<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>\s*$/.exec(
+      text,
+    );
+  if (!match) return undefined;
+  try {
+    const answers: unknown = JSON.parse(match[1]!);
+    if (!Array.isArray(answers) || !answers.length) return undefined;
+    const ids = new Set<string>(),
+      readable: string[] = [];
+    for (const value of answers) {
+      const answer = record(value);
+      if (
+        Object.keys(answer).length !== 3 ||
+        !str(answer.questionItemId) ||
+        !str(answer.question).trim() ||
+        !str(answer.answer).trim()
+      )
+        return undefined;
+      const id: unknown = JSON.parse(answer.questionItemId as string);
+      if (
+        !Array.isArray(id) ||
+        id.length !== 3 ||
+        id[0] !== 'request_user_input_async' ||
+        !str(id[1]) ||
+        !Number.isSafeInteger(id[2]) ||
+        id[2] < 0
+      )
+        return undefined;
+      const questionId = JSON.stringify(id);
+      if (ids.has(questionId)) return undefined;
+      ids.add(questionId);
+      readable.push(`${answer.question}\n${answer.answer}`);
+    }
+    return { text: readable.join('\n\n'), answeredQuestionIds: [...ids] };
+  } catch {
+    return undefined;
+  }
+};
 
 /** Shared-backend client: never launches an app-server or reads rollout files. */
 export class CodexAdapter extends EventEmitter {
@@ -114,6 +185,10 @@ export class CodexAdapter extends EventEmitter {
   private activeFlags = new Map<string, string[]>();
   private items = new Map<string, ConversationItem>();
   private itemStartedAt = new Map<string, number>();
+  private itemQuestionMetadata = new Map<
+    string,
+    Pick<ConversationItem, 'questions' | 'answeredQuestionIds'>
+  >();
   private itemContexts = new Map<string, ItemContext>();
   private contextReads = new Map<string, Promise<ConversationItem | undefined>>();
   private liveItems = new Map<string, LiveItem>();
@@ -659,6 +734,9 @@ export class CodexAdapter extends EventEmitter {
     const page = historyResult(pageResult),
       runtime = historyResult(runtimeResult);
     const contextUser = await this.contextUser(threadId, page);
+    const olderLiveIds = cursor
+      ? new Set<string>()
+      : await this.findOlderLiveItems(threadId, page, revision, generation);
     if (generation !== this.generation)
       throw new CodexError('DISCONNECTED', '读取会话时后端连接已变化，请重新同步');
     const latest = array(record(runtime).data).map(record)[0];
@@ -736,6 +814,7 @@ export class CodexAdapter extends EventEmitter {
         if (
           key.startsWith(`${threadId}:`) &&
           !ids.has(live.item.id) &&
+          !olderLiveIds.has(live.item.id) &&
           (page.nextCursor == null ||
             visibleTurns.has(live.item.turnId) ||
             live.item.turnId === thread.activeTurnId ||
@@ -748,6 +827,7 @@ export class CodexAdapter extends EventEmitter {
         if (
           key.startsWith(`${threadId}:`) &&
           !ids.has(item.id) &&
+          !olderLiveIds.has(item.id) &&
           ((this.itemRevisions.get(key) ?? 0) > revision ||
             (item.id.startsWith('outcome:') && visibleTurns.has(item.turnId)))
         ) {
@@ -794,6 +874,68 @@ export class CodexAdapter extends EventEmitter {
       JSON.stringify(history.images) === JSON.stringify(live.images)
     );
   }
+  private async findOlderLiveItems(
+    threadId: string,
+    newest: ObjectValue,
+    revision: number,
+    generation: string,
+  ): Promise<Set<string>> {
+    const olderIds = new Set<string>();
+    let cursor = typeof newest.nextCursor === 'string' ? newest.nextCursor : undefined;
+    if (!cursor || cursor.startsWith(readCursorPrefix)) return olderIds;
+    const visible = array(newest.data).map(record);
+    const visibleIds = new Set(visible.map((entry) => str(record(entry.item).id)));
+    const turns = new Set(visible.map((entry) => str(entry.turnId)));
+    const candidates = new Set(
+      [...this.liveItems.entries()]
+        .filter(
+          ([key, live]) =>
+            key.startsWith(`${threadId}:`) &&
+            !visibleIds.has(live.item.id) &&
+            turns.has(live.item.turnId),
+        )
+        .map(([, live]) => live.item.id),
+    );
+    // A long turn can advance past an entire page while no phone is reading.
+    // Its earlier notifications are not unpersisted tail items. Locate them in
+    // authoritative older pages before appending the remaining live tail.
+    const deadline = Date.now() + 3000,
+      cursors = new Set<string>();
+    let bytes = 0;
+    try {
+      for (
+        let count = 0;
+        candidates.size && cursor && count < 16 && Date.now() < deadline;
+        count++
+      ) {
+        if (cursors.has(cursor)) break;
+        cursors.add(cursor);
+        const page = await this.historyPage(threadId, cursor, deadline);
+        if (generation !== this.generation) return olderIds;
+        bytes += Buffer.byteLength(JSON.stringify(page));
+        if (bytes > 8 * 1024 * 1024) break;
+        for (const entry of array(page.data).map(record)) {
+          const raw = record(entry.item),
+            id = str(raw.id);
+          if (!candidates.delete(id)) continue;
+          olderIds.add(id);
+          const live = this.liveItems.get(`${threadId}:${id}`);
+          const item = this.finishItem(
+            threadId,
+            this.item(raw, str(entry.turnId), entry.startedAtMs),
+          );
+          if (live && live.revision <= revision && this.historyCoversLive(item, live.item)) {
+            live.item = { ...item };
+            live.confirmedThrough ??= this.snapshotSequence;
+          }
+        }
+        cursor = typeof page.nextCursor === 'string' ? page.nextCursor : undefined;
+      }
+    } catch {
+      // An unavailable older page must not discard an unconfirmed live item.
+    }
+    return olderIds;
+  }
   private contextKey(threadId: string, itemId: string): string {
     return JSON.stringify([threadId, itemId]);
   }
@@ -808,7 +950,7 @@ export class CodexAdapter extends EventEmitter {
     page: ObjectValue,
   ): Promise<ConversationItem | undefined> {
     const oldest = array(page.data).map(record).at(-1);
-    if (!oldest || record(oldest.item).type === 'userMessage') return undefined;
+    if (!oldest || isAcceptedUserItem(record(oldest.item))) return undefined;
     const itemId = str(record(oldest.item).id);
     if (!itemId) return undefined;
     const key = this.contextKey(threadId, itemId),
@@ -818,13 +960,12 @@ export class CodexAdapter extends EventEmitter {
     // Full-read fallback already has the earlier entries; do not fetch them again.
     if ('contextEntry' in page) {
       const entry = record(page.contextEntry),
-        user =
-          record(entry.item).type === 'userMessage'
-            ? this.finishItem(
-                threadId,
-                this.item(record(entry.item), str(entry.turnId), entry.startedAtMs),
-              )
-            : undefined;
+        user = isAcceptedUserItem(record(entry.item))
+          ? this.finishItem(
+              threadId,
+              this.item(record(entry.item), str(entry.turnId), entry.startedAtMs),
+            )
+          : undefined;
       this.rememberContext(key, { user });
       return user;
     }
@@ -867,7 +1008,7 @@ export class CodexAdapter extends EventEmitter {
           // Native cursors exclude their anchor. Repeated items make the
           // predecessor ambiguous, so avoid assigning a misleading question.
           if (!id || anchors.has(id)) throw new Error('Context pagination repeated an item');
-          if (raw.type === 'userMessage') {
+          if (isAcceptedUserItem(raw)) {
             const user = this.finishItem(
               threadId,
               this.item(raw, str(entry.turnId), entry.startedAtMs),
@@ -922,6 +1063,31 @@ export class CodexAdapter extends EventEmitter {
       if (this.itemStartedAt.size > 8192)
         this.itemStartedAt.delete(this.itemStartedAt.keys().next().value!);
       if (item.createdAt === undefined) item = { ...item, createdAt };
+    }
+    // Questions and accepted answers are immutable item metadata too. Some
+    // completion/history payloads omit them; retain observed fields without
+    // carrying accepted-answer state into a pending or rejected steering item.
+    const knownQuestions = this.itemQuestionMetadata.get(key);
+    const questions =
+      item.type === 'agentMessage' ? (item.questions ?? knownQuestions?.questions) : undefined;
+    const answeredQuestionIds =
+      item.type === 'userMessage' ||
+      (item.type === 'steeringUserMessage' && item.status === 'accepted')
+        ? (item.answeredQuestionIds ?? knownQuestions?.answeredQuestionIds)
+        : undefined;
+    if (questions || answeredQuestionIds) {
+      this.itemQuestionMetadata.delete(key);
+      this.itemQuestionMetadata.set(key, {
+        ...(questions ? { questions } : {}),
+        ...(answeredQuestionIds ? { answeredQuestionIds } : {}),
+      });
+      if (this.itemQuestionMetadata.size > 8192)
+        this.itemQuestionMetadata.delete(this.itemQuestionMetadata.keys().next().value!);
+      item = {
+        ...item,
+        ...(questions ? { questions } : {}),
+        ...(answeredQuestionIds ? { answeredQuestionIds } : {}),
+      };
     }
     const terminal = this.terminalTurns.get(`${threadId}:${item.turnId}`);
     // A terminated parent cannot still have a running child. Preserve items
@@ -1008,7 +1174,7 @@ export class CodexAdapter extends EventEmitter {
         entries
           .slice(0, start)
           .reverse()
-          .find((entry) => record(entry.item).type === 'userMessage') ?? null,
+          .find((entry) => isAcceptedUserItem(record(entry.item))) ?? null,
       nextCursor:
         start > 0 && first
           ? readCursorPrefix +
@@ -1527,11 +1693,14 @@ export class CodexAdapter extends EventEmitter {
     const createdAt = itemTimestamp(startedAtMs);
     let text = '',
       role: ConversationItem['role'],
-      images: string[] | undefined;
+      images: string[] | undefined,
+      questions: InputQuestion[] | undefined,
+      answeredQuestionIds: string[] | undefined;
     switch (type) {
-      case 'userMessage': {
+      case 'userMessage':
+      case 'steeringUserMessage': {
         role = 'user';
-        const content = array(raw.content).map(record);
+        const content = array(type === 'steeringUserMessage' ? raw.input : raw.content).map(record);
         text = content
           .map((c) =>
             c.type === 'text'
@@ -1547,11 +1716,19 @@ export class CodexAdapter extends EventEmitter {
           .filter((c) => c.type === 'localImage')
           .map((c) => str(c.path))
           .filter(Boolean);
+        if (isAcceptedUserItem(raw) && content.length === 1 && content[0]!.type === 'text') {
+          const reply = asyncQuestionReply(text);
+          if (reply) {
+            text = reply.text;
+            answeredQuestionIds = reply.answeredQuestionIds;
+          }
+        }
         break;
       }
       case 'agentMessage':
         role = 'assistant';
         text = str(raw.text);
+        questions = asyncQuestions(raw);
         break;
       case 'plan':
         text = str(raw.text);
@@ -1610,6 +1787,8 @@ export class CodexAdapter extends EventEmitter {
       ...(role ? { role } : {}),
       ...(str(raw.status) ? { status: str(raw.status) } : {}),
       ...(images?.length ? { images } : {}),
+      ...(questions ? { questions } : {}),
+      ...(answeredQuestionIds ? { answeredQuestionIds } : {}),
     };
   }
   private turnOutcome(turn: ObjectValue): ConversationItem {

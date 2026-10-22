@@ -1,16 +1,36 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type SetStateAction,
+} from 'react';
 import type {
   Bootstrap,
   ConversationItem,
   Device,
   ModelOption,
+  QuestionAnswer,
   SessionSettings,
   TargetSummary,
   ThreadSnapshot,
   ThreadSummary,
   WorkspaceSummary,
 } from '../shared/protocol';
-import { api, ApiError, LiveClient } from './api';
+import { api, ApiError, LiveClient, LiveCommandError } from './api';
+import { describeSync } from '../shared/sync';
+import { sanitizeDiagnosticReport } from '../shared/diagnostics';
+import { diagnostics } from './diagnostics';
+import { readLatestSnapshot } from './sync';
+import { unansweredQuestions } from '../shared/async-questions';
+import { AsyncQuestionCard } from './AsyncQuestionCard';
+import {
+  AsyncAnswerSubmissions,
+  prepareAsyncAnswer,
+  type AsyncAnswerSubmission,
+} from './async-questions';
 import {
   applyEvent,
   describeError,
@@ -60,10 +80,6 @@ const timeLabel = (time: number) =>
         minute: '2-digit',
       }).format(time)
     : '';
-const statusLabel = (thread: ThreadSummary) =>
-  ({ active: '运行中', idle: '就绪', notLoaded: '历史会话', systemError: '需要关注' })[
-    thread.status
-  ];
 export function App() {
   const [directory, setDirectory] = useState<TargetDirectory | null>(null);
   const [targetId, setTargetId] = useState(readSelectedTarget);
@@ -215,14 +231,34 @@ function TargetWorkspace({
   const authRevision = useRef(0);
   const refreshTask = useRef<Promise<void> | null>(null);
   const refreshAgain = useRef(false);
+  const refreshForChat = useRef(false);
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [checked, setChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
-  const [error, setError] = useState('');
-  const [notice, setNotice] = useState('');
+  const [error, setErrorState] = useState('');
+  const [notice, setNoticeState] = useState('');
+  const asyncErrorOwner = useRef<AsyncAnswerSubmission | null>(null);
+  const asyncNoticeOwner = useRef<AsyncAnswerSubmission | null>(null);
+  const setError = useCallback((value: SetStateAction<string>) => {
+    asyncErrorOwner.current = null;
+    setErrorState(value);
+  }, []);
+  const setNotice = useCallback((value: SetStateAction<string>) => {
+    asyncNoticeOwner.current = null;
+    setNoticeState(value);
+  }, []);
   const [browserIdentity] = useState(readBrowserIdentity);
   const [identityNotice, setIdentityNotice] = useState(browserIdentity.notice);
   const [live, setLive] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncFailed, setSyncFailed] = useState(false);
+  const syncError = useRef('');
+  const [historyOnly, setHistoryOnly] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>();
+  const [genericOutcomeUnknown, setOutcomeUnknown] = useState(false);
+  const [creationOutcomeUnknown, setCreationOutcomeUnknown] = useState(false);
+  const uncertainThreads = useRef(new Set<string>());
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [nextThreads, setNextThreads] = useState<string | null>(null);
   const [browserQuery, setBrowserQuery] = useState<BrowserQuery>(initialBrowserQuery);
@@ -234,6 +270,8 @@ function TargetWorkspace({
   const [contextPromptTop, setContextPromptTop] = useState(0);
   const [expandedPrompt, setExpandedPrompt] = useState<ConversationItem | null>(null);
   const [mobileChat, setMobileChat] = useState(false);
+  const mobileChatRef = useRef(false);
+  mobileChatRef.current = mobileChat;
   const [loading, setLoading] = useState(false);
   const [models, setModels] = useState<ModelOption[]>([]);
   const [settings, setSettings] = useState<SessionSettings>({});
@@ -241,7 +279,9 @@ function TargetWorkspace({
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const attachmentDrafts = useRef(attachmentsByThread);
-  const [sending, setSending] = useState(false);
+  const [sendingDraft, setSending] = useState(false);
+  const asyncSubmissions = useRef(new AsyncAnswerSubmissions());
+  const [, updateAsyncSubmissions] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [olderBusy, setOlderBusy] = useState(false);
   const [restoringEdit, setRestoringEdit] = useState(false);
@@ -265,6 +305,17 @@ function TargetWorkspace({
       update: ThreadSnapshot | null | ((current: ThreadSnapshot | null) => ThreadSnapshot | null),
     ) => {
       const next = typeof update === 'function' ? update(snapshotRef.current) : update;
+      if (next) {
+        const confirmed = asyncSubmissions.current.reconcile(next.thread.id, next.items);
+        if (confirmed.some((submission) => submission === asyncErrorOwner.current)) {
+          asyncErrorOwner.current = null;
+          setErrorState('');
+        }
+        if (confirmed.some((submission) => submission === asyncNoticeOwner.current)) {
+          asyncNoticeOwner.current = null;
+          setNoticeState('回答已确认');
+        }
+      }
       snapshotRef.current = next;
       setSnapshot(next);
     },
@@ -273,6 +324,7 @@ function TargetWorkspace({
   const client = useRef<LiveClient | null>(null);
   const selected = useRef<string | null>(null);
   const snapshotRequestVersion = useRef(0);
+  const selectionRevision = useRef(0);
   const restoringThread = useRef<{ threadId: string } | null>(null);
   const tracker = useRef(new SnapshotTracker());
   const browserQueryRef = useRef(browserQuery);
@@ -304,7 +356,23 @@ function TargetWorkspace({
   }, []);
   const nearBottom = useRef(true);
   const fileInput = useRef<HTMLInputElement>(null);
-  const ready = live && !!boot?.connection.connected;
+  const transportReady = live && !!boot?.connection.connected;
+  const outcomeUnknown =
+    genericOutcomeUnknown || asyncSubmissions.current.hasUnknown(selected.current);
+  const syncView = describeSync({
+    live,
+    backendConnected: !!boot?.connection.connected,
+    syncing,
+    hasSnapshot: !!snapshot,
+    historyOnly,
+    writerReadOnly: !!snapshot?.readOnly,
+    syncFailed,
+    outcomeUnknown: outcomeUnknown || creationOutcomeUnknown,
+    lastSyncedAt,
+  });
+  const ready = syncView.canWrite;
+  const sending = sendingDraft || asyncSubmissions.current.hasSending(selected.current);
+  const readOnly = historyOnly || !!snapshot?.readOnly;
   const selectedModelId = settings.model || snapshot?.thread.model;
   const selectedModelLabel = selectedModelId
     ? models.find((model) => model.id === selectedModelId)?.label || selectedModelId
@@ -314,16 +382,37 @@ function TargetWorkspace({
     snapshot?.items.find((item) => item.id === contextPromptId && item.role === 'user') ||
     (snapshot?.contextUser?.id === contextPromptId ? snapshot.contextUser : undefined);
   const setFailure = (e: unknown) => {
-    if (!(e instanceof StaleTargetRequest)) setError(describeError(e));
+    if (e instanceof StaleTargetRequest) return;
+    if (e instanceof LiveCommandError) {
+      if (selected.current) {
+        uncertainThreads.current.add(selected.current);
+        setOutcomeUnknown(true);
+      } else setCreationOutcomeUnknown(true);
+    }
+    setError(describeError(e));
+  };
+  const commandFailure = (e: unknown, id: string | null, revision: number, selection: number) => {
+    if (revision !== authRevision.current) return;
+    if (e instanceof LiveCommandError) {
+      if (id) uncertainThreads.current.add(id);
+      else setCreationOutcomeUnknown(true);
+    }
+    if (selection !== selectionRevision.current) return;
+    if (id) setFailure(e);
+    else setError(describeError(e));
   };
   const invalidateWorkspace = useCallback(() => {
     authRevision.current++;
+    selectionRevision.current++;
     restoringThread.current = null;
     setRestoringEdit(false);
     loadListVersion.current++;
     targetScope.invalidate();
     client.current?.close();
     client.current = null;
+    asyncSubmissions.current.clear();
+    asyncErrorOwner.current = null;
+    asyncNoticeOwner.current = null;
   }, [targetScope]);
   useEffect(() => () => invalidateWorkspace(), [invalidateWorkspace]);
   const chooseTarget = (id: string) => {
@@ -345,6 +434,15 @@ function TargetWorkspace({
     setBoot(null);
     setAuthRequired(true);
     setLive(false);
+    setSyncing(false);
+    setSyncFailed(false);
+    syncError.current = '';
+    setHistoryOnly(false);
+    setLastSyncedAt(undefined);
+    setOutcomeUnknown(false);
+    setCreationOutcomeUnknown(false);
+    uncertainThreads.current.clear();
+    diagnostics.clear();
     setThreads([]);
     setNextThreads(null);
     setWorkspaces([]);
@@ -367,23 +465,63 @@ function TargetWorkspace({
     async (retryWrite = false) => {
       const id = selected.current;
       const revision = authRevision.current;
-      if (!id || !client.current || (!retryWrite && restoringThread.current?.threadId === id))
-        return;
+      const connection = client.current;
+      if (!id || !connection || (!retryWrite && restoringThread.current?.threadId === id)) return;
       const version = ++snapshotRequestVersion.current;
-      const incoming = await client.current.command<ThreadSnapshot>('thread.subscribe', {
-        threadId: id,
-        ...(retryWrite ? { retryWrite: true } : {}),
-      });
-      if (
-        selected.current !== id ||
-        revision !== authRevision.current ||
-        version !== snapshotRequestVersion.current
-      )
-        return;
-      commitSnapshot((current) => tracker.current.reconcile(current, incoming));
-      return incoming;
+      const isCurrent = () =>
+        selected.current === id &&
+        revision === authRevision.current &&
+        version === snapshotRequestVersion.current;
+      const started = Date.now();
+      setSyncing(true);
+      setSyncFailed(false);
+      diagnostics.record({ at: started, layer: 'sync', action: 'snapshot', outcome: 'started' });
+      try {
+        const result = await readLatestSnapshot(
+          () =>
+            connection.command<ThreadSnapshot>('thread.subscribe', {
+              threadId: id,
+              ...(retryWrite ? { retryWrite: true } : {}),
+            }),
+          () => targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(id)}`),
+          isCurrent,
+          retryWrite,
+        );
+        const incoming = result.snapshot;
+        commitSnapshot((current) => tracker.current.reconcile(current, incoming));
+        setHistoryOnly(result.historyOnly);
+        setLastSyncedAt(Date.now());
+        setSyncFailed(false);
+        const recoveredError = syncError.current;
+        // A successful read settles read failures, never an unrelated uncertain submission.
+        if (!asyncErrorOwner.current)
+          setErrorState((current) => (current === recoveredError ? '' : current));
+        syncError.current = '';
+        diagnostics.record({
+          at: Date.now(),
+          layer: 'sync',
+          action: result.historyOnly ? 'fallback' : 'snapshot',
+          outcome: 'ok',
+          durationMs: Date.now() - started,
+        });
+        return incoming;
+      } catch (error) {
+        if (!isCurrent()) throw new StaleTargetRequest();
+        setSyncFailed(true);
+        if (!(error instanceof LiveCommandError)) syncError.current = describeError(error);
+        diagnostics.record({
+          at: Date.now(),
+          layer: 'sync',
+          action: 'snapshot',
+          outcome: 'failed',
+          durationMs: Date.now() - started,
+        });
+        throw error;
+      } finally {
+        if (isCurrent()) setSyncing(false);
+      }
     },
-    [commitSnapshot],
+    [commitSnapshot, targetApi],
   );
   const loadThreads = useCallback(
     async (cursor?: string) => {
@@ -448,19 +586,47 @@ function TargetWorkspace({
   };
   const refresh = useCallback(
     function runRefresh(): Promise<void> {
-      if (refreshTask.current) {
+      const chatVisible =
+        !!selected.current &&
+        (mobileChatRef.current || window.matchMedia('(min-width: 701px)').matches);
+      // An old catalog refresh must not hold up a newly opened/reconnected chat.
+      if (refreshTask.current && (!chatVisible || refreshForChat.current)) {
         refreshAgain.current = true;
         return refreshTask.current;
       }
       const revision = authRevision.current;
+      const selection = selectionRevision.current;
+      const snapshotVersion = snapshotRequestVersion.current;
+      const bootstrapCurrent = () =>
+        revision === authRevision.current &&
+        selection === selectionRevision.current &&
+        snapshotVersion === snapshotRequestVersion.current;
+      if (chatVisible) setSyncing(true);
       const pending = (async () => {
-        const state = await targetApi<Bootstrap>('/bootstrap');
+        let state: Bootstrap;
+        try {
+          state = await targetApi<Bootstrap>('/bootstrap');
+        } catch (error) {
+          if (!bootstrapCurrent()) throw new StaleTargetRequest();
+          setSyncFailed(!!selected.current);
+          setSyncing(false);
+          if (chatVisible) syncError.current = describeError(error);
+          throw error;
+        }
         if (revision !== authRevision.current) return;
         setBoot(state);
+        if (!state.connection.connected && bootstrapCurrent()) {
+          setSyncFailed(!!selected.current);
+          setSyncing(false);
+        }
         if (state.connection.connected) {
+          if (chatVisible) {
+            if (selection !== selectionRevision.current) return;
+            await syncSnapshot();
+            return;
+          }
           const results = await Promise.allSettled([
             loadThreads(),
-            syncSnapshot(),
             targetApi<{ data: ModelOption[] }>('/models').then((x) => {
               if (revision === authRevision.current) setModels(x.data);
             }),
@@ -471,6 +637,7 @@ function TargetWorkspace({
         }
       })();
       refreshTask.current = pending;
+      refreshForChat.current = chatVisible;
       void pending
         .finally(() => {
           if (refreshTask.current === pending) {
@@ -511,23 +678,38 @@ function TargetWorkspace({
     if (!boot?.device.id) return;
     let workspaceRefresh: ReturnType<typeof setTimeout> | undefined;
     tracker.current.reset();
+    const revision = authRevision.current;
+    let active = true;
     const connection = new LiveClient(
       {
-        status: (connected) => setLive(connected),
+        status: (connected) => {
+          if (!active || revision !== authRevision.current) return;
+          setLive(connected);
+          if (!connected) setSyncFailed(!!selected.current);
+        },
         unauthorized: () => {
           clearSession();
           setNotice('设备登录已失效，请重新配对。');
         },
         resync: () => {
+          if (!active || revision !== authRevision.current) return;
           void refresh().catch((e) => {
+            if (!active || revision !== authRevision.current) return;
             if (e instanceof ApiError && e.status === 401) clearSession();
             else setFailure(e);
           });
         },
         event: (envelope) => {
+          if (!active || revision !== authRevision.current) return;
           tracker.current.record(envelope);
           const event = envelope.event;
           if (event.type === 'connection') {
+            diagnostics.record({
+              at: Date.now(),
+              layer: 'backend',
+              action: 'connect',
+              outcome: event.connection.connected ? 'ok' : 'disconnected',
+            });
             setBoot((current) =>
               current ? { ...current, connection: event.connection } : current,
             );
@@ -567,6 +749,7 @@ function TargetWorkspace({
     };
     document.addEventListener('visibilitychange', visible);
     return () => {
+      active = false;
       clearTimeout(workspaceRefresh);
       connection.close();
       if (client.current === connection) client.current = null;
@@ -607,9 +790,9 @@ function TargetWorkspace({
     setExpandedPrompt(null);
   }, [snapshot?.thread.id]);
   useEffect(() => {
-    if (!ready || snapshot?.readOnly || snapshot?.thread.status === 'active' || sending)
+    if (!ready || readOnly || snapshot?.thread.status === 'active' || sending)
       setModelControlsOpen(false);
-  }, [ready, snapshot?.readOnly, snapshot?.thread.status, sending]);
+  }, [ready, readOnly, snapshot?.thread.status, sending]);
   useEffect(() => {
     if (nearBottom.current && timeline.current)
       timeline.current.scrollTop = timeline.current.scrollHeight;
@@ -659,12 +842,22 @@ function TargetWorkspace({
   }, [modal, creating]);
 
   async function chooseThread(id: string) {
+    const revision = authRevision.current;
+    const selection = ++selectionRevision.current;
+    setSending(false);
+    setUploading(false);
+    setOlderBusy(false);
     if (selected.current) attachmentDrafts.current.set(selected.current, attachments);
     restoringThread.current = null;
     setRestoringEdit(false);
     snapshotRequestVersion.current++;
     setContextPromptId(null);
     selected.current = id;
+    setHistoryOnly(false);
+    setSyncFailed(false);
+    setSyncing(false);
+    setLastSyncedAt(undefined);
+    setOutcomeUnknown(uncertainThreads.current.has(id));
     commitSnapshot(null);
     setLoading(true);
     setMobileChat(true);
@@ -678,7 +871,8 @@ function TargetWorkspace({
     } catch (e) {
       setFailure(e);
     } finally {
-      if (selected.current === id) setLoading(false);
+      if (revision === authRevision.current && selection === selectionRevision.current)
+        setLoading(false);
     }
   }
   async function pair(event: FormEvent) {
@@ -712,8 +906,9 @@ function TargetWorkspace({
   }
   async function createThread(event: FormEvent) {
     event.preventDefault();
-    if (!client.current) return;
+    if (!client.current || !transportReady || creationOutcomeUnknown) return;
     const revision = authRevision.current;
+    const selection = selectionRevision.current;
     setCreating(true);
     setError('');
     try {
@@ -721,9 +916,15 @@ function TargetWorkspace({
         projectId: newProject || boot?.projects[0]?.id,
         ...newSettings,
       });
-      if (revision !== authRevision.current) return;
+      if (revision !== authRevision.current || selection !== selectionRevision.current) return;
       if (selected.current) attachmentDrafts.current.set(selected.current, attachments);
+      snapshotRequestVersion.current++;
       selected.current = incoming.thread.id;
+      setHistoryOnly(false);
+      setSyncFailed(false);
+      setSyncing(false);
+      setLastSyncedAt(Date.now());
+      setOutcomeUnknown(false);
       commitSnapshot(tracker.current.reconcile(null, incoming));
       setDraft('');
       setAttachments([]);
@@ -738,17 +939,26 @@ function TargetWorkspace({
       setMobileChat(true);
       nearBottom.current = true;
     } catch (e) {
-      setFailure(e);
+      commandFailure(e, null, revision, selection);
     } finally {
-      setCreating(false);
+      if (revision === authRevision.current) setCreating(false);
     }
   }
   async function send(event: FormEvent) {
     event.preventDefault();
-    if (!snapshot || snapshotRef.current?.readOnly || !client.current || sending || uploading)
+    if (
+      !snapshot ||
+      !ready ||
+      snapshotRef.current?.readOnly ||
+      historyOnly ||
+      !client.current ||
+      sending ||
+      uploading
+    )
       return;
     const id = snapshot.thread.id;
     const revision = authRevision.current;
+    const selection = selectionRevision.current;
     const text = draft;
     const images = attachments;
     setSending(true);
@@ -766,22 +976,118 @@ function TargetWorkspace({
       if (revision !== authRevision.current) return;
       storeDraft(id, '', targetId);
       attachmentDrafts.current.delete(id);
-      if (selected.current === id) {
+      if (selection === selectionRevision.current) {
         setDraft('');
         setAttachments([]);
         nearBottom.current = true;
         setNotice('消息已发送');
       }
-      await syncSnapshot();
+      if (selection === selectionRevision.current) await syncSnapshot();
     } catch (e) {
-      setFailure(e);
+      commandFailure(e, id, revision, selection);
     } finally {
-      setSending(false);
+      if (revision === authRevision.current && selection === selectionRevision.current)
+        setSending(false);
+    }
+  }
+  async function answerAsyncQuestions(itemId: string, answers: QuestionAnswer[]) {
+    const current = snapshotRef.current;
+    const liveClient = client.current;
+    if (
+      !current ||
+      current.thread.id !== selected.current ||
+      !ready ||
+      historyOnly ||
+      current.readOnly ||
+      !liveClient ||
+      sending ||
+      uploading
+    )
+      return;
+    const id = current.thread.id;
+    const revision = authRevision.current;
+    const selection = selectionRevision.current;
+    const isCurrent = () =>
+      revision === authRevision.current &&
+      selection === selectionRevision.current &&
+      id === selected.current;
+    let prepared: ReturnType<typeof prepareAsyncAnswer>;
+    try {
+      prepared = prepareAsyncAnswer(current, itemId, answers);
+    } catch (error) {
+      setFailure(error);
+      return;
+    }
+    const submission = asyncSubmissions.current.begin(id, itemId, prepared.questionIds);
+    if (!submission) return;
+    updateAsyncSubmissions((value) => value + 1);
+    setError('');
+    setNotice('');
+    try {
+      await liveClient.command('turn.send', prepared.params);
+    } catch (error) {
+      if (revision !== authRevision.current) return;
+      const pending = asyncSubmissions.current.finish(
+        submission,
+        error instanceof LiveCommandError ? 'unknown' : undefined,
+      );
+      // Accepted history can arrive before the command's delayed failure.
+      if (!pending) return;
+      updateAsyncSubmissions((value) => value + 1);
+      if (isCurrent()) {
+        setError(describeError(error));
+        if (error instanceof LiveCommandError) asyncErrorOwner.current = submission;
+      }
+      return;
+    }
+    if (revision !== authRevision.current) return;
+    if (!asyncSubmissions.current.finish(submission, 'sent')) return;
+    updateAsyncSubmissions((value) => value + 1);
+    if (!isCurrent()) return;
+    setNotice('回答已发送，等待会话确认');
+    asyncNoticeOwner.current = submission;
+    try {
+      await syncSnapshot();
+    } catch (error) {
+      if (!isCurrent()) return;
+      setNotice('回答已发送，但最新会话同步失败。请刷新核对，无需重复提交。');
+      setFailure(error);
+    }
+  }
+  async function interruptTurn() {
+    const current = snapshotRef.current;
+    if (
+      !ready ||
+      historyOnly ||
+      current?.readOnly ||
+      !current?.thread.activeTurnId ||
+      !client.current
+    )
+      return;
+    const revision = authRevision.current;
+    const selection = selectionRevision.current;
+    try {
+      await client.current.command('turn.interrupt', {
+        threadId: current.thread.id,
+        turnId: current.thread.activeTurnId,
+      });
+      if (revision === authRevision.current && selection === selectionRevision.current)
+        setNotice('停止请求已发送');
+    } catch (error) {
+      commandFailure(error, current.thread.id, revision, selection);
     }
   }
   async function upload(files: FileList | null) {
-    if (!files?.length || !selected.current || snapshotRef.current?.readOnly) return;
+    if (
+      !files?.length ||
+      !ready ||
+      !selected.current ||
+      snapshotRef.current?.readOnly ||
+      historyOnly
+    )
+      return;
     const revision = authRevision.current;
+    const selection = selectionRevision.current;
     const id = selected.current;
     const existing = [...attachments];
     setUploading(true);
@@ -789,6 +1095,7 @@ function TargetWorkspace({
     try {
       if (existing.length + files.length > 8) throw new Error('每条消息最多添加 8 张图片。');
       for (const file of files) {
+        if (revision !== authRevision.current || selection !== selectionRevision.current) return;
         if (snapshotRef.current?.thread.id === id && snapshotRef.current.readOnly) return;
         if (
           !['image/png', 'image/jpeg', 'image/webp'].includes(file.type) ||
@@ -807,15 +1114,25 @@ function TargetWorkspace({
         if (selected.current === id) setAttachments([...existing]);
       }
     } catch (e) {
-      setFailure(e);
+      if (revision === authRevision.current && selection === selectionRevision.current)
+        setFailure(e);
     } finally {
-      setUploading(false);
-      if (fileInput.current) fileInput.current.value = '';
+      if (revision === authRevision.current && selection === selectionRevision.current) {
+        setUploading(false);
+        if (fileInput.current) fileInput.current.value = '';
+      }
     }
   }
   async function restoreEditing() {
     const id = selected.current;
-    if (!id || !ready || !snapshotRef.current?.readOnly || restoringThread.current) return;
+    if (
+      !id ||
+      !transportReady ||
+      historyOnly ||
+      !snapshotRef.current?.readOnly ||
+      restoringThread.current
+    )
+      return;
     const revision = authRevision.current;
     const request = { threadId: id };
     restoringThread.current = request;
@@ -852,6 +1169,7 @@ function TargetWorkspace({
     const id = snapshot.thread.id;
     const cursor = snapshot.nextCursor;
     const revision = authRevision.current;
+    const selection = selectionRevision.current;
     setOlderBusy(true);
     const before = timeline.current?.scrollHeight || 0;
     const scroll = timeline.current?.scrollTop || 0;
@@ -859,17 +1177,64 @@ function TargetWorkspace({
       const incoming = await targetApi<ThreadSnapshot>(
         `/threads/${encodeURIComponent(id)}?cursor=${encodeURIComponent(cursor)}`,
       );
-      if (revision === authRevision.current && selected.current === id) {
+      if (revision === authRevision.current && selection === selectionRevision.current) {
         commitSnapshot((current) => tracker.current.reconcile(current, incoming, true));
         requestAnimationFrame(() => {
-          if (revision === authRevision.current && selected.current === id && timeline.current)
+          if (
+            revision === authRevision.current &&
+            selection === selectionRevision.current &&
+            timeline.current
+          )
             timeline.current.scrollTop = scroll + timeline.current.scrollHeight - before;
         });
       }
     } catch (e) {
-      setFailure(e);
+      if (revision === authRevision.current && selection === selectionRevision.current)
+        setFailure(e);
     } finally {
-      setOlderBusy(false);
+      if (revision === authRevision.current && selection === selectionRevision.current)
+        setOlderBusy(false);
+    }
+  }
+  async function exportDiagnostics() {
+    const revision = authRevision.current;
+    setExportingDiagnostics(true);
+    const clientReport = JSON.parse(diagnostics.export('web'));
+    let gatewayReport: unknown = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    try {
+      timer = setTimeout(() => controller.abort(), 2000);
+      try {
+        const report = await api<unknown>(targetPath(targetId, '/diagnostics', legacy), {
+          signal: controller.signal,
+        });
+        gatewayReport = JSON.parse(sanitizeDiagnosticReport(JSON.stringify(report), 'gateway'));
+      } catch {
+        // Local export remains available while offline or against an older gateway.
+      }
+      if (revision !== authRevision.current) return;
+      const bundle = {
+        version: 1,
+        client: clientReport,
+        gateway: gatewayReport,
+      };
+      const url = URL.createObjectURL(
+        new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' }),
+      );
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `codex-phone-diagnostics-${Date.now()}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice('连接诊断已导出，仅包含连接指标，不含消息正文。');
+    } catch (error) {
+      if (revision === authRevision.current) setFailure(error);
+    } finally {
+      clearTimeout(timer);
+      if (revision === authRevision.current) setExportingDiagnostics(false);
     }
   }
   async function openSettings() {
@@ -1045,7 +1410,7 @@ function TargetWorkspace({
           )}
           <button
             className="new-thread"
-            disabled={!ready}
+            disabled={!transportReady}
             onClick={() => {
               setNewProject(
                 boot.projects.find((project) => project.path === browserQuery.workspace)?.id ||
@@ -1085,9 +1450,10 @@ function TargetWorkspace({
         />
         <footer className="sidebar-foot">
           <button onClick={() => void openSettings()}>
-            <span className={`connection-dot ${ready ? '' : 'offline'}`} />
+            <span className={`connection-dot ${transportReady ? '' : 'offline'}`} />
             <span>
-              {targetName} · {ready ? '已连接' : '等待连接'}
+              {targetName} ·{' '}
+              {snapshot ? syncView.label : transportReady ? '连接已建立' : '等待连接'}
               <small>{boot.device.name}</small>
             </span>
             <Icon name="settings" />
@@ -1110,15 +1476,13 @@ function TargetWorkspace({
             </span>
           </div>
           <div className="header-actions">
-            <span className="connection-pill">
-              <span className={`connection-dot ${ready ? '' : 'offline'}`} />
-              {snapshot
-                ? snapshot.readOnly
-                  ? '只读'
-                  : statusLabel(snapshot.thread)
-                : ready
-                  ? '已连接'
-                  : '离线'}
+            <span className="connection-pill" title={syncView.detail}>
+              <span className={`connection-dot ${transportReady ? '' : 'offline'}`} />
+              {selected.current || outcomeUnknown || creationOutcomeUnknown
+                ? syncView.label
+                : transportReady
+                  ? '连接已建立'
+                  : '等待连接'}
             </span>
             <button
               className="icon-button"
@@ -1140,11 +1504,48 @@ function TargetWorkspace({
             </button>
           </div>
         </header>
-        {!boot.connection.connected && (
-          <div className="notice connecting" role="status">
-            {boot.connection.message}。网关将自动重连。
+        <div className={`sync-status sync-${syncView.phase}`} role="status">
+          <div>
+            <strong>
+              {selected.current || outcomeUnknown || creationOutcomeUnknown
+                ? syncView.label
+                : transportReady
+                  ? '连接已建立'
+                  : '正在恢复连接'}
+            </strong>
+            <p>
+              {selected.current || outcomeUnknown || creationOutcomeUnknown
+                ? syncView.detail
+                : '选择会话后开始同步消息。'}
+            </p>
           </div>
-        )}
+          <div className="sync-status-actions">
+            {(outcomeUnknown || creationOutcomeUnknown) && (
+              <button
+                className="secondary"
+                onClick={() => {
+                  if (selected.current) {
+                    uncertainThreads.current.delete(selected.current);
+                    asyncSubmissions.current.confirmUnknown(selected.current);
+                    updateAsyncSubmissions((value) => value + 1);
+                  }
+                  setOutcomeUnknown(false);
+                  setCreationOutcomeUnknown(false);
+                  setError('');
+                }}
+              >
+                我已核对
+              </button>
+            )}
+            <button
+              className="secondary"
+              disabled={exportingDiagnostics}
+              onClick={() => void exportDiagnostics()}
+            >
+              {exportingDiagnostics ? '正在导出…' : '导出连接诊断'}
+            </button>
+          </div>
+        </div>
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>
@@ -1168,13 +1569,13 @@ function TargetWorkspace({
               <br />
               或者让一个新想法开始发生。
             </p>
-            <button className="primary" disabled={!ready} onClick={() => setModal('new')}>
+            <button className="primary" disabled={!transportReady} onClick={() => setModal('new')}>
               <Icon name="plus" /> 新建会话
             </button>
           </div>
         ) : (
           <>
-            {snapshot.readOnly && (
+            {snapshot.readOnly && !historyOnly && (
               <div className="read-only-banner" role="status">
                 <div>
                   <strong>只读会话</strong>
@@ -1183,7 +1584,7 @@ function TargetWorkspace({
                 <button
                   type="button"
                   className="secondary"
-                  disabled={!ready || restoringEdit}
+                  disabled={!transportReady || restoringEdit}
                   onClick={() => void restoreEditing()}
                 >
                   {restoringEdit ? '正在尝试…' : '尝试恢复编辑'}
@@ -1212,15 +1613,25 @@ function TargetWorkspace({
                     </button>
                   )}
                   {snapshot.items.map((item) => (
-                    <Message item={item} targetId={targetId} key={item.id} />
+                    <Fragment key={item.id}>
+                      {(!item.questions?.length || item.text.trim() || !!item.images?.length) && (
+                        <Message item={item} targetId={targetId} />
+                      )}
+                      {!!item.questions?.length && (
+                        <AsyncQuestionCard
+                          questions={unansweredQuestions(item, snapshot.items)}
+                          state={asyncSubmissions.current.get(snapshot.thread.id, item.id)}
+                          connected={ready && !readOnly && !sending && !uploading}
+                          answer={(answers) => answerAsyncQuestions(item.id, answers)}
+                        />
+                      )}
+                    </Fragment>
                   ))}
                   {!snapshot.items.length && (
                     <div className="empty-state compact">
-                      <h2>{snapshot.readOnly ? '暂无历史消息' : '一切从你的想法开始'}</h2>
+                      <h2>{readOnly ? '暂无历史消息' : '一切从你的想法开始'}</h2>
                       <p>
-                        {snapshot.readOnly
-                          ? '刷新可读取其他客户端的新消息。'
-                          : '描述任务，或附上一张截图。'}
+                        {readOnly ? '刷新可读取其他客户端的新消息。' : '描述任务，或附上一张截图。'}
                       </p>
                     </div>
                   )}
@@ -1229,14 +1640,32 @@ function TargetWorkspace({
                     <RequestCard
                       key={request.id}
                       request={request}
-                      connected={ready && !snapshot.readOnly}
+                      connected={ready && !readOnly && !sending}
                       answer={async (requestId, answer) => {
-                        if (snapshotRef.current?.readOnly) return;
+                        if (!ready || historyOnly || snapshotRef.current?.readOnly) return;
                         const revision = authRevision.current;
-                        await client.current!.command('request.respond', { requestId, ...answer });
-                        if (revision !== authRevision.current) return;
-                        setNotice('回答已发送，等待电脑更新执行状态');
-                        await syncSnapshot();
+                        const selection = selectionRevision.current;
+                        const id = selected.current;
+                        try {
+                          await client.current!.command('request.respond', {
+                            requestId,
+                            ...answer,
+                          });
+                          if (
+                            revision !== authRevision.current ||
+                            selection !== selectionRevision.current
+                          )
+                            return;
+                          setNotice('回答已发送，等待电脑更新执行状态');
+                          await syncSnapshot();
+                        } catch (error) {
+                          commandFailure(error, id, revision, selection);
+                          if (
+                            revision === authRevision.current &&
+                            selection === selectionRevision.current
+                          )
+                            throw error;
+                        }
                       }}
                     />
                   ))}
@@ -1296,9 +1725,7 @@ function TargetWorkspace({
                     onChange={(value) => {
                       if (!snapshotRef.current?.readOnly) setSettings(value);
                     }}
-                    disabled={
-                      !ready || snapshot.readOnly || snapshot.thread.status === 'active' || sending
-                    }
+                    disabled={!ready || readOnly || snapshot.thread.status === 'active' || sending}
                     planAvailable={boot.capabilities.planMode}
                   />
                 </div>
@@ -1312,7 +1739,7 @@ function TargetWorkspace({
                       <button
                         type="button"
                         aria-label={`移除 ${image.name}`}
-                        disabled={snapshot.readOnly || sending || uploading}
+                        disabled={readOnly || sending || uploading}
                         onClick={() => {
                           if (snapshotRef.current?.readOnly) return;
                           const updated = attachments.filter((x) => x.id !== image.id);
@@ -1331,15 +1758,17 @@ function TargetWorkspace({
                   aria-label="发送给 Codex 的消息"
                   value={draft}
                   placeholder={
-                    snapshot.readOnly
-                      ? '只读模式，恢复编辑后可发送消息'
-                      : snapshot.thread.status === 'active'
-                        ? '追加一条指令…'
-                        : '描述你想做的事…'
+                    historyOnly
+                      ? '正在读取历史，实时同步恢复后可发送'
+                      : readOnly
+                        ? '只读模式，恢复编辑后可发送消息'
+                        : snapshot.thread.status === 'active'
+                          ? '追加一条指令…'
+                          : '描述你想做的事…'
                   }
                   maxLength={64000}
                   rows={3}
-                  disabled={snapshot.readOnly || sending}
+                  disabled={readOnly || sending}
                   onChange={(e) => {
                     if (snapshotRef.current?.readOnly) return;
                     setDraft(e.target.value);
@@ -1364,9 +1793,7 @@ function TargetWorkspace({
                     aria-expanded={modelControlsOpen}
                     aria-controls="composer-model-settings"
                     title={`${selectedModelLabel} · ${selectedEffortLabel}`}
-                    disabled={
-                      !ready || snapshot.readOnly || snapshot.thread.status === 'active' || sending
-                    }
+                    disabled={!ready || readOnly || snapshot.thread.status === 'active' || sending}
                     onClick={() => setModelControlsOpen((open) => !open)}
                     onKeyDown={(event) => {
                       if (event.key === 'Escape') setModelControlsOpen(false);
@@ -1385,7 +1812,7 @@ function TargetWorkspace({
                     accept="image/png,image/jpeg,image/webp"
                     multiple
                     hidden
-                    disabled={snapshot.readOnly}
+                    disabled={readOnly}
                     onChange={(e) => void upload(e.target.files)}
                   />
                   <button
@@ -1395,7 +1822,7 @@ function TargetWorkspace({
                     title={uploading ? '正在上传图片…' : '添加图片'}
                     disabled={
                       !ready ||
-                      snapshot.readOnly ||
+                      readOnly ||
                       !boot.capabilities.images ||
                       uploading ||
                       sending ||
@@ -1412,17 +1839,8 @@ function TargetWorkspace({
                         className="secondary composer-stop-button"
                         aria-label="停止"
                         title="停止当前任务"
-                        disabled={!ready || snapshot.readOnly}
-                        onClick={() => {
-                          if (snapshotRef.current?.readOnly) return;
-                          void client.current
-                            ?.command('turn.interrupt', {
-                              threadId: snapshot.thread.id,
-                              turnId: snapshot.thread.activeTurnId,
-                            })
-                            .then(() => setNotice('停止请求已发送'))
-                            .catch(setFailure);
-                        }}
+                        disabled={!ready || readOnly}
+                        onClick={() => void interruptTurn()}
                       >
                         <Icon name="stop" />
                       </button>
@@ -1433,7 +1851,7 @@ function TargetWorkspace({
                       title={snapshot.thread.status === 'active' ? '追加到当前任务' : '发送消息'}
                       disabled={
                         !ready ||
-                        snapshot.readOnly ||
+                        readOnly ||
                         sending ||
                         uploading ||
                         (!draft.trim() && !attachments.length) ||
@@ -1446,7 +1864,7 @@ function TargetWorkspace({
                 </div>
               </div>
               <div className="composer-caption" role="status">
-                {snapshot.readOnly
+                {readOnly
                   ? notice || '草稿与图片已保留。只读时无法发送、停止任务或处理确认。'
                   : snapshot.thread.canAcceptDirectInput === false
                     ? '此会话暂不接受远程输入，请在电脑处理。'
@@ -1508,6 +1926,24 @@ function TargetWorkspace({
                   disabled={creating}
                 />
                 <p className="notice">在所选项目中开始新会话，权限沿用电脑设置。</p>
+                {creationOutcomeUnknown && (
+                  <div className="read-only-banner" role="status">
+                    <div>
+                      <strong>创建结果待确认</strong>
+                      <p>请先在会话列表中核对，避免重复创建。</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary"
+                      onClick={() => {
+                        setCreationOutcomeUnknown(false);
+                        setError('');
+                      }}
+                    >
+                      我已核对
+                    </button>
+                  </div>
+                )}
                 {error && <p className="error-banner">{error}</p>}
                 <div className="modal-actions">
                   <button
@@ -1520,7 +1956,9 @@ function TargetWorkspace({
                   </button>
                   <button
                     className="primary"
-                    disabled={creating || !ready || !boot.projects.length}
+                    disabled={
+                      creating || creationOutcomeUnknown || !transportReady || !boot.projects.length
+                    }
                   >
                     {creating ? '正在创建…' : '创建会话'}
                     <Icon name="arrow" />
@@ -1530,7 +1968,7 @@ function TargetWorkspace({
             ) : (
               <div className="settings-panel">
                 <div className="connection-pill">
-                  <span className={`connection-dot ${ready ? '' : 'offline'}`} />
+                  <span className={`connection-dot ${transportReady ? '' : 'offline'}`} />
                   {boot.connection.message}
                 </div>
                 <p className="notice">

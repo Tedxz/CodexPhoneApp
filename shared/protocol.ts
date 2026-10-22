@@ -32,6 +32,10 @@ export interface ConversationItem {
   createdAt?: number;
   status?: string;
   images?: string[];
+  /** Async questions attached to an assistant message, with stable reply IDs. */
+  questions?: InputQuestion[];
+  /** Question IDs confirmed by an accepted user message. */
+  answeredQuestionIds?: string[];
 }
 export interface InputQuestion {
   id: string;
@@ -52,6 +56,10 @@ export interface PendingRequest {
 export interface RequestAnswer {
   decision?: 'accept' | 'decline' | 'cancel';
   answers?: Record<string, string[]>;
+}
+export interface QuestionAnswer {
+  id: string;
+  answers: string[];
 }
 export interface ThreadSnapshot {
   thread: ThreadSummary;

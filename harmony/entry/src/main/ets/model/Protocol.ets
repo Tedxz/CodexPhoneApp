@@ -36,6 +36,8 @@ export interface ConversationItem {
   createdAt?: number;
   status?: string;
   images?: string[];
+  questions?: InputQuestion[];
+  answeredQuestionIds?: string[];
 }
 
 export interface QuestionOption {

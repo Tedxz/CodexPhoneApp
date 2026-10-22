@@ -206,6 +206,39 @@ test('target catalog is authenticated and independent; legacy routes remain loca
   }
 });
 
+test('diagnostic request histories and backend state are isolated by target', async () => {
+  const f = await fixture();
+  try {
+    assert.equal((await f.request('/api/v1/targets/remote/diagnostics', {}, false)).status, 401);
+    await f.request('/api/v1/threads/private-local-thread');
+    await f.request('/api/v1/targets/remote/workspaces');
+    f.remote.connection = {
+      connected: false,
+      message: 'private-remote-error ssh://private-host/private-key',
+      sharedBackend: true,
+    };
+    f.remote.emit('event', { type: 'connection', connection: f.remote.connection });
+    const local = await (await f.request('/api/v1/diagnostics')).json();
+    const remoteResponse = await f.request('/api/v1/targets/remote/diagnostics');
+    assert.equal(remoteResponse.status, 200);
+    const remote = await remoteResponse.json();
+    assert.ok(local.events.some((event: any) => event.operation === 'snapshot'));
+    assert.ok(!local.events.some((event: any) => event.operation === 'workspaces'));
+    assert.ok(!local.events.some((event: any) => event.outcome === 'unavailable'));
+    assert.ok(remote.events.some((event: any) => event.operation === 'workspaces'));
+    assert.ok(!remote.events.some((event: any) => event.operation === 'snapshot'));
+    assert.ok(
+      remote.events.some(
+        (event: any) => event.layer === 'backend' && event.outcome === 'unavailable',
+      ),
+    );
+    assert.ok(!JSON.stringify({ local, remote }).includes('private-'));
+    assert.equal((await f.request('/api/v1/targets/missing/diagnostics')).status, 404);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('same request, thread and approval identifiers on two targets stay independent', async () => {
   const f = await fixture();
   try {

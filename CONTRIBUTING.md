@@ -18,23 +18,29 @@ npm run check
 
 ## 常用命令
 
-| 命令                     | 用途                                    |
-| ------------------------ | --------------------------------------- |
-| `npm run dev`            | 运行开发网关，读取本地配置              |
-| `npm run web:dev`        | 启动网页开发服务器                      |
-| `npm run build`          | TypeScript 检查与网页生产构建           |
-| `npm run format`         | 使用 Prettier 格式化受支持文件          |
-| `npm run format:check`   | 检查格式                                |
-| `npm test`               | 运行隔离自动测试，无需真实 Codex 或手机 |
-| `npm run check`          | 依次检查格式、自动测试与网页构建        |
-| `npm run harmony:doctor` | 检查本机 DevEco 环境                    |
-| `npm run harmony:build`  | 编译未签名 HAP                          |
+| 命令                      | 用途                                    |
+| ------------------------- | --------------------------------------- |
+| `npm run dev`             | 运行开发网关，读取本地配置              |
+| `npm run web:dev`         | 启动网页开发服务器                      |
+| `npm run build`           | TypeScript 检查与网页生产构建           |
+| `npm run format`          | 使用 Prettier 格式化受支持文件          |
+| `npm run format:check`    | 检查格式                                |
+| `npm test`                | 运行隔离自动测试，无需真实 Codex 或手机 |
+| `npm run generate:shared` | 从共享源码生成原生同步状态与诊断模块    |
+| `npm run check:shared`    | 检查原生生成文件是否与共享源码一致      |
+| `npm run check`           | 依次检查生成文件、格式、测试与网页构建  |
+| `npm run harmony:doctor`  | 检查本机 DevEco 环境                    |
+| `npm run harmony:build`   | 编译未签名 HAP                          |
 
 网页开发需要同时运行网关和 Vite。把 `http://127.0.0.1:5173` 加入本机配置的 `allowedOrigins`，重启网关，然后运行 `npm run pair -- --url http://127.0.0.1:5173`。
 
 ## 模块与验证
 
 项目模块见 [README](README.md#架构与模块)。网关与网页共用 `shared/protocol.ts`，原生协议位于 `harmony/entry/src/main/ets/model/Protocol.ets`。接口变更需同步两种类型与 [API 文档](docs/API.md)，验证两种客户端的行为及旧接口兼容性。
+
+同步状态以 `shared/sync.ts` 为准，诊断字段过滤与容量限制以 `shared/diagnostics.ts` 为准。修改后先格式化共享源码，再运行 `npm run generate:shared`，一并提交生成的 `model/Sync.ets` 和 `model/Diagnostics.ets`；不要直接编辑生成文件。共享源码须保持 ArkTS 可编译的语法。`check:shared` 已纳入 `npm run check`，一致性测试还会执行两端的真实状态逻辑，覆盖重复事件、序号缺口、网关重启、迟到快照和历史分页。
+
+异步问题的未答状态和回答封装以 `shared/async-questions.ts` 为准，同一生成命令更新原生 `model/AsyncQuestions.ets`。协议字段变更还需同步两端的 `ConversationItem` 与状态合并逻辑，验证已答状态不会被迟到的简略消息或历史分页清除。
 
 按变更选择必要验证：文档应检查链接和命令；行为变更应补充能捕获回归的测试；原生源码和资源变更需执行真实 ArkTS 构建，界面变更还需在模拟器或设备上检查。`npm run check` 中的原生逻辑测试使用系统 API 替身，不能替代 SDK 编译与真机验证。
 

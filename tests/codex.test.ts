@@ -2400,3 +2400,413 @@ test('a socket connection failure rejects promptly and remains honestly disconne
   assert.equal(adapter.connection.sharedBackend, true);
   assert.equal(adapter.capabilities.liveControl, false);
 });
+
+test('older live notifications from a long turn cannot appear after its persisted final answer', async (t) => {
+  const old = {
+    id: 'old-tool',
+    type: 'commandExecution',
+    command: 'pwd',
+    status: 'completed',
+    exitCode: 0,
+  };
+  const final = { id: 'final', type: 'agentMessage', text: 'complete final answer' };
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: [{ turnId: 'long-turn', item: message.params.cursor ? old : final }],
+        nextCursor: message.params.cursor ? null : 'older',
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  f.socket.push({
+    method: 'item/completed',
+    params: { threadId: 'thread-1', turnId: 'long-turn', item: old },
+  });
+  const latest = await f.adapter.snapshot('thread-1');
+  assert.deepEqual(
+    latest.items.map((i) => i.id),
+    ['final'],
+  );
+  assert.equal(latest.nextCursor, 'older');
+  const older = await f.adapter.snapshot('thread-1', latest.nextCursor!);
+  assert.deepEqual(
+    older.items.map((i) => i.id),
+    ['old-tool'],
+  );
+  assert.deepEqual(
+    (await f.adapter.snapshot('thread-1')).items.map((i) => i.id),
+    ['final'],
+  );
+});
+
+test('finding persisted old overlays still preserves an unpersisted live tail and newer text on older pages', async (t) => {
+  const old = { id: 'old-message', type: 'agentMessage', text: 'persisted' };
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 'long-turn',
+            item: message.params.cursor
+              ? old
+              : { id: 'latest', type: 'agentMessage', text: 'latest persisted' },
+          },
+        ],
+        nextCursor: message.params.cursor ? null : 'older',
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  for (const item of [
+    { ...old, text: 'persisted plus live update' },
+    { id: 'live-tail', type: 'agentMessage', text: 'unpersisted' },
+  ])
+    f.socket.push({
+      method: 'item/completed',
+      params: { threadId: 'thread-1', turnId: 'long-turn', item },
+    });
+  const latest = await f.adapter.snapshot('thread-1');
+  assert.deepEqual(
+    latest.items.map((i) => i.id),
+    ['latest', 'live-tail'],
+  );
+  const older = await f.adapter.snapshot('thread-1', 'older');
+  assert.equal(older.items[0].text, 'persisted plus live update');
+});
+
+test('async question history preserves original IDs, options and question-only messages', async (t) => {
+  const raw = [
+    {
+      id: 'async-question',
+      type: 'agentMessage',
+      text: '',
+      delivery: 'async',
+      questions: [
+        { title: '选择颜色？', options: ['绿色', '蓝色'] },
+        { title: 123, options: ['invalid'] },
+        { title: '补充说明', options: null },
+        { title: 'bad options', options: [1] },
+        { title: '最后一题', options: [] },
+      ],
+    },
+    {
+      id: 'ordinary-message',
+      type: 'agentMessage',
+      text: 'ordinary',
+      delivery: null,
+      questions: [{ title: 'not async', options: ['A'] }],
+    },
+  ];
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: raw.map((item) => ({ turnId: 'turn-questions', item })),
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const snapshot = await f.adapter.snapshot('thread-1');
+  const item = snapshot.items.find((entry) => entry.id === 'async-question')!;
+  assert.equal(item.role, 'assistant');
+  assert.equal(item.text, '');
+  assert.deepEqual(item.questions, [
+    {
+      id: JSON.stringify(['request_user_input_async', 'async-question', 0]),
+      question: '选择颜色？',
+      options: [{ label: '绿色' }, { label: '蓝色' }],
+    },
+    {
+      id: JSON.stringify(['request_user_input_async', 'async-question', 2]),
+      question: '补充说明',
+    },
+    {
+      id: JSON.stringify(['request_user_input_async', 'async-question', 4]),
+      question: '最后一题',
+    },
+  ]);
+  assert.equal(
+    snapshot.items.find((entry) => entry.id === 'ordinary-message')?.questions,
+    undefined,
+  );
+});
+
+const questionReply = (answer = '绿色', id = 'async-question', index = 0): string =>
+  `<send_user_message_question_reply>\n${JSON.stringify([
+    {
+      questionItemId: JSON.stringify(['request_user_input_async', id, index]),
+      question: '选择颜色？',
+      answer,
+    },
+  ])}\n</send_user_message_question_reply>`;
+
+test('accepted async replies normalize readable Unicode answers from history', async (t) => {
+  const text = questionReply('其他：绿色 🌲\n带有 "引号" 与 <标签>');
+  const raw = [
+    { id: 'user-reply', type: 'userMessage', content: [{ type: 'text', text }] },
+    {
+      id: 'steer-reply',
+      type: 'steeringUserMessage',
+      status: 'accepted',
+      input: [{ type: 'text', text }],
+    },
+    ...['pending', 'rejected'].map((status) => ({
+      id: `steer-${status}`,
+      type: 'steeringUserMessage',
+      status,
+      input: [{ type: 'text', text }],
+    })),
+  ];
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: raw.map((item) => ({ turnId: 'turn-answers', item })),
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const snapshot = await f.adapter.snapshot('thread-1');
+  for (const id of ['user-reply', 'steer-reply']) {
+    const item = snapshot.items.find((entry) => entry.id === id)!;
+    assert.equal(item.role, 'user');
+    assert.equal(item.text, '选择颜色？\n其他：绿色 🌲\n带有 "引号" 与 <标签>');
+    assert.deepEqual(item.answeredQuestionIds, [
+      JSON.stringify(['request_user_input_async', 'async-question', 0]),
+    ]);
+  }
+  for (const id of ['steer-pending', 'steer-rejected']) {
+    const item = snapshot.items.find((entry) => entry.id === id)!;
+    assert.equal(item.role, 'user');
+    assert.equal(item.text, text);
+    assert.equal(item.answeredQuestionIds, undefined);
+  }
+});
+
+test('malformed or embedded question reply wrappers remain ordinary user text', async (t) => {
+  const valid = questionReply();
+  const wrap = (value: unknown): string =>
+    `<send_user_message_question_reply>\n${JSON.stringify(value)}\n</send_user_message_question_reply>`;
+  const answer = {
+    questionItemId: JSON.stringify(['request_user_input_async', 'async-question', 0]),
+    question: '选择颜色？',
+    answer: '绿色',
+  };
+  const invalid = [
+    `ordinary text\n${valid}`,
+    `${valid}\nordinary text`,
+    '<send_user_message_question_reply>bad JSON</send_user_message_question_reply>',
+    wrap([]),
+    wrap(answer),
+    wrap([answer, answer]),
+    wrap([{ ...answer, answer: '' }]),
+    wrap([{ ...answer, answer: null }]),
+    wrap([{ ...answer, unexpected: true }]),
+    wrap([{ ...answer, questionItemId: 'raw-id' }]),
+    ...[
+      ['other_method', 'id', 0],
+      ['request_user_input_async', '', 0],
+      ['request_user_input_async', 'id', -1],
+      ['request_user_input_async', 'id', 0.5],
+      ['request_user_input_async', 'id', 0, 'extra'],
+    ].map((id) => wrap([{ ...answer, questionItemId: JSON.stringify(id) }])),
+  ];
+  const f = fixture(t);
+  await f.adapter.connect();
+  for (const [index, text] of invalid.entries()) {
+    f.socket.push({
+      method: 'item/completed',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-replies',
+        item: { id: `invalid-${index}`, type: 'userMessage', content: [{ type: 'text', text }] },
+      },
+    });
+    const event = f.events.at(-1)!;
+    assert.equal(event.type, 'item.updated');
+    if (event.type === 'item.updated') {
+      assert.equal(event.item.text, text);
+      assert.equal(event.item.answeredQuestionIds, undefined);
+    }
+  }
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'turn-replies',
+      item: {
+        id: 'mixed-content',
+        type: 'userMessage',
+        content: [
+          { type: 'text', text: valid },
+          { type: 'image', url: 'https://example.test/image' },
+        ],
+      },
+    },
+  });
+  const event = f.events.at(-1)!;
+  assert.equal(event.type, 'item.updated');
+  if (event.type === 'item.updated') {
+    assert.equal(event.item.text, `${valid}\n[图片]`);
+    assert.equal(event.item.answeredQuestionIds, undefined);
+  }
+});
+
+test('async question metadata survives live deltas, omitted fields, stale history and reconnect', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  const params = { threadId: 'thread-1', turnId: 'turn-0' };
+  const question = { title: '继续？', options: ['继续', '暂停'] };
+  f.socket.push({
+    method: 'item/started',
+    params: {
+      ...params,
+      startedAtMs: 1_800_000_001_234,
+      item: {
+        id: 'assistant-0',
+        type: 'agentMessage',
+        text: '',
+        delivery: 'async',
+        questions: [question],
+      },
+    },
+  });
+  f.socket.push({
+    method: 'item/agentMessage/delta',
+    params: { ...params, itemId: 'assistant-0', delta: 'answer' },
+  });
+  f.socket.push({
+    method: 'item/completed',
+    params: { ...params, item: { id: 'assistant-0', type: 'agentMessage', text: 'answer' } },
+  });
+  const completion = f.events.at(-1)!;
+  assert.equal(completion.type, 'item.updated');
+  if (completion.type === 'item.updated') {
+    assert.equal(completion.item.questions?.[0]?.question, '继续？');
+    assert.equal(completion.item.createdAt, 1_800_000_001_234);
+  }
+  for (let read = 0; read < 2; read++) {
+    const snapshot = await f.adapter.snapshot('thread-1');
+    const item = snapshot.items.find((entry) => entry.id === 'assistant-0')!;
+    assert.equal(item.questions?.[0]?.question, '继续？');
+    assert.equal(item.createdAt, 1_800_000_001_234);
+  }
+  f.socket.terminate();
+  await f.adapter.connect();
+  const restored = await f.adapter.snapshot('thread-1');
+  assert.equal(
+    restored.items.find((entry) => entry.id === 'assistant-0')?.questions?.[0]?.question,
+    '继续？',
+  );
+  const otherThread = await f.adapter.snapshot('thread-2');
+  assert.equal(otherThread.items.find((entry) => entry.id === 'assistant-0')?.questions, undefined);
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      ...params,
+      turnId: 'different-turn',
+      item: { id: 'assistant-0', type: 'agentMessage', text: 'new turn' },
+    },
+  });
+  const otherTurn = f.events.at(-1)!;
+  assert.equal(otherTurn.type, 'item.updated');
+  if (otherTurn.type === 'item.updated') assert.equal(otherTurn.item.questions, undefined);
+});
+
+test('accepted live async answer metadata is retained without marking pending steering accepted', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  const params = { threadId: 'thread-1', turnId: 'turn-answer' };
+  const id = JSON.stringify(['request_user_input_async', 'async-question', 0]);
+  const item = {
+    id: 'steer-answer',
+    type: 'steeringUserMessage',
+    status: 'accepted',
+    input: [{ type: 'text', text: questionReply() }],
+  };
+  for (const input of [item.input, []]) {
+    f.socket.push({ method: 'item/completed', params: { ...params, item: { ...item, input } } });
+    const event = f.events.at(-1)!;
+    assert.equal(event.type, 'item.updated');
+    if (event.type === 'item.updated') assert.deepEqual(event.item.answeredQuestionIds, [id]);
+  }
+  for (const status of ['pending', 'rejected']) {
+    f.socket.push({ method: 'item/completed', params: { ...params, item: { ...item, status } } });
+    const event = f.events.at(-1)!;
+    assert.equal(event.type, 'item.updated');
+    if (event.type === 'item.updated') assert.equal(event.item.answeredQuestionIds, undefined);
+  }
+});
+
+test('persisted async question metadata enriches newer live text without shortening it', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 'turn-0',
+            item: {
+              id: 'assistant-0',
+              type: 'agentMessage',
+              text: 'answer',
+              delivery: 'async',
+              questions: [{ title: '选一个', options: ['甲', '乙'] }],
+            },
+          },
+        ],
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  f.socket.push({
+    method: 'item/started',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'turn-0',
+      item: { id: 'assistant-0', type: 'agentMessage', text: 'answer plus newer live text' },
+    },
+  });
+  const snapshot = await f.adapter.snapshot('thread-1');
+  assert.equal(snapshot.items[0]?.text, 'answer plus newer live text');
+  assert.equal(snapshot.items[0]?.questions?.[0]?.question, '选一个');
+});
+
+test('paginated context uses the nearest accepted async answer and skips pending steering', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      const items = message.params.cursor
+        ? ['pending', 'rejected', 'accepted'].map((status) => ({
+            id: `steer-${status}`,
+            type: 'steeringUserMessage',
+            status,
+            input: [{ type: 'text', text: questionReply() }],
+          }))
+        : [{ id: 'latest', type: 'agentMessage', text: '收到绿色' }];
+      socket.reply(message, {
+        data: items.map((item) => ({ turnId: 'turn-0', item })),
+        nextCursor: message.params.cursor ? null : 'older',
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const snapshot = await f.adapter.snapshot('thread-1');
+  assert.equal(snapshot.contextUser?.id, 'steer-accepted');
+  assert.equal(snapshot.contextUser?.text, '选择颜色？\n绿色');
+  assert.deepEqual(snapshot.contextUser?.answeredQuestionIds, [
+    JSON.stringify(['request_user_input_async', 'async-question', 0]),
+  ]);
+});

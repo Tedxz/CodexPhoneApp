@@ -10,7 +10,9 @@ function copyItem(item: ConversationItem, text: string, status: string | undefin
     text: text,
     createdAt: item.createdAt,
     status: status,
-    images: item.images
+    images: item.images,
+    questions: item.questions,
+    answeredQuestionIds: item.answeredQuestionIds
   };
 }
 
@@ -33,13 +35,13 @@ export function mergeItems(previous: ConversationItem[], incoming: ConversationI
   previous.forEach((item: ConversationItem) => entries.set(item.id, item));
   incoming.forEach((item: ConversationItem) => {
     const previousItem = entries.get(item.id);
+    const retained = copyItem(item, item.text, item.status);
     if (!validMessageTime(item.createdAt) && previousItem && validMessageTime(previousItem.createdAt)) {
-      const retained = copyItem(item, item.text, item.status);
       retained.createdAt = previousItem.createdAt;
-      entries.set(item.id, retained);
-    } else {
-      entries.set(item.id, item);
     }
+    if (item.questions === undefined && previousItem?.questions !== undefined) retained.questions = previousItem.questions;
+    if (item.answeredQuestionIds === undefined && previousItem?.answeredQuestionIds !== undefined) retained.answeredQuestionIds = previousItem.answeredQuestionIds;
+    entries.set(item.id, retained);
   });
   const outcomes = new Map<string, string>();
   entries.forEach((item: ConversationItem) => {

@@ -3,7 +3,7 @@ import { KeyboardAvoidMode } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { WorkspaceSection, workspaceBottomRoot, workspacePathLabel, workspaceSections } from '../model/Workspaces';
 import { AppStore, ServerEntry } from '../state/AppStore';
-import { Attachment, ConversationItem, Device, ModelOption, PendingRequest, Project, QuestionAnswer, ThreadSummary,
+import { Attachment, ConversationItem, Device, InputQuestion, ModelOption, PendingRequest, Project, QuestionAnswer, ThreadSummary,
   WorkspaceSummary } from '../model/Protocol';
 import { ServerCard } from '../components/ServerCard';
 import { MessageCard } from '../components/MessageCard';
@@ -18,6 +18,7 @@ import { BORDER, CARD_BACKGROUND, ERROR, GREEN, INK, MUTED, PAGE_BACKGROUND, PAL
 struct Index {
   @State store: AppStore = new AppStore();
   @State controlsOpen: boolean = false;
+  @State diagnosticBusy: boolean = false;
   @State revokeId: string = '';
   @State removeServerId: string = '';
   @State expandedTools: string[] = [];
@@ -124,6 +125,18 @@ struct Index {
     } catch {
       this.store.notice = '复制失败，请重试';
     }
+  }
+
+  private async copyDiagnostics(): Promise<void> {
+    if (this.diagnosticBusy) return;
+    this.diagnosticBusy = true;
+    try {
+      const report = await this.store.exportDiagnostics();
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, report));
+      this.getUIContext().getPromptAction().showToast({ message: '已复制连接诊断，不含会话正文和凭据' });
+    } catch {
+      this.store.notice = '诊断复制失败，请重试。';
+    } finally { this.diagnosticBusy = false; }
   }
 
   private openNew(): void {
@@ -354,6 +367,8 @@ struct Index {
     Row() {
       Text('你的机器').fontSize(22).fontWeight(FontWeight.Medium).fontColor(INK)
       Blank()
+      Button(this.diagnosticBusy ? '正在导出…' : '复制诊断').height(40).fontSize(12).fontColor(MUTED).backgroundColor(Color.Transparent)
+        .enabled(!this.diagnosticBusy).onClick(() => this.copyDiagnostics())
       Button('刷新').height(40).fontSize(13).fontColor(GREEN).backgroundColor(PALE_GREEN)
         .onClick(() => this.store.refreshOverview())
     }.width('100%').padding({ left: 20, right: 20, bottom: 10 })
@@ -859,14 +874,28 @@ struct Index {
   @Builder
   chatPage() {
     this.pageHeader(this.store.snapshot?.thread.title || '正在打开会话…', this.store.snapshot?.thread.cwd || '')
-    if (this.store.readOnly) {
+    Column({ space: 4 }) {
+      Row({ space: 8 }) {
+        Text(this.store.syncView.label).fontSize(13).fontWeight(FontWeight.Medium)
+          .fontColor(this.store.syncView.phase === 'live' ? GREEN : MUTED).layoutWeight(1)
+        Button(this.diagnosticBusy ? '正在导出…' : '复制诊断')
+          .id('copy-connection-diagnostics').height(30).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
+          .enabled(!this.diagnosticBusy).onClick(() => this.copyDiagnostics())
+      }.width('100%')
+      Text(this.store.syncView.detail).fontSize(11).lineHeight(17).fontColor(MUTED).width('100%')
+      if (this.store.outcomeUnknown || this.store.creationOutcomeUnknown) {
+        Button('我已核对').height(30).fontSize(12).fontColor(GREEN).backgroundColor(PALE_GREEN)
+          .onClick(() => this.store.confirmOutcome())
+      }
+    }.width('100%').padding({ left: 20, right: 20, bottom: 10 }).alignItems(HorizontalAlign.Start)
+    if (this.store.writerReadOnly && !this.store.historyOnly) {
       Column({ space: 4 }) {
         Row({ space: 8 }) {
           Text('只读会话').fontSize(13).fontWeight(FontWeight.Medium).fontColor(GREEN).layoutWeight(1)
           Button(this.store.retryingWrite ? '正在尝试…' : '尝试恢复编辑')
             .id('retry-thread-write')
             .height(32).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
-            .enabled(this.store.ready && !this.store.retryingWrite)
+            .enabled(this.store.live && this.store.boot?.connection.connected === true && !this.store.retryingWrite)
             .onClick(() => this.store.tryResumeEditing())
         }.width('100%')
         Text('其他客户端正在使用此会话。可以查看历史，刷新可获取最新内容；草稿和图片会保留。')
@@ -890,8 +919,31 @@ struct Index {
           }
           ForEach(this.store.snapshot?.items || [], (item: ConversationItem) => {
             ListItem() {
-              MessageCard({ item: item, imageSource: (path: string): string => this.store.imageUrl(path),
-                expanded: this.expandedTools.includes(item.id), onToggle: (id: string) => this.toggleTool(id) })
+              Column({ space: 10 }) {
+                MessageCard({ item: item, imageSource: (path: string): string => this.store.imageUrl(path),
+                  expanded: this.expandedTools.includes(item.id), onToggle: (id: string) => this.toggleTool(id) })
+                if (item.questions?.length) {
+                  if (this.store.asyncAnswerState(item) === 'answered') {
+                    Text('已回答').fontSize(13).fontColor(GREEN).width('100%').padding(12)
+                  } else {
+                    ForEach(this.store.asyncQuestionRequests(item), (request: PendingRequest) => {
+                      RequestCard({ request: request,
+                        connected: this.store.ready && !this.store.readOnly && !this.store.asyncAnswerState(item),
+                        busy: this.store.busy || this.store.sending || this.store.retryingWrite,
+                        onAnswer: (id: string, _decision: string, answers: QuestionAnswer[]) => {
+                          this.store.answerAsyncQuestions(id, answers);
+                        } })
+                    }, (request: PendingRequest) => JSON.stringify(request.questions?.map((question: InputQuestion) => question.id)))
+                    if (this.store.asyncAnswerState(item) === 'sent') {
+                      Text('回答已发送，等待会话确认；请勿重复提交。')
+                        .fontSize(13).fontColor(GREEN).width('100%').padding(12)
+                    } else if (this.store.asyncAnswerState(item) === 'unknown') {
+                      Text('回答结果待确认。请先同步并核对会话，再点击上方“我已核对”。')
+                        .fontSize(13).lineHeight(20).fontColor(MUTED).width('100%').padding(12)
+                    }
+                  }
+                }
+              }.width('100%')
             }
           }, (item: ConversationItem) => `${JSON.stringify(item)}:${item.images?.length ? this.store.imageVersion : 0}`)
           if (!this.store.snapshot?.items.length) {
@@ -1013,10 +1065,15 @@ struct Index {
           } })
         Text('会话会同步显示在电脑上的 Codex 中。')
           .fontSize(13).lineHeight(21).fontColor(MUTED).width('100%')
+        if (this.store.creationOutcomeUnknown) {
+          Text('创建结果待确认：请先在会话列表中核对，避免重复创建。')
+            .fontSize(13).lineHeight(21).fontColor(MUTED).width('100%')
+          Button('我已核对').onClick(() => this.store.confirmCreationOutcome())
+        }
         Button(this.store.busy ? '正在创建…' : '创建会话  ↗')
           .id('create-thread')
           .height(52).width('100%').fontSize(16).backgroundColor(GREEN)
-          .enabled(this.store.ready && !this.store.busy && !!this.store.newProject)
+          .enabled(this.store.ready && !this.store.busy && !this.store.creationOutcomeUnknown && !!this.store.newProject)
           .onClick(() => this.store.createThread(this.store.newProject))
       }
       .alignItems(HorizontalAlign.Start)
