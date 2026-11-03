@@ -26,7 +26,8 @@ function copySnapshot(snapshot: ThreadSnapshot): ThreadSnapshot {
     settings: snapshot.settings,
     warning: snapshot.warning,
     readOnly: snapshot.readOnly,
-    eventCursor: snapshot.eventCursor
+    eventCursor: snapshot.eventCursor,
+    metadata: snapshot.metadata
   };
 }
 
@@ -82,6 +83,10 @@ export function applyEvent(snapshot: ThreadSnapshot | undefined, event: GatewayE
     return result;
   }
   if (event.threadId !== snapshot.thread.id) return snapshot;
+  if (event.type === 'thread.metadata.updated' && event.metadata) {
+    result.metadata = event.metadata;
+    return result;
+  }
   if (event.type === 'item.updated' && event.item) {
     result.items = mergeItems(snapshot.items, [event.item]);
     return result;
@@ -153,6 +158,7 @@ export class SnapshotTracker {
     }
     // History pages describe older content, never the current writer access.
     if (prepend && sameThread) result.readOnly = sameThread.readOnly;
+    if (prepend && sameThread) result.metadata = sameThread.metadata;
     if (!cursor) return result;
     this.events.forEach((envelope: EventEnvelope) => {
       if (envelope.epoch !== cursor.epoch || envelope.seq <= cursor.seq) return;

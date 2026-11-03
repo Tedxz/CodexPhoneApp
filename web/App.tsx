@@ -2,6 +2,7 @@ import {
   Fragment,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type FormEvent,
@@ -12,6 +13,10 @@ import type {
   ConversationItem,
   Device,
   ModelOption,
+  PermissionOptions,
+  Project,
+  RateLimitsSnapshot,
+  RequestAnswer,
   QuestionAnswer,
   SessionSettings,
   TargetSummary,
@@ -23,9 +28,43 @@ import { api, ApiError, LiveClient, LiveCommandError } from './api';
 import { describeSync } from '../shared/sync';
 import { sanitizeDiagnosticReport } from '../shared/diagnostics';
 import { diagnostics } from './diagnostics';
-import { readLatestSnapshot } from './sync';
-import { unansweredQuestions } from '../shared/async-questions';
+import { readLatestSnapshot, SnapshotReads } from './sync';
+import {
+  SnapshotPreviewCache,
+  snapshotPreview,
+  snapshotAheadOf,
+  compatiblePreview,
+  confirmedSnapshot,
+} from './snapshot-preview';
+import {
+  questionDismissalsKey,
+  unansweredQuestions,
+  type QuestionDismissal,
+} from '../shared/async-questions';
+import { readQuestionDismissals, storeQuestionDismissal } from './question-dismissals';
+import {
+  creationLocation,
+  creationPathError,
+  selectCreationProject,
+  type CreationLocationMode,
+} from './creation-projects';
+import { CreationLocationPicker } from './CreationLocationPicker';
 import { AsyncQuestionCard } from './AsyncQuestionCard';
+import { AsyncQuestionInbox, pendingAsyncQuestions } from './AsyncQuestionInbox';
+import { CompactSyncStatus } from './CompactSyncStatus';
+import { RequestSubmissions, type RequestSubmission } from './approval-requests';
+import { WeeklyQuota, mergeRateLimitRead } from './WeeklyQuota';
+import { PermissionModeChanges, permissionChangeConfirmed } from './permission-modes';
+import { ThreadNameEditor, type ThreadNameResult } from './ThreadNameEditor';
+import { BrowserSessionNotifications } from './session-notifications';
+import { NotificationSettings } from './NotificationSettings';
+import {
+  ThreadNameChanges,
+  ThreadNameTracker,
+  renamedThreadTitle,
+  threadNameError,
+  type ThreadName,
+} from './thread-names';
 import {
   AsyncAnswerSubmissions,
   prepareAsyncAnswer,
@@ -50,7 +89,14 @@ import {
 } from './targets';
 import { Icon, Message, MessageTime, ModelControls, PromptDialog, RequestCard } from './components';
 import { ThreadBrowser } from './ThreadBrowser';
-import { updateVisibleThreads } from './thread-browser';
+import { ActivityTimeline } from './ActivityGroup';
+import {
+  captureTimelineAnchor,
+  restoreTimelineAnchor,
+  type TimelineAnchor,
+} from './timeline-anchor';
+import { threadMatchesScope, updateVisibleThreads } from './thread-browser';
+import { WorkspaceVisibilityTracker } from './workspace-visibility';
 import {
   browserIdentityPayload,
   clientTypeLabel,
@@ -215,19 +261,43 @@ function TargetWorkspace({
   attachmentsByThread: Map<string, Attachment[]>;
 }) {
   const [targetScope] = useState(() => new TargetRequestScope(targetId, legacy));
+  const threadNameTracker = useRef(new ThreadNameTracker());
+  const [threadNames, setThreadNames] = useState<ThreadName[]>([]);
   const targetApi = useCallback(
     <T,>(path: string, options?: RequestInit) => targetScope.fetch<T>(path, options),
     [targetScope],
   );
   const loadWorkspaceThreads = useCallback(
     (cwd: string, cursor?: string) => {
+      const nameRevision = threadNameTracker.current.revision;
       const params = new URLSearchParams({ cwd });
       if (cursor) params.set('cursor', cursor);
-      return targetApi<{ data: ThreadSummary[]; nextCursor: string | null }>(`/threads?${params}`);
+      return targetApi<{ data: ThreadSummary[]; nextCursor: string | null }>(
+        `/threads?${params}`,
+      ).then((result) => {
+        const data = threadNameTracker.current.reconcile(result.data, nameRevision);
+        setThreadNames(threadNameTracker.current.values());
+        return { ...result, data };
+      });
     },
     [targetApi],
   );
   const targetName = targets.find((target) => target.id === targetId)?.name || '本机';
+  const [, updateNotifications] = useState(0);
+  const notificationOpen = useRef<(id: string) => void>(() => {});
+  const [notifications] = useState(
+    () =>
+      new BrowserSessionNotifications(
+        location.origin,
+        targetId,
+        {
+          getItem: (key) => localStorage.getItem(key),
+          setItem: (key, value) => localStorage.setItem(key, value),
+        },
+        (id) => notificationOpen.current(id),
+        () => updateNotifications((value) => value + 1),
+      ),
+  );
   const authRevision = useRef(0);
   const refreshTask = useRef<Promise<void> | null>(null);
   const refreshAgain = useRef(false);
@@ -236,16 +306,13 @@ function TargetWorkspace({
   const [checked, setChecked] = useState(false);
   const [authRequired, setAuthRequired] = useState(false);
   const [error, setErrorState] = useState('');
-  const [notice, setNoticeState] = useState('');
+  const [notice, setNotice] = useState('');
   const asyncErrorOwner = useRef<AsyncAnswerSubmission | null>(null);
-  const asyncNoticeOwner = useRef<AsyncAnswerSubmission | null>(null);
+  const requestErrorOwner = useRef<RequestSubmission | null>(null);
   const setError = useCallback((value: SetStateAction<string>) => {
     asyncErrorOwner.current = null;
+    requestErrorOwner.current = null;
     setErrorState(value);
-  }, []);
-  const setNotice = useCallback((value: SetStateAction<string>) => {
-    asyncNoticeOwner.current = null;
-    setNoticeState(value);
   }, []);
   const [browserIdentity] = useState(readBrowserIdentity);
   const [identityNotice, setIdentityNotice] = useState(browserIdentity.notice);
@@ -254,6 +321,9 @@ function TargetWorkspace({
   const [syncFailed, setSyncFailed] = useState(false);
   const syncError = useRef('');
   const [historyOnly, setHistoryOnly] = useState(false);
+  const [previewOnly, setPreviewOnly] = useState(false);
+  const previewOnlyRef = useRef(false);
+  const previewCache = useRef(new SnapshotPreviewCache());
   const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>();
   const [genericOutcomeUnknown, setOutcomeUnknown] = useState(false);
   const [creationOutcomeUnknown, setCreationOutcomeUnknown] = useState(false);
@@ -263,6 +333,7 @@ function TargetWorkspace({
   const [nextThreads, setNextThreads] = useState<string | null>(null);
   const [browserQuery, setBrowserQuery] = useState<BrowserQuery>(initialBrowserQuery);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const workspaceVisibility = useRef(new WorkspaceVisibilityTracker());
   const [listBusy, setListBusy] = useState(false);
   const [listError, setListError] = useState('');
   const [snapshot, setSnapshot] = useState<ThreadSnapshot | null>(null);
@@ -274,6 +345,16 @@ function TargetWorkspace({
   mobileChatRef.current = mobileChat;
   const [loading, setLoading] = useState(false);
   const [models, setModels] = useState<ModelOption[]>([]);
+  const [rateLimits, setRateLimits] = useState<RateLimitsSnapshot>();
+  const rateLimitsVersion = useRef(0);
+  const [permissionOptions, setPermissionOptions] = useState<{
+    threadId: string;
+    data?: PermissionOptions;
+  }>();
+  const permissionOptionsVersion = useRef(0);
+  const permissionChanges = useRef(new PermissionModeChanges());
+  const nameChanges = useRef(new ThreadNameChanges());
+  const [, updateNameChanges] = useState(0);
   const [settings, setSettings] = useState<SessionSettings>({});
   const [modelControlsOpen, setModelControlsOpen] = useState(false);
   const [draft, setDraft] = useState('');
@@ -281,6 +362,18 @@ function TargetWorkspace({
   const attachmentDrafts = useRef(attachmentsByThread);
   const [sendingDraft, setSending] = useState(false);
   const asyncSubmissions = useRef(new AsyncAnswerSubmissions());
+  const [dismissalState, setDismissalState] = useState<{
+    entries: QuestionDismissal[];
+    error: string;
+  }>(() => {
+    try {
+      return { entries: readQuestionDismissals(location.origin, targetId), error: '' };
+    } catch {
+      return { entries: [], error: '无法读取已忽略的问题，本次仍显示未回答问题。' };
+    }
+  });
+  const requestSubmissions = useRef(new RequestSubmissions());
+  notifications.setIgnoredQuestions(dismissalState.entries);
   const [, updateAsyncSubmissions] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [olderBusy, setOlderBusy] = useState(false);
@@ -288,6 +381,14 @@ function TargetWorkspace({
   const [modal, setModal] = useState<'new' | 'settings' | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [newProject, setNewProject] = useState('');
+  const [newLocationMode, setNewLocationMode] = useState<CreationLocationMode>('existing');
+  const [newCwd, setNewCwd] = useState('');
+  const [newProjects, setNewProjects] = useState<Project[]>([]);
+  const [newProjectsWarning, setNewProjectsWarning] = useState('');
+  const [newProjectsLoading, setNewProjectsLoading] = useState(false);
+  const [newProjectsError, setNewProjectsError] = useState('');
+  const newProjectsVersion = useRef(0);
+  const newDialogOpen = useRef(false);
   const [newSettings, setNewSettings] = useState<SessionSettings>({});
   const [creating, setCreating] = useState(false);
   const [pairToken, setPairToken] = useState(pairingFromUrl);
@@ -300,36 +401,90 @@ function TargetWorkspace({
   );
   const [pairing, setPairing] = useState(false);
   const snapshotRef = useRef<ThreadSnapshot | null>(null);
+  const selected = useRef<string | null>(null);
+  const updateNotificationView = useCallback(() => {
+    const threadId = snapshotRef.current?.thread.id;
+    const chatVisible = mobileChatRef.current || window.matchMedia('(min-width: 701px)').matches;
+    notifications.setView({
+      threadId: chatVisible && threadId === selected.current ? threadId : undefined,
+      visible: document.visibilityState === 'visible',
+      focused: document.hasFocus(),
+    });
+  }, [notifications]);
+  useEffect(() => {
+    const desktop = window.matchMedia('(min-width: 701px)');
+    updateNotificationView();
+    document.addEventListener('visibilitychange', updateNotificationView);
+    window.addEventListener('focus', updateNotificationView);
+    window.addEventListener('blur', updateNotificationView);
+    desktop.addEventListener('change', updateNotificationView);
+    return () => {
+      document.removeEventListener('visibilitychange', updateNotificationView);
+      window.removeEventListener('focus', updateNotificationView);
+      window.removeEventListener('blur', updateNotificationView);
+      desktop.removeEventListener('change', updateNotificationView);
+    };
+  }, [mobileChat, updateNotificationView]);
+  const timeline = useRef<HTMLDivElement>(null);
+  const nearBottom = useRef(true);
+  const readingAnchor = useRef<{ threadId: string; anchor: TimelineAnchor } | undefined>(undefined);
   const commitSnapshot = useCallback(
     (
       update: ThreadSnapshot | null | ((current: ThreadSnapshot | null) => ThreadSnapshot | null),
+      preview = false,
     ) => {
       const next = typeof update === 'function' ? update(snapshotRef.current) : update;
-      if (next) {
+      if (next?.thread.id !== snapshotRef.current?.thread.id) readingAnchor.current = undefined;
+      else if (
+        next &&
+        next.items !== snapshotRef.current?.items &&
+        !nearBottom.current &&
+        timeline.current &&
+        !readingAnchor.current
+      ) {
+        readingAnchor.current = {
+          threadId: next.thread.id,
+          anchor: captureTimelineAnchor(timeline.current),
+        };
+      }
+      if (next && !preview && !previewOnlyRef.current) {
+        if (
+          next.thread.id !== snapshotRef.current?.thread.id ||
+          next.thread.title !== snapshotRef.current?.thread.title
+        ) {
+          threadNameTracker.current.record(next.thread);
+          setThreadNames(threadNameTracker.current.values());
+        }
+        nameChanges.current.observe(next.thread.id, next.thread.title);
+        const resolvedRequests = requestSubmissions.current.reconcile(
+          next.thread.id,
+          next.pendingRequests,
+        );
+        if (resolvedRequests.some((entry) => entry === requestErrorOwner.current)) {
+          requestErrorOwner.current = null;
+          setErrorState('');
+        }
         const confirmed = asyncSubmissions.current.reconcile(next.thread.id, next.items);
         if (confirmed.some((submission) => submission === asyncErrorOwner.current)) {
           asyncErrorOwner.current = null;
           setErrorState('');
         }
-        if (confirmed.some((submission) => submission === asyncNoticeOwner.current)) {
-          asyncNoticeOwner.current = null;
-          setNoticeState('回答已确认');
-        }
       }
       snapshotRef.current = next;
+      updateNotificationView();
       setSnapshot(next);
     },
-    [],
+    [updateNotificationView],
   );
   const client = useRef<LiveClient | null>(null);
-  const selected = useRef<string | null>(null);
   const snapshotRequestVersion = useRef(0);
+  const snapshotReadGeneration = useRef(0);
+  const snapshotReads = useRef(new SnapshotReads<ThreadSnapshot | undefined>());
   const selectionRevision = useRef(0);
   const restoringThread = useRef<{ threadId: string } | null>(null);
   const tracker = useRef(new SnapshotTracker());
   const browserQueryRef = useRef(browserQuery);
   const loadListVersion = useRef(0);
-  const timeline = useRef<HTMLDivElement>(null);
   const updateContextPrompt = useCallback(() => {
     const container = timeline.current;
     let promptId: string | null = null;
@@ -354,25 +509,42 @@ function TargetWorkspace({
     }
     setContextPromptId(promptId);
   }, []);
-  const nearBottom = useRef(true);
+  const reviewingAsyncQuestion = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const transportReady = live && !!boot?.connection.connected;
   const outcomeUnknown =
-    genericOutcomeUnknown || asyncSubmissions.current.hasUnknown(selected.current);
+    genericOutcomeUnknown ||
+    asyncSubmissions.current.hasUnknown(selected.current) ||
+    requestSubmissions.current.hasUnknown(selected.current);
   const syncView = describeSync({
     live,
     backendConnected: !!boot?.connection.connected,
     syncing,
     hasSnapshot: !!snapshot,
-    historyOnly,
+    historyOnly: historyOnly || previewOnly,
     writerReadOnly: !!snapshot?.readOnly,
     syncFailed,
     outcomeUnknown: outcomeUnknown || creationOutcomeUnknown,
     lastSyncedAt,
   });
-  const ready = syncView.canWrite;
-  const sending = sendingDraft || asyncSubmissions.current.hasSending(selected.current);
-  const readOnly = historyOnly || !!snapshot?.readOnly;
+  const ready = syncView.canWrite && !previewOnly;
+  const sending =
+    sendingDraft ||
+    asyncSubmissions.current.hasSending(selected.current) ||
+    requestSubmissions.current.hasSending(selected.current) ||
+    permissionChanges.current.get(selected.current || '') === 'sending';
+  const readOnly = previewOnly || historyOnly || !!snapshot?.readOnly;
+  const ignoredQuestionIds = dismissalState.entries
+    .filter((entry) => entry.threadId === snapshot?.thread.id)
+    .map((entry) => entry.questionId);
+  const pendingQuestions = snapshot
+    ? pendingAsyncQuestions(
+        snapshot.items,
+        (itemId) => asyncSubmissions.current.get(snapshot.thread.id, itemId),
+        ignoredQuestionIds,
+        (itemId) => asyncSubmissions.current.questionIds(snapshot.thread.id, itemId),
+      )
+    : [];
   const selectedModelId = settings.model || snapshot?.thread.model;
   const selectedModelLabel = selectedModelId
     ? models.find((model) => model.id === selectedModelId)?.label || selectedModelId
@@ -381,6 +553,43 @@ function TargetWorkspace({
   const contextPrompt =
     snapshot?.items.find((item) => item.id === contextPromptId && item.role === 'user') ||
     (snapshot?.contextUser?.id === contextPromptId ? snapshot.contextUser : undefined);
+  const locateAsyncQuestion = (itemId: string, questionId: string) => {
+    const container = timeline.current;
+    const card =
+      container &&
+      [...container.querySelectorAll<HTMLElement>('[data-async-item-id]')].find(
+        (element) => element.dataset.asyncItemId === itemId,
+      );
+    const question =
+      card &&
+      [...card.querySelectorAll<HTMLElement>('[data-question-id]')].find(
+        (element) => element.dataset.questionId === questionId,
+      );
+    if (!container || !question) return;
+    reviewingAsyncQuestion.current = true;
+    nearBottom.current = false;
+    container.scrollTop +=
+      question.getBoundingClientRect().top -
+      container.getBoundingClientRect().top -
+      Math.min(100, container.clientHeight / 4);
+    updateContextPrompt();
+    question.focus({ preventScroll: true });
+  };
+  const locateRequest = (requestId: string) => {
+    const container = timeline.current;
+    const card =
+      container &&
+      [...container.querySelectorAll<HTMLElement>('[data-request-id]')].find(
+        (element) => element.dataset.requestId === requestId,
+      );
+    if (!container || !card) return;
+    reviewingAsyncQuestion.current = true;
+    nearBottom.current = false;
+    container.scrollTop +=
+      card.getBoundingClientRect().top - container.getBoundingClientRect().top - 12;
+    updateContextPrompt();
+    card.focus({ preventScroll: true });
+  };
   const setFailure = (e: unknown) => {
     if (e instanceof StaleTargetRequest) return;
     if (e instanceof LiveCommandError) {
@@ -402,18 +611,56 @@ function TargetWorkspace({
     else setError(describeError(e));
   };
   const invalidateWorkspace = useCallback(() => {
+    notifications.deactivate();
+    previewCache.current.clear();
+    snapshotReadGeneration.current++;
+    snapshotReads.current.clear();
+    previewOnlyRef.current = false;
+    setPreviewOnly(false);
     authRevision.current++;
+    newProjectsVersion.current++;
+    newDialogOpen.current = false;
     selectionRevision.current++;
     restoringThread.current = null;
     setRestoringEdit(false);
     loadListVersion.current++;
+    workspaceVisibility.current.clear();
     targetScope.invalidate();
     client.current?.close();
     client.current = null;
     asyncSubmissions.current.clear();
+    requestSubmissions.current.clear();
+    permissionChanges.current.clear();
+    nameChanges.current.clear();
+    threadNameTracker.current.clear();
+    setThreadNames([]);
+    permissionOptionsVersion.current++;
+    requestErrorOwner.current = null;
     asyncErrorOwner.current = null;
-    asyncNoticeOwner.current = null;
-  }, [targetScope]);
+  }, [targetScope, notifications]);
+  useEffect(() => {
+    const storageChanged = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== questionDismissalsKey(location.origin, targetId))
+        return;
+      try {
+        setDismissalState({
+          entries: readQuestionDismissals(location.origin, targetId),
+          error: '',
+        });
+      } catch {
+        setDismissalState((current) => ({ ...current, error: '无法同步已忽略的问题，请重试。' }));
+      }
+    };
+    window.addEventListener('storage', storageChanged);
+    return () => window.removeEventListener('storage', storageChanged);
+  }, [targetId]);
+  useEffect(() => {
+    if (modal !== 'new') {
+      newDialogOpen.current = false;
+      newProjectsVersion.current++;
+      setNewProjectsLoading(false);
+    }
+  }, [modal]);
   useEffect(() => () => invalidateWorkspace(), [invalidateWorkspace]);
   const chooseTarget = (id: string) => {
     if (id === targetId) return;
@@ -432,6 +679,8 @@ function TargetWorkspace({
     selected.current = null;
     commitSnapshot(null);
     setBoot(null);
+    setRateLimits(undefined);
+    setPermissionOptions(undefined);
     setAuthRequired(true);
     setLive(false);
     setSyncing(false);
@@ -462,77 +711,132 @@ function TargetWorkspace({
   }, [commitSnapshot, invalidateWorkspace]);
 
   const syncSnapshot = useCallback(
-    async (retryWrite = false) => {
+    (retryWrite = false): Promise<ThreadSnapshot | undefined> => {
       const id = selected.current;
       const revision = authRevision.current;
+      const selection = selectionRevision.current;
       const connection = client.current;
-      if (!id || !connection || (!retryWrite && restoringThread.current?.threadId === id)) return;
-      const version = ++snapshotRequestVersion.current;
-      const isCurrent = () =>
-        selected.current === id &&
-        revision === authRevision.current &&
-        version === snapshotRequestVersion.current;
-      const started = Date.now();
-      setSyncing(true);
-      setSyncFailed(false);
-      diagnostics.record({ at: started, layer: 'sync', action: 'snapshot', outcome: 'started' });
-      try {
-        const result = await readLatestSnapshot(
-          () =>
-            connection.command<ThreadSnapshot>('thread.subscribe', {
-              threadId: id,
-              ...(retryWrite ? { retryWrite: true } : {}),
-            }),
-          () => targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(id)}`),
-          isCurrent,
-          retryWrite,
-        );
-        const incoming = result.snapshot;
-        commitSnapshot((current) => tracker.current.reconcile(current, incoming));
-        setHistoryOnly(result.historyOnly);
-        setLastSyncedAt(Date.now());
-        setSyncFailed(false);
-        const recoveredError = syncError.current;
-        // A successful read settles read failures, never an unrelated uncertain submission.
-        if (!asyncErrorOwner.current)
-          setErrorState((current) => (current === recoveredError ? '' : current));
-        syncError.current = '';
-        diagnostics.record({
-          at: Date.now(),
-          layer: 'sync',
-          action: result.historyOnly ? 'fallback' : 'snapshot',
-          outcome: 'ok',
-          durationMs: Date.now() - started,
-        });
-        return incoming;
-      } catch (error) {
-        if (!isCurrent()) throw new StaleTargetRequest();
-        setSyncFailed(true);
-        if (!(error instanceof LiveCommandError)) syncError.current = describeError(error);
-        diagnostics.record({
-          at: Date.now(),
-          layer: 'sync',
-          action: 'snapshot',
-          outcome: 'failed',
-          durationMs: Date.now() - started,
-        });
-        throw error;
-      } finally {
-        if (isCurrent()) setSyncing(false);
-      }
+      if (!id || !connection || (!retryWrite && restoringThread.current?.threadId === id))
+        return Promise.resolve(undefined);
+      if (retryWrite) snapshotReadGeneration.current++;
+      const generation = snapshotReadGeneration.current;
+      return snapshotReads.current.run(
+        JSON.stringify([id, revision, selection, generation]),
+        async () => {
+          const version = ++snapshotRequestVersion.current;
+          const isCurrent = () =>
+            selected.current === id &&
+            revision === authRevision.current &&
+            selection === selectionRevision.current &&
+            generation === snapshotReadGeneration.current &&
+            connection === client.current &&
+            version === snapshotRequestVersion.current;
+          const started = Date.now();
+          notifications.beginSnapshot(id);
+          setSyncing(true);
+          setSyncFailed(false);
+          diagnostics.record({
+            at: started,
+            layer: 'sync',
+            action: 'snapshot',
+            outcome: 'started',
+          });
+          try {
+            let historyPreview: ThreadSnapshot | undefined;
+            const result = await readLatestSnapshot(
+              () =>
+                connection.command<ThreadSnapshot>('thread.subscribe', {
+                  threadId: id,
+                  ...(retryWrite ? { retryWrite: true } : {}),
+                }),
+              () => targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(id)}`),
+              isCurrent,
+              retryWrite,
+              !retryWrite && (!snapshotRef.current || previewOnlyRef.current)
+                ? {
+                    show: (incoming) => {
+                      if (!isCurrent() || incoming.thread.id !== id) return;
+                      const current = compatiblePreview(snapshotRef.current, incoming);
+                      if (current && snapshotAheadOf(current, incoming)) return;
+                      const preview = snapshotPreview(tracker.current.reconcile(current, incoming));
+                      historyPreview = incoming;
+                      previewOnlyRef.current = true;
+                      setPreviewOnly(true);
+                      commitSnapshot(preview, true);
+                      setLoading(false);
+                    },
+                    failed: (error) => {
+                      if (isCurrent() && error instanceof ApiError && error.status === 401)
+                        clearSession();
+                    },
+                  }
+                : undefined,
+            );
+            const incoming = confirmedSnapshot(result.snapshot, historyPreview);
+            const confirmed = tracker.current.reconcile(
+              previewOnlyRef.current ? null : snapshotRef.current,
+              incoming,
+            );
+            previewOnlyRef.current = false;
+            setPreviewOnly(false);
+            commitSnapshot(confirmed);
+            notifications.seed(incoming);
+            setHistoryOnly(result.historyOnly);
+            setLastSyncedAt(Date.now());
+            setSyncFailed(false);
+            const recoveredError = syncError.current;
+            // A successful read settles read failures, never an unrelated uncertain submission.
+            if (!asyncErrorOwner.current)
+              setErrorState((current) => (current === recoveredError ? '' : current));
+            syncError.current = '';
+            diagnostics.record({
+              at: Date.now(),
+              layer: 'sync',
+              action: result.historyOnly ? 'fallback' : 'snapshot',
+              outcome: 'ok',
+              durationMs: Date.now() - started,
+            });
+            return incoming;
+          } catch (error) {
+            if (isCurrent()) notifications.snapshotFailed(id);
+            if (!isCurrent()) throw new StaleTargetRequest();
+            if (error instanceof ApiError && error.status === 401) {
+              clearSession();
+              throw new StaleTargetRequest();
+            }
+            setSyncFailed(true);
+            if (!(error instanceof LiveCommandError)) syncError.current = describeError(error);
+            diagnostics.record({
+              at: Date.now(),
+              layer: 'sync',
+              action: 'snapshot',
+              outcome: 'failed',
+              durationMs: Date.now() - started,
+            });
+            throw error;
+          } finally {
+            if (isCurrent()) {
+              setSyncing(false);
+              setLoading(false);
+            }
+          }
+        },
+      );
     },
-    [commitSnapshot, targetApi],
+    [commitSnapshot, targetApi, notifications, clearSession],
   );
   const loadThreads = useCallback(
     async (cursor?: string) => {
       const version = ++loadListVersion.current;
+      const nameRevision = threadNameTracker.current.revision;
       const query = browserQueryRef.current;
       setListBusy(true);
       setListError('');
       try {
         if (query.mode === 'workspaces' && query.workspace === null) {
           const result = await targetApi<{ data: WorkspaceSummary[] }>('/workspaces');
-          if (version === loadListVersion.current) setWorkspaces(result.data);
+          if (version === loadListVersion.current)
+            setWorkspaces(workspaceVisibility.current.reconcile(result.data));
         } else {
           const params = new URLSearchParams({ search: query.search.trim().slice(0, 200) });
           if (query.mode === 'workspaces' && query.workspace !== null)
@@ -542,10 +846,14 @@ function TargetWorkspace({
             `/threads?${params}`,
           );
           if (version !== loadListVersion.current) return;
+          const data = threadNameTracker.current
+            .reconcile(result.data, nameRevision)
+            .filter((thread) => threadMatchesScope(thread, query));
+          setThreadNames(threadNameTracker.current.values());
           setThreads((previous) =>
             cursor
-              ? [...previous, ...result.data.filter((x) => !previous.some((y) => y.id === x.id))]
-              : result.data,
+              ? [...previous, ...data.filter((x) => !previous.some((y) => y.id === x.id))]
+              : data,
           );
           setNextThreads(result.nextCursor);
         }
@@ -675,17 +983,70 @@ function TargetWorkspace({
     };
   }, [browserIdentity, targetApi]);
   useEffect(() => {
+    if (!boot?.device.id || !boot.connection.connected) return;
+    let active = true;
+    let reading = false;
+    const revision = authRevision.current;
+    const read = async () => {
+      if (reading || document.visibilityState !== 'visible') return;
+      reading = true;
+      const version = rateLimitsVersion.current;
+      try {
+        const next = await targetApi<RateLimitsSnapshot>('/rate-limits');
+        if (active && revision === authRevision.current) {
+          setRateLimits((current) =>
+            mergeRateLimitRead(current, next, version, rateLimitsVersion.current),
+          );
+        }
+      } catch (error) {
+        if (active && revision === authRevision.current && !(error instanceof StaleTargetRequest))
+          setRateLimits((current) =>
+            mergeRateLimitRead(
+              current,
+              {
+                status: 'unavailable',
+                buckets: [],
+                message: '暂时无法读取额度，稍后自动更新。',
+              },
+              version,
+              rateLimitsVersion.current,
+            ),
+          );
+      } finally {
+        reading = false;
+      }
+    };
+    void read();
+    const timer = setInterval(() => void read(), 60_000);
+    const visible = () => {
+      if (document.visibilityState === 'visible') void read();
+    };
+    document.addEventListener('visibilitychange', visible);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', visible);
+    };
+  }, [boot?.device.id, boot?.connection.connected, live, targetApi]);
+  useEffect(() => {
     if (!boot?.device.id) return;
     let workspaceRefresh: ReturnType<typeof setTimeout> | undefined;
+    snapshotReadGeneration.current++;
+    snapshotReads.current.clear();
     tracker.current.reset();
     const revision = authRevision.current;
     let active = true;
+    notifications.activate();
     const connection = new LiveClient(
       {
         status: (connected) => {
           if (!active || revision !== authRevision.current) return;
           setLive(connected);
-          if (!connected) setSyncFailed(!!selected.current);
+          if (!connected) {
+            snapshotReadGeneration.current++;
+            snapshotReads.current.clear();
+            setSyncFailed(!!selected.current);
+          }
         },
         unauthorized: () => {
           clearSession();
@@ -693,6 +1054,8 @@ function TargetWorkspace({
         },
         resync: () => {
           if (!active || revision !== authRevision.current) return;
+          snapshotReadGeneration.current++;
+          snapshotReads.current.clear();
           void refresh().catch((e) => {
             if (!active || revision !== authRevision.current) return;
             if (e instanceof ApiError && e.status === 401) clearSession();
@@ -702,8 +1065,23 @@ function TargetWorkspace({
         event: (envelope) => {
           if (!active || revision !== authRevision.current) return;
           tracker.current.record(envelope);
+          notifications.observe(envelope);
           const event = envelope.event;
+          if (event.type === 'rateLimits.updated') {
+            rateLimitsVersion.current++;
+            setRateLimits((current) =>
+              current?.updatedAt &&
+              event.rateLimits.updatedAt &&
+              current.updatedAt > event.rateLimits.updatedAt
+                ? current
+                : event.rateLimits,
+            );
+          }
           if (event.type === 'connection') {
+            if (!event.connection.connected) {
+              snapshotReadGeneration.current++;
+              snapshotReads.current.clear();
+            }
             diagnostics.record({
               at: Date.now(),
               layer: 'backend',
@@ -716,6 +1094,12 @@ function TargetWorkspace({
             if (event.connection.connected) void refresh().catch(setFailure);
           }
           if (event.type === 'thread.changed') {
+            threadNameTracker.current.record(event.thread);
+            setThreadNames(threadNameTracker.current.values());
+            if (nameChanges.current.observe(event.thread.id, event.thread.title))
+              updateNameChanges((value) => value + 1);
+            workspaceVisibility.current.record(event.thread);
+            setWorkspaces((current) => workspaceVisibility.current.apply(current));
             setThreads((current) =>
               updateVisibleThreads(current, event.thread, browserQueryRef.current),
             );
@@ -729,6 +1113,8 @@ function TargetWorkspace({
             }
           }
           if (event.type === 'resync') {
+            snapshotReadGeneration.current++;
+            snapshotReads.current.clear();
             void refresh().catch(setFailure);
             return;
           }
@@ -755,7 +1141,16 @@ function TargetWorkspace({
       if (client.current === connection) client.current = null;
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [boot?.device.id, refresh, commitSnapshot, clearSession, loadThreads, targetId, legacy]);
+  }, [
+    boot?.device.id,
+    refresh,
+    commitSnapshot,
+    clearSession,
+    loadThreads,
+    targetId,
+    legacy,
+    notifications,
+  ]);
   const threadSearch =
     browserQuery.mode === 'workspaces' && browserQuery.workspace === null
       ? ''
@@ -793,9 +1188,14 @@ function TargetWorkspace({
     if (!ready || readOnly || snapshot?.thread.status === 'active' || sending)
       setModelControlsOpen(false);
   }, [ready, readOnly, snapshot?.thread.status, sending]);
-  useEffect(() => {
-    if (nearBottom.current && timeline.current)
-      timeline.current.scrollTop = timeline.current.scrollHeight;
+  useLayoutEffect(() => {
+    const previous = readingAnchor.current;
+    readingAnchor.current = undefined;
+    if (timeline.current) {
+      if (nearBottom.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+      else if (previous && previous.threadId === snapshot?.thread.id)
+        restoreTimelineAnchor(timeline.current, previous.anchor);
+    }
     updateContextPrompt();
   }, [snapshot?.items, snapshot?.pendingRequests, snapshot?.contextUser, updateContextPrompt]);
   useEffect(() => {
@@ -847,34 +1247,53 @@ function TargetWorkspace({
     setSending(false);
     setUploading(false);
     setOlderBusy(false);
-    if (selected.current) attachmentDrafts.current.set(selected.current, attachments);
+    if (selected.current) {
+      if (snapshotRef.current && !previewOnlyRef.current)
+        previewCache.current.put(snapshotRef.current);
+      attachmentDrafts.current.set(selected.current, attachments);
+      notifications.snapshotFailed(selected.current);
+    }
     restoringThread.current = null;
     setRestoringEdit(false);
     snapshotRequestVersion.current++;
     setContextPromptId(null);
     selected.current = id;
+    const cached = previewCache.current.get(id);
+    previewOnlyRef.current = true;
+    setPreviewOnly(true);
     setHistoryOnly(false);
     setSyncFailed(false);
-    setSyncing(false);
+    setSyncing(true);
     setLastSyncedAt(undefined);
     setOutcomeUnknown(uncertainThreads.current.has(id));
-    commitSnapshot(null);
-    setLoading(true);
+    commitSnapshot(cached, true);
+    setLoading(!cached);
+    mobileChatRef.current = true;
     setMobileChat(true);
     setError('');
     setNotice('');
     setDraft(readDraft(id, targetId));
     setAttachments(attachmentDrafts.current.get(id) || []);
+    reviewingAsyncQuestion.current = false;
     nearBottom.current = true;
+    const generation = snapshotReadGeneration.current;
     try {
       await syncSnapshot();
     } catch (e) {
       setFailure(e);
     } finally {
-      if (revision === authRevision.current && selection === selectionRevision.current)
+      if (
+        revision === authRevision.current &&
+        selection === selectionRevision.current &&
+        generation === snapshotReadGeneration.current
+      )
         setLoading(false);
     }
   }
+  notificationOpen.current = (id) => {
+    setModal(null);
+    void chooseThread(id);
+  };
   async function pair(event: FormEvent) {
     event.preventDefault();
     authRevision.current++;
@@ -904,28 +1323,94 @@ function TargetWorkspace({
       setPairing(false);
     }
   }
+  async function refreshNewProjects(opening = false) {
+    const revision = authRevision.current;
+    const version = ++newProjectsVersion.current;
+    const preferredPath = browserQueryRef.current.workspace;
+    const isCurrent = () =>
+      revision === authRevision.current &&
+      version === newProjectsVersion.current &&
+      newDialogOpen.current;
+    setNewProjectsLoading(true);
+    setNewProjectsError('');
+    try {
+      const incoming = await targetApi<Bootstrap>('/bootstrap');
+      if (!isCurrent()) return;
+      setNewProjects(incoming.projects);
+      setNewProjectsWarning(incoming.projectsWarning || '');
+      setNewProject((current) =>
+        selectCreationProject(incoming.projects, current, preferredPath, opening, newProject),
+      );
+    } catch (error) {
+      if (!isCurrent()) return;
+      if (error instanceof ApiError && error.status === 401) clearSession();
+      else
+        setNewProjectsError(
+          `工作区列表更新失败：${describeError(error)}。当前仍显示上次载入的选项。`,
+        );
+    } finally {
+      if (isCurrent()) setNewProjectsLoading(false);
+    }
+  }
+  function openNewThread() {
+    newDialogOpen.current = true;
+    setNewProjects(boot?.projects || []);
+    setNewProjectsWarning(boot?.projectsWarning || '');
+    setNewProject(
+      selectCreationProject(
+        boot?.projects || [],
+        newProject,
+        browserQueryRef.current.workspace,
+        true,
+      ),
+    );
+    setNewSettings({});
+    setModal('new');
+    void refreshNewProjects(true);
+  }
   async function createThread(event: FormEvent) {
     event.preventDefault();
-    if (!client.current || !transportReady || creationOutcomeUnknown) return;
+    if (
+      !client.current ||
+      !transportReady ||
+      creationOutcomeUnknown ||
+      creating ||
+      (newLocationMode === 'existing' && newProjectsLoading)
+    )
+      return;
+    let location: ReturnType<typeof creationLocation>;
+    try {
+      location = creationLocation(newLocationMode, newProjects, newProject, newCwd);
+    } catch (error) {
+      setError(describeError(error));
+      return;
+    }
     const revision = authRevision.current;
     const selection = selectionRevision.current;
     setCreating(true);
     setError('');
     try {
       const incoming = await client.current.command<ThreadSnapshot>('thread.create', {
-        projectId: newProject || boot?.projects[0]?.id,
+        ...location,
         ...newSettings,
       });
       if (revision !== authRevision.current || selection !== selectionRevision.current) return;
+      workspaceVisibility.current.record(incoming.thread);
+      setWorkspaces((current) => workspaceVisibility.current.apply(current));
       if (selected.current) attachmentDrafts.current.set(selected.current, attachments);
       snapshotRequestVersion.current++;
       selected.current = incoming.thread.id;
+      previewOnlyRef.current = false;
+      setPreviewOnly(false);
       setHistoryOnly(false);
       setSyncFailed(false);
       setSyncing(false);
       setLastSyncedAt(Date.now());
       setOutcomeUnknown(false);
+      mobileChatRef.current = true;
+      setMobileChat(true);
       commitSnapshot(tracker.current.reconcile(null, incoming));
+      notifications.seed(incoming);
       setDraft('');
       setAttachments([]);
       const query = browserQueryRef.current;
@@ -936,7 +1421,7 @@ function TargetWorkspace({
         updateVisibleThreads(current, incoming.thread, browserQueryRef.current),
       );
       setModal(null);
-      setMobileChat(true);
+      reviewingAsyncQuestion.current = false;
       nearBottom.current = true;
     } catch (e) {
       commandFailure(e, null, revision, selection);
@@ -949,6 +1434,7 @@ function TargetWorkspace({
     if (
       !snapshot ||
       !ready ||
+      previewOnlyRef.current ||
       snapshotRef.current?.readOnly ||
       historyOnly ||
       !client.current ||
@@ -979,8 +1465,8 @@ function TargetWorkspace({
       if (selection === selectionRevision.current) {
         setDraft('');
         setAttachments([]);
+        reviewingAsyncQuestion.current = false;
         nearBottom.current = true;
-        setNotice('消息已发送');
       }
       if (selection === selectionRevision.current) await syncSnapshot();
     } catch (e) {
@@ -990,13 +1476,51 @@ function TargetWorkspace({
         setSending(false);
     }
   }
+  function dismissAsyncQuestion(
+    threadId: string,
+    itemId: string,
+    questionId: string,
+    dismissed: boolean,
+  ) {
+    const current = snapshotRef.current;
+    if (
+      !current ||
+      current.thread.id !== threadId ||
+      selected.current !== threadId ||
+      asyncSubmissions.current.get(threadId, itemId)
+    )
+      return;
+    const item = current.items.find((entry) => entry.id === itemId);
+    if (
+      !item ||
+      !unansweredQuestions(item, current.items).some((question) => question.id === questionId)
+    )
+      return;
+    try {
+      const entries = storeQuestionDismissal(
+        location.origin,
+        targetId,
+        threadId,
+        questionId,
+        dismissed,
+      );
+      setDismissalState({ entries, error: '' });
+    } catch {
+      setDismissalState((previous) => ({
+        ...previous,
+        error: '忽略状态未保存，请检查浏览器存储后重试。',
+      }));
+    }
+  }
   async function answerAsyncQuestions(itemId: string, answers: QuestionAnswer[]) {
     const current = snapshotRef.current;
     const liveClient = client.current;
     if (
       !current ||
       current.thread.id !== selected.current ||
+      !!asyncSubmissions.current.get(current.thread.id, itemId) ||
       !ready ||
+      previewOnlyRef.current ||
       historyOnly ||
       current.readOnly ||
       !liveClient ||
@@ -1013,7 +1537,14 @@ function TargetWorkspace({
       id === selected.current;
     let prepared: ReturnType<typeof prepareAsyncAnswer>;
     try {
-      prepared = prepareAsyncAnswer(current, itemId, answers);
+      prepared = prepareAsyncAnswer(
+        current,
+        itemId,
+        answers,
+        dismissalState.entries
+          .filter((entry) => entry.threadId === current.thread.id)
+          .map((entry) => entry.questionId),
+      );
     } catch (error) {
       setFailure(error);
       return;
@@ -1044,8 +1575,6 @@ function TargetWorkspace({
     if (!asyncSubmissions.current.finish(submission, 'sent')) return;
     updateAsyncSubmissions((value) => value + 1);
     if (!isCurrent()) return;
-    setNotice('回答已发送，等待会话确认');
-    asyncNoticeOwner.current = submission;
     try {
       await syncSnapshot();
     } catch (error) {
@@ -1054,10 +1583,225 @@ function TargetWorkspace({
       setFailure(error);
     }
   }
+  function applyThreadName(threadId: string, title: string) {
+    threadNameTracker.current.record({ id: threadId, title });
+    setThreadNames(threadNameTracker.current.values());
+    // A rename reply only changes the name. A turn may have advanced while it was in flight.
+    commitSnapshot((current) =>
+      current?.thread.id === threadId
+        ? { ...current, thread: { ...current.thread, title } }
+        : current,
+    );
+    setThreads((current) => {
+      const previous = current.find((thread) => thread.id === threadId);
+      const thread =
+        previous ||
+        (snapshotRef.current?.thread.id === threadId ? snapshotRef.current.thread : undefined);
+      return thread
+        ? updateVisibleThreads(current, { ...thread, title }, browserQueryRef.current)
+        : current;
+    });
+  }
+  async function renameThread(threadId: string, name: string): Promise<ThreadNameResult> {
+    const connection = client.current;
+    const invalid = threadNameError(name);
+    if (invalid) return { success: false, error: invalid };
+    if (!connection || !transportReady || previewOnlyRef.current || selected.current !== threadId)
+      return { success: false, error: '连接恢复后可保存名称。' };
+    const revision = authRevision.current;
+    const change = nameChanges.current.begin(threadId, name);
+    if (!change) return { success: false, error: '上次名称修改仍在等待确认，请先核对。' };
+    updateNameChanges((value) => value + 1);
+    try {
+      const result = await connection.command('thread.rename', { threadId, name: change.name });
+      if (revision !== authRevision.current) return { success: false };
+      const title = renamedThreadTitle(result, threadId);
+      if (title === undefined) throw new LiveCommandError('名称修改结果尚未确认，请刷新核对。');
+      nameChanges.current.finish(change);
+      updateNameChanges((value) => value + 1);
+      applyThreadName(threadId, title);
+      return { success: true, title };
+    } catch (error) {
+      if (revision !== authRevision.current) return { success: false };
+      nameChanges.current.finish(change, error instanceof LiveCommandError);
+      // The confirmation event may precede a lost command reply.
+      const current = snapshotRef.current?.thread;
+      if (current?.id === threadId && nameChanges.current.observe(threadId, current.title)) {
+        updateNameChanges((value) => value + 1);
+        return { success: true, title: current.title };
+      }
+      updateNameChanges((value) => value + 1);
+      return { success: false, error: describeError(error) };
+    }
+  }
+  async function checkThreadName(threadId: string): Promise<ThreadNameResult> {
+    const revision = authRevision.current;
+    const change = nameChanges.current.get(threadId);
+    try {
+      const incoming = await targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(threadId)}`);
+      if (revision !== authRevision.current) return { success: false };
+      const checked = tracker.current.reconcile(
+        snapshotRef.current?.thread.id === threadId ? snapshotRef.current : null,
+        incoming,
+      );
+      if (checked.thread.id !== threadId) throw new Error('收到的会话不匹配，请重新核对。');
+      if (change) nameChanges.current.checked(change);
+      updateNameChanges((value) => value + 1);
+      applyThreadName(threadId, checked.thread.title);
+      return { success: true, title: checked.thread.title };
+    } catch (error) {
+      return { success: false, error: describeError(error) };
+    }
+  }
+  async function loadPermissionOptions() {
+    const id = selected.current;
+    if (!id) return;
+    const revision = authRevision.current;
+    const selection = selectionRevision.current;
+    const version = ++permissionOptionsVersion.current;
+    const isCurrent = () =>
+      revision === authRevision.current &&
+      selection === selectionRevision.current &&
+      version === permissionOptionsVersion.current &&
+      id === selected.current;
+    setPermissionOptions({ threadId: id });
+    try {
+      const data = await targetApi<PermissionOptions>(
+        `/threads/${encodeURIComponent(id)}/permission-options`,
+      );
+      if (isCurrent()) setPermissionOptions({ threadId: id, data });
+    } catch (error) {
+      if (isCurrent())
+        setPermissionOptions({
+          threadId: id,
+          data: {
+            status: 'unavailable',
+            profiles: [],
+            message:
+              error instanceof ApiError && error.status === 404
+                ? '当前后端暂不支持切换权限模式。'
+                : '暂时无法读取权限模式，请重新打开面板刷新。',
+          },
+        });
+    }
+  }
+  async function changePermissions(profileId: string) {
+    const current = snapshotRef.current;
+    const connection = client.current;
+    const id = current?.thread.id;
+    const options = permissionOptions?.threadId === id ? permissionOptions?.data : undefined;
+    if (
+      !current ||
+      !id ||
+      id !== selected.current ||
+      !ready ||
+      previewOnlyRef.current ||
+      historyOnly ||
+      current.readOnly ||
+      current.thread.status !== 'idle' ||
+      !connection ||
+      sending ||
+      permissionChanges.current.get(id) ||
+      options?.status !== 'ready' ||
+      !options.profiles.some((profile) => profile.id === profileId)
+    )
+      return;
+    const revision = authRevision.current;
+    const selection = selectionRevision.current;
+    const isCurrent = () =>
+      revision === authRevision.current &&
+      selection === selectionRevision.current &&
+      id === selected.current;
+    const change = permissionChanges.current.begin(id, profileId);
+    if (!change) return;
+    updateAsyncSubmissions((value) => value + 1);
+    setError('');
+    try {
+      const result = await connection.command('thread.permissions.update', {
+        threadId: id,
+        profileId,
+      });
+      if (!permissionChangeConfirmed(result, profileId))
+        throw new LiveCommandError('权限切换结果尚未确认，请同步核对当前模式，系统不会自动重发。');
+    } catch (error) {
+      if (revision !== authRevision.current) return;
+      if (!permissionChanges.current.finish(change, error instanceof LiveCommandError)) return;
+      updateAsyncSubmissions((value) => value + 1);
+      commandFailure(error, id, revision, selection);
+      if (isCurrent()) void loadPermissionOptions();
+      return;
+    }
+    if (revision !== authRevision.current) return;
+    if (!permissionChanges.current.finish(change)) return;
+    updateAsyncSubmissions((value) => value + 1);
+    if (!isCurrent()) return;
+    setNotice('');
+    // The authoritative event/snapshot supplies effective settings; never copy the selected option into metadata.
+    try {
+      await syncSnapshot();
+    } catch (error) {
+      if (isCurrent()) setFailure(error);
+    }
+  }
+  async function answerRequest(requestId: string, answer: RequestAnswer) {
+    const current = snapshotRef.current;
+    const connection = client.current;
+    const request = current?.pendingRequests.find((entry) => entry.id === requestId);
+    if (
+      !current ||
+      current.thread.id !== selected.current ||
+      !request ||
+      request.responding ||
+      !ready ||
+      previewOnlyRef.current ||
+      historyOnly ||
+      current.readOnly ||
+      !connection ||
+      sending
+    )
+      return;
+    const revision = authRevision.current;
+    const selection = selectionRevision.current;
+    const isCurrent = () =>
+      revision === authRevision.current &&
+      selection === selectionRevision.current &&
+      selected.current === current.thread.id;
+    const submission = requestSubmissions.current.begin(current.thread.id, requestId);
+    if (!submission) return;
+    updateAsyncSubmissions((value) => value + 1);
+    setError('');
+    try {
+      await connection.command('request.respond', { requestId, ...answer });
+    } catch (error) {
+      if (revision !== authRevision.current) return;
+      const pending = requestSubmissions.current.finish(
+        submission,
+        error instanceof LiveCommandError ? 'unknown' : undefined,
+      );
+      if (!pending) return;
+      updateAsyncSubmissions((value) => value + 1);
+      if (isCurrent()) {
+        setError(describeError(error));
+        if (error instanceof LiveCommandError) requestErrorOwner.current = submission;
+      }
+      return;
+    }
+    if (revision !== authRevision.current) return;
+    requestSubmissions.current.finish(submission, 'sent');
+    updateAsyncSubmissions((value) => value + 1);
+    if (!isCurrent()) return;
+    setNotice('');
+    try {
+      await syncSnapshot();
+    } catch (error) {
+      if (isCurrent()) setFailure(error);
+    }
+  }
   async function interruptTurn() {
     const current = snapshotRef.current;
     if (
       !ready ||
+      previewOnlyRef.current ||
       historyOnly ||
       current?.readOnly ||
       !current?.thread.activeTurnId ||
@@ -1072,7 +1816,7 @@ function TargetWorkspace({
         turnId: current.thread.activeTurnId,
       });
       if (revision === authRevision.current && selection === selectionRevision.current)
-        setNotice('停止请求已发送');
+        setNotice('');
     } catch (error) {
       commandFailure(error, current.thread.id, revision, selection);
     }
@@ -1081,6 +1825,7 @@ function TargetWorkspace({
     if (
       !files?.length ||
       !ready ||
+      previewOnlyRef.current ||
       !selected.current ||
       snapshotRef.current?.readOnly ||
       historyOnly
@@ -1128,6 +1873,7 @@ function TargetWorkspace({
     if (
       !id ||
       !transportReady ||
+      previewOnlyRef.current ||
       historyOnly ||
       !snapshotRef.current?.readOnly ||
       restoringThread.current
@@ -1147,9 +1893,7 @@ function TargetWorkspace({
         revision === authRevision.current &&
         restoringThread.current === request
       )
-        setNotice(
-          incoming.readOnly ? '其他客户端仍在写入，可稍后再试。' : '已恢复编辑，草稿已保留。',
-        );
+        setNotice(incoming.readOnly ? '其他客户端仍在写入，可稍后再试。' : '');
     } catch (error) {
       if (
         selected.current === id &&
@@ -1165,28 +1909,21 @@ function TargetWorkspace({
     }
   }
   async function older() {
-    if (!snapshot?.nextCursor) return;
+    if (!snapshot?.nextCursor || previewOnlyRef.current) return;
     const id = snapshot.thread.id;
     const cursor = snapshot.nextCursor;
     const revision = authRevision.current;
     const selection = selectionRevision.current;
     setOlderBusy(true);
-    const before = timeline.current?.scrollHeight || 0;
-    const scroll = timeline.current?.scrollTop || 0;
+    reviewingAsyncQuestion.current = true;
+    nearBottom.current = false;
     try {
       const incoming = await targetApi<ThreadSnapshot>(
         `/threads/${encodeURIComponent(id)}?cursor=${encodeURIComponent(cursor)}`,
       );
       if (revision === authRevision.current && selection === selectionRevision.current) {
+        notifications.seed(incoming);
         commitSnapshot((current) => tracker.current.reconcile(current, incoming, true));
-        requestAnimationFrame(() => {
-          if (
-            revision === authRevision.current &&
-            selection === selectionRevision.current &&
-            timeline.current
-          )
-            timeline.current.scrollTop = scroll + timeline.current.scrollHeight - before;
-        });
       }
     } catch (e) {
       if (revision === authRevision.current && selection === selectionRevision.current)
@@ -1229,7 +1966,6 @@ function TargetWorkspace({
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      setNotice('连接诊断已导出，仅包含连接指标，不含消息正文。');
     } catch (error) {
       if (revision === authRevision.current) setFailure(error);
     } finally {
@@ -1239,6 +1975,7 @@ function TargetWorkspace({
   }
   async function openSettings() {
     const revision = authRevision.current;
+    updateNotifications((value) => value + 1);
     setModal('settings');
     try {
       if (boot && identityNotice && browserIdentity.clientKey) {
@@ -1408,23 +2145,13 @@ function TargetWorkspace({
               {directoryError}
             </p>
           )}
-          <button
-            className="new-thread"
-            disabled={!transportReady}
-            onClick={() => {
-              setNewProject(
-                boot.projects.find((project) => project.path === browserQuery.workspace)?.id ||
-                  boot.projects[0]?.id ||
-                  '',
-              );
-              setNewSettings({});
-              setModal('new');
-            }}
-          >
+          <button className="new-thread" disabled={!transportReady} onClick={openNewThread}>
             <Icon name="plus" /> 新建会话
           </button>
         </div>
         <ThreadBrowser
+          threadNames={threadNames}
+          key={`${location.origin}:${targetId}`}
           targetId={targetId}
           loadWorkspaceThreads={loadWorkspaceThreads}
           mode={browserQuery.mode}
@@ -1470,20 +2197,23 @@ function TargetWorkspace({
             <Icon name="back" />
           </button>
           <div className="header-title">
-            <strong>{snapshot?.thread.title || '你的工作空间'}</strong>
+            {snapshot ? (
+              <ThreadNameEditor
+                key={snapshot.thread.id}
+                title={snapshot.thread.title}
+                connected={transportReady && !previewOnly}
+                change={nameChanges.current.get(snapshot.thread.id)}
+                rename={(name) => renameThread(snapshot.thread.id, name)}
+                check={() => checkThreadName(snapshot.thread.id)}
+              />
+            ) : (
+              <strong>你的工作空间</strong>
+            )}
             <span title={snapshot?.thread.cwd}>
               {targetName} · {snapshot?.thread.cwd || '随时接续，保持专注'}
             </span>
           </div>
           <div className="header-actions">
-            <span className="connection-pill" title={syncView.detail}>
-              <span className={`connection-dot ${transportReady ? '' : 'offline'}`} />
-              {selected.current || outcomeUnknown || creationOutcomeUnknown
-                ? syncView.label
-                : transportReady
-                  ? '连接已建立'
-                  : '等待连接'}
-            </span>
             <button
               className="icon-button"
               aria-label="刷新状态"
@@ -1504,48 +2234,37 @@ function TargetWorkspace({
             </button>
           </div>
         </header>
-        <div className={`sync-status sync-${syncView.phase}`} role="status">
-          <div>
-            <strong>
-              {selected.current || outcomeUnknown || creationOutcomeUnknown
+        <CompactSyncStatus
+          key={selected.current || 'no-thread'}
+          view={{
+            ...syncView,
+            label:
+              selected.current || outcomeUnknown || creationOutcomeUnknown
                 ? syncView.label
                 : transportReady
                   ? '连接已建立'
-                  : '正在恢复连接'}
-            </strong>
-            <p>
-              {selected.current || outcomeUnknown || creationOutcomeUnknown
+                  : '正在恢复连接',
+            detail:
+              selected.current || outcomeUnknown || creationOutcomeUnknown
                 ? syncView.detail
-                : '选择会话后开始同步消息。'}
-            </p>
-          </div>
-          <div className="sync-status-actions">
-            {(outcomeUnknown || creationOutcomeUnknown) && (
-              <button
-                className="secondary"
-                onClick={() => {
-                  if (selected.current) {
-                    uncertainThreads.current.delete(selected.current);
-                    asyncSubmissions.current.confirmUnknown(selected.current);
-                    updateAsyncSubmissions((value) => value + 1);
-                  }
-                  setOutcomeUnknown(false);
-                  setCreationOutcomeUnknown(false);
-                  setError('');
-                }}
-              >
-                我已核对
-              </button>
-            )}
-            <button
-              className="secondary"
-              disabled={exportingDiagnostics}
-              onClick={() => void exportDiagnostics()}
-            >
-              {exportingDiagnostics ? '正在导出…' : '导出连接诊断'}
-            </button>
-          </div>
-        </div>
+                : '选择会话后开始同步消息。',
+          }}
+          outcomeUnknown={outcomeUnknown || creationOutcomeUnknown}
+          exportingDiagnostics={exportingDiagnostics}
+          confirmOutcome={() => {
+            if (selected.current) {
+              uncertainThreads.current.delete(selected.current);
+              asyncSubmissions.current.confirmUnknown(selected.current);
+              requestSubmissions.current.confirmUnknown(selected.current);
+              permissionChanges.current.confirmUnknown(selected.current);
+              updateAsyncSubmissions((value) => value + 1);
+            }
+            setOutcomeUnknown(false);
+            setCreationOutcomeUnknown(false);
+            setError('');
+          }}
+          exportDiagnostics={() => void exportDiagnostics()}
+        />
         {error && (
           <div className="error-banner" role="alert">
             <span>{error}</span>
@@ -1554,7 +2273,7 @@ function TargetWorkspace({
             </button>
           </div>
         )}
-        {loading ? (
+        {loading && !snapshot ? (
           <div className="empty-state">
             <div className="spinner" />
             <p>正在同步会话…</p>
@@ -1569,13 +2288,13 @@ function TargetWorkspace({
               <br />
               或者让一个新想法开始发生。
             </p>
-            <button className="primary" disabled={!transportReady} onClick={() => setModal('new')}>
+            <button className="primary" disabled={!transportReady} onClick={openNewThread}>
               <Icon name="plus" /> 新建会话
             </button>
           </div>
         ) : (
           <>
-            {snapshot.readOnly && !historyOnly && (
+            {snapshot.readOnly && !historyOnly && !previewOnly && (
               <div className="read-only-banner" role="status">
                 <div>
                   <strong>只读会话</strong>
@@ -1595,10 +2314,31 @@ function TargetWorkspace({
               <div
                 className="timeline"
                 ref={timeline}
+                onWheel={() => {
+                  reviewingAsyncQuestion.current = false;
+                }}
+                onTouchMove={() => {
+                  reviewingAsyncQuestion.current = false;
+                }}
+                onPointerDown={(event) => {
+                  if (event.target === event.currentTarget) reviewingAsyncQuestion.current = false;
+                }}
+                onKeyDown={(event) => {
+                  if ((event.target as HTMLElement).closest('input, textarea, select, button'))
+                    return;
+                  if (
+                    ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(
+                      event.key,
+                    )
+                  )
+                    reviewingAsyncQuestion.current = false;
+                }}
                 onScroll={() => {
                   const el = timeline.current;
                   if (el)
-                    nearBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+                    nearBottom.current =
+                      !reviewingAsyncQuestion.current &&
+                      el.scrollHeight - el.scrollTop - el.clientHeight < 100;
                   updateContextPrompt();
                 }}
               >
@@ -1606,27 +2346,51 @@ function TargetWorkspace({
                   {snapshot.nextCursor && (
                     <button
                       className="secondary history-button"
-                      disabled={olderBusy}
+                      disabled={olderBusy || previewOnly}
                       onClick={() => void older()}
                     >
                       {olderBusy ? '正在加载…' : '查看更早的消息'}
                     </button>
                   )}
-                  {snapshot.items.map((item) => (
-                    <Fragment key={item.id}>
-                      {(!item.questions?.length || item.text.trim() || !!item.images?.length) && (
-                        <Message item={item} targetId={targetId} />
-                      )}
-                      {!!item.questions?.length && (
-                        <AsyncQuestionCard
-                          questions={unansweredQuestions(item, snapshot.items)}
-                          state={asyncSubmissions.current.get(snapshot.thread.id, item.id)}
-                          connected={ready && !readOnly && !sending && !uploading}
-                          answer={(answers) => answerAsyncQuestions(item.id, answers)}
-                        />
-                      )}
-                    </Fragment>
-                  ))}
+                  <ActivityTimeline
+                    key={`${targetId}:${snapshot.thread.id}`}
+                    items={snapshot.items}
+                    onInspect={() => {
+                      reviewingAsyncQuestion.current = true;
+                      nearBottom.current = false;
+                    }}
+                    onLayout={updateContextPrompt}
+                    renderItem={(item) => (
+                      <Fragment>
+                        {(!item.questions?.length || item.text.trim() || !!item.images?.length) && (
+                          <Message item={item} targetId={targetId} />
+                        )}
+                        {!!item.questions?.length && (
+                          <AsyncQuestionCard
+                            itemId={item.id}
+                            questions={unansweredQuestions(item, snapshot.items)}
+                            ignoredQuestionIds={ignoredQuestionIds.filter(
+                              (id) =>
+                                !asyncSubmissions.current
+                                  .questionIds(snapshot.thread.id, item.id)
+                                  .includes(id),
+                            )}
+                            dismiss={(questionId, dismissed) =>
+                              dismissAsyncQuestion(
+                                snapshot.thread.id,
+                                item.id,
+                                questionId,
+                                dismissed,
+                              )
+                            }
+                            state={asyncSubmissions.current.get(snapshot.thread.id, item.id)}
+                            connected={ready && !readOnly && !sending && !uploading}
+                            answer={(answers) => answerAsyncQuestions(item.id, answers)}
+                          />
+                        )}
+                      </Fragment>
+                    )}
+                  />
                   {!snapshot.items.length && (
                     <div className="empty-state compact">
                       <h2>{readOnly ? '暂无历史消息' : '一切从你的想法开始'}</h2>
@@ -1641,32 +2405,8 @@ function TargetWorkspace({
                       key={request.id}
                       request={request}
                       connected={ready && !readOnly && !sending}
-                      answer={async (requestId, answer) => {
-                        if (!ready || historyOnly || snapshotRef.current?.readOnly) return;
-                        const revision = authRevision.current;
-                        const selection = selectionRevision.current;
-                        const id = selected.current;
-                        try {
-                          await client.current!.command('request.respond', {
-                            requestId,
-                            ...answer,
-                          });
-                          if (
-                            revision !== authRevision.current ||
-                            selection !== selectionRevision.current
-                          )
-                            return;
-                          setNotice('回答已发送，等待电脑更新执行状态');
-                          await syncSnapshot();
-                        } catch (error) {
-                          commandFailure(error, id, revision, selection);
-                          if (
-                            revision === authRevision.current &&
-                            selection === selectionRevision.current
-                          )
-                            throw error;
-                        }
-                      }}
+                      state={requestSubmissions.current.get(snapshot.thread.id, request.id)}
+                      answer={answerRequest}
                     />
                   ))}
                   {snapshot.thread.status === 'active' && (
@@ -1716,6 +2456,25 @@ function TargetWorkspace({
                 </aside>
               )}
             </div>
+            <AsyncQuestionInbox
+              key={snapshot.thread.id}
+              entries={pendingQuestions}
+              requests={snapshot.pendingRequests}
+              requestState={(requestId) =>
+                requestSubmissions.current.get(snapshot.thread.id, requestId)
+              }
+              hasEarlierHistory={!!snapshot.nextCursor}
+              locate={locateAsyncQuestion}
+              locateRequest={locateRequest}
+              dismiss={(itemId, questionId) =>
+                dismissAsyncQuestion(snapshot.thread.id, itemId, questionId, true)
+              }
+            />
+            {dismissalState.error && (
+              <p className="notice" role="alert">
+                {dismissalState.error}
+              </p>
+            )}
             <form className="composer" onSubmit={send}>
               {modelControlsOpen && (
                 <div className="composer-model-panel" id="composer-model-settings">
@@ -1786,26 +2545,62 @@ function TargetWorkspace({
                   }}
                 />
                 <div className="composer-tools">
-                  <button
-                    type="button"
-                    className="composer-model-button"
-                    aria-label={`模型与思考强度：${selectedModelLabel} · ${selectedEffortLabel}${settings.mode === 'plan' ? ' · Plan' : ''}`}
-                    aria-expanded={modelControlsOpen}
-                    aria-controls="composer-model-settings"
-                    title={`${selectedModelLabel} · ${selectedEffortLabel}`}
-                    disabled={!ready || readOnly || snapshot.thread.status === 'active' || sending}
-                    onClick={() => setModelControlsOpen((open) => !open)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Escape') setModelControlsOpen(false);
-                    }}
-                  >
-                    <span className="composer-model-name">{selectedModelLabel}</span>
-                    <span className="composer-effort">{selectedEffortLabel}</span>
-                    {settings.mode === 'plan' && <span className="composer-plan">Plan</span>}
-                    <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                      <path d="m5 6.5 3 3 3-3" />
-                    </svg>
-                  </button>
+                  <div className="composer-preferences">
+                    <button
+                      type="button"
+                      className="composer-model-button"
+                      aria-label={`模型与思考强度：${selectedModelLabel} · ${selectedEffortLabel}${settings.mode === 'plan' ? ' · Plan' : ''}`}
+                      aria-expanded={modelControlsOpen}
+                      aria-controls="composer-model-settings"
+                      title={`${selectedModelLabel} · ${selectedEffortLabel}`}
+                      disabled={
+                        !ready || readOnly || snapshot.thread.status === 'active' || sending
+                      }
+                      onClick={() => setModelControlsOpen((open) => !open)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Escape') setModelControlsOpen(false);
+                      }}
+                    >
+                      <span className="composer-model-name">{selectedModelLabel}</span>
+                      <span className="composer-effort">{selectedEffortLabel}</span>
+                      {settings.mode === 'plan' && <span className="composer-plan">Plan</span>}
+                      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <path d="m5 6.5 3 3 3-3" />
+                      </svg>
+                    </button>
+                    <WeeklyQuota
+                      key={snapshot.thread.id}
+                      data={rateLimits}
+                      model={selectedModelId}
+                      connected={transportReady}
+                      snapshot={snapshot}
+                      locateRequest={locateRequest}
+                      permissionOptions={
+                        permissionOptions?.threadId === snapshot.thread.id
+                          ? permissionOptions.data
+                          : undefined
+                      }
+                      permissionState={permissionChanges.current.get(snapshot.thread.id)}
+                      permissionDisabledReason={
+                        readOnly
+                          ? '当前会话只读，恢复编辑后可切换。'
+                          : !transportReady
+                            ? '连接恢复后可切换权限模式。'
+                            : !ready
+                              ? '正在同步或操作结果待核对，恢复后可切换权限模式。'
+                              : snapshot.thread.status !== 'idle'
+                                ? '任务结束并恢复空闲后可切换权限模式。'
+                                : sending
+                                  ? '正在提交其他操作，请稍后再试。'
+                                  : undefined
+                      }
+                      applyPermissions={(profileId) => void changePermissions(profileId)}
+                      refresh={() => {
+                        void syncSnapshot().catch(setFailure);
+                        void loadPermissionOptions();
+                      }}
+                    />
+                  </div>
                   <input
                     ref={fileInput}
                     type="file"
@@ -1905,19 +2700,21 @@ function TargetWorkspace({
             </div>
             {modal === 'new' ? (
               <form onSubmit={createThread}>
-                <label className="form-field">
-                  {targetName}上的项目
-                  <select
-                    value={newProject || boot.projects[0]?.id || ''}
-                    onChange={(e) => setNewProject(e.target.value)}
-                  >
-                    {boot.projects.map((project) => (
-                      <option key={project.id} value={project.id}>
-                        {project.name} · {project.path}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <CreationLocationPicker
+                  targetName={targetName}
+                  mode={newLocationMode}
+                  onMode={setNewLocationMode}
+                  path={newCwd}
+                  onPath={setNewCwd}
+                  projects={newProjects}
+                  projectId={newProject}
+                  onProject={setNewProject}
+                  loading={newProjectsLoading}
+                  busy={creating}
+                  warning={newProjectsWarning}
+                  error={newProjectsError}
+                  refresh={() => void refreshNewProjects()}
+                />
                 <ModelControls
                   models={models}
                   value={newSettings}
@@ -1957,7 +2754,13 @@ function TargetWorkspace({
                   <button
                     className="primary"
                     disabled={
-                      creating || creationOutcomeUnknown || !transportReady || !boot.projects.length
+                      creating ||
+                      (newLocationMode === 'existing' && newProjectsLoading) ||
+                      creationOutcomeUnknown ||
+                      !transportReady ||
+                      (newLocationMode === 'path'
+                        ? !!creationPathError(newCwd)
+                        : !newProjects.some((project) => project.id === newProject))
                     }
                   >
                     {creating ? '正在创建…' : '创建会话'}
@@ -1974,6 +2777,11 @@ function TargetWorkspace({
                 <p className="notice">
                   {location.origin} · {targetName}
                 </p>
+                <NotificationSettings
+                  state={notifications.state()}
+                  enable={() => void notifications.enable()}
+                  disable={() => notifications.disable()}
+                />
                 <h3>已授权客户端</h3>
                 {identityNotice && (
                   <p className="notice" role="status">

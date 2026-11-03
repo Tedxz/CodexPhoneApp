@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,19 +13,57 @@ import type { CodexAdapter } from '../server/codex.js';
 import type { TargetRuntime } from '../server/targets.js';
 import type { ConnectionState, ThreadSnapshot } from '../shared/protocol.js';
 import { createGateway } from '../server/gateway.js';
+import { creationProjects } from '../server/creation-projects.js';
 import { UploadStore } from '../server/uploads.js';
 
 class TargetCodex extends EventEmitter {
   connection: ConnectionState = { connected: true, message: 'ready', sharedBackend: true };
   capabilities = { images: true, planMode: true, liveControl: true };
   sends: Record<string, unknown>[] = [];
+  creates: Record<string, unknown>[] = [];
+  workspaceChecks: string[] = [];
   approvals: string[] = [];
+  weeklyRemaining = 25;
+  usageReads = 0;
+  permissionWrites: { threadId: string; profileId: string }[] = [];
+  renames: { threadId: string; name: string }[] = [];
   imagePath?: string;
   async listThreads() {
     return { data: [{ id: 'same-thread', title: this.connection.message }], nextCursor: null };
   }
   async listWorkspaces() {
     return [{ cwd: '/same/project', threadCount: 1, activeCount: 0, updatedAt: 0 }];
+  }
+  async workspaceDirectory(path: string) {
+    this.workspaceChecks.push(path);
+    return false;
+  }
+  async rateLimits() {
+    this.usageReads++;
+    return {
+      status: 'ready',
+      updatedAt: 1000,
+      buckets: [
+        { id: 'codex', label: 'Codex', weekly: { remainingPercent: this.weeklyRemaining } },
+      ],
+    };
+  }
+  async permissionOptions() {
+    return { status: 'ready', updatedAt: 1000, profiles: [{ id: ':read-only', label: '只读' }] };
+  }
+  async updatePermissions(threadId: string, profileId: string) {
+    this.permissionWrites.push({ threadId, profileId });
+    await delay(20);
+    return { metadata: { permissions: { updatedAt: 1000, permissionProfile: { id: profileId } } } };
+  }
+  async renameThread(threadId: string, name: string, assertAuthorized?: () => void) {
+    assertAuthorized?.();
+    this.renames.push({ threadId, name });
+    await delay(20);
+    const { thread } = await this.snapshot(threadId);
+    thread.title = name;
+    this.emit('event', { type: 'thread.changed', thread });
+    return { thread };
   }
   async snapshot(id: string): Promise<ThreadSnapshot> {
     return {
@@ -54,6 +92,13 @@ class TargetCodex extends EventEmitter {
   }
   subscribe(id: string) {
     return this.snapshot(id);
+  }
+  async createThread(input: Record<string, unknown>, assertAuthorized?: () => void) {
+    assertAuthorized?.();
+    this.creates.push(input);
+    const snapshot = await this.snapshot('created');
+    snapshot.thread.cwd = String(input.cwd);
+    return snapshot;
   }
   async send(input: Record<string, unknown>) {
     this.sends.push(input);
@@ -159,6 +204,7 @@ async function fixture() {
     return { ws, messages, reply };
   }
   return {
+    dir,
     gateway,
     local,
     remote,
@@ -206,6 +252,420 @@ test('target catalog is authenticated and independent; legacy routes remain loca
   }
 });
 
+test('bootstrap discovers creation workspaces from each target and keeps configured projects first', async () => {
+  const f = await fixture();
+  const workspace = (cwd: string) => ({ cwd, threadCount: 1, activeCount: 0, updatedAt: 1 });
+  try {
+    f.local.listWorkspaces = async () => [workspace('/same/project/'), workspace('/local/repo')];
+    f.remote.listWorkspaces = async () => [
+      workspace('/mnt/workspace/repo'),
+      workspace('/other/repo'),
+    ];
+    const local = await (await f.request('/api/v1/bootstrap')).json();
+    const scoped = await (await f.request('/api/v1/targets/local/bootstrap')).json();
+    const remote = await (await f.request('/api/v1/targets/remote/bootstrap')).json();
+    assert.deepEqual(local.projects, scoped.projects);
+    assert.deepEqual(
+      local.projects.map((p: any) => p.path),
+      ['/same/project', '/local/repo'],
+    );
+    assert.equal(local.projects[0].id, 'project');
+    assert.equal(local.projects[0].name, 'local');
+    assert.equal(local.projectsWarning, undefined);
+    assert.deepEqual(
+      remote.projects.map((p: any) => p.path),
+      ['/same/project', '/mnt/workspace/repo', '/other/repo'],
+    );
+    assert.equal(remote.projects[1].name, remote.projects[2].name);
+    assert.notEqual(remote.projects[1].id, remote.projects[2].id);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('new planning sessions can use discovered workspaces while project IDs and paths remain target scoped', async () => {
+  const f = await fixture();
+  const workspace = (cwd: string) => ({ cwd, threadCount: 1, activeCount: 0, updatedAt: 1 });
+  try {
+    f.local.listWorkspaces = async () => [workspace('/local/repo')];
+    f.remote.listWorkspaces = async () => [workspace('/remote/repo')];
+    const local = await (await f.request('/api/v1/bootstrap')).json();
+    const remote = await (await f.request('/api/v1/targets/remote/bootstrap')).json();
+    const a = await f.connect('/api/v1/ws'),
+      b = await f.connect('/api/v1/targets/remote/ws');
+    a.ws.send(
+      JSON.stringify({
+        id: 'plan',
+        method: 'thread.create',
+        params: {
+          projectId: local.projects[1].id,
+          mode: 'plan',
+          model: 'test-model',
+          effort: 'high',
+        },
+      }),
+    );
+    assert.equal((await a.reply('plan')).result.thread.cwd, '/local/repo');
+    assert.deepEqual(f.local.creates, [
+      { cwd: '/local/repo', mode: 'plan', model: 'test-model', effort: 'high' },
+    ]);
+    b.ws.send(
+      JSON.stringify({
+        id: 'remote-plan',
+        method: 'thread.create',
+        params: { projectId: remote.projects[1].id, mode: 'plan' },
+      }),
+    );
+    assert.equal((await b.reply('remote-plan')).result.thread.cwd, '/remote/repo');
+    a.ws.send(
+      JSON.stringify({
+        id: 'cross-project',
+        method: 'thread.create',
+        params: { projectId: remote.projects[1].id },
+      }),
+    );
+    assert.equal((await a.reply('cross-project')).error.code, 'PROJECT_UNAVAILABLE');
+    for (const [index, params] of [
+      { projectId: 'project', cwd: '/arbitrary/path' },
+      { cwd: '/arbitrary/path' },
+      { projectId: '/arbitrary/path' },
+    ].entries()) {
+      const id = `raw-path-${index}`;
+      a.ws.send(JSON.stringify({ id, method: 'thread.create', params }));
+      assert.ok((await a.reply(id)).error);
+    }
+    assert.equal(f.local.creates.length, 1);
+    assert.equal(f.remote.creates.length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('manual local paths use existing directories and retain settings without discovering workspaces', async () => {
+  const f = await fixture();
+  try {
+    const cwd = join(f.dir, 'manual path $(echo unused);`echo unused`');
+    mkdirSync(cwd);
+    f.local.listWorkspaces = async () => {
+      throw new Error('must not scan');
+    };
+    const client = await f.connect('/api/v1/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'manual-local',
+        method: 'thread.create',
+        params: { cwd: `  ${cwd}  `, mode: 'plan', model: 'test-model', effort: 'high' },
+      }),
+    );
+    assert.equal((await client.reply('manual-local')).result.thread.cwd, cwd);
+    assert.deepEqual(f.local.creates, [{ cwd, mode: 'plan', model: 'test-model', effort: 'high' }]);
+    assert.deepEqual(f.local.workspaceChecks, []);
+    assert.deepEqual(f.remote.workspaceChecks, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('manual local paths reject missing paths, files, invalid input and ambiguous project selections', async () => {
+  const f = await fixture();
+  try {
+    const file = join(f.dir, 'file');
+    const missing = join(f.dir, 'missing');
+    writeFileSync(file, 'test');
+    const client = await f.connect('/api/v1/ws');
+    const cases: [Record<string, unknown>, string][] = [
+      [{ cwd: missing }, 'WORKSPACE_UNAVAILABLE'],
+      [{ cwd: file }, 'WORKSPACE_NOT_DIRECTORY'],
+      [{ cwd: `${file}/child` }, 'WORKSPACE_UNAVAILABLE'],
+      [{}, 'BAD_REQUEST'],
+      [{ projectId: 'project', cwd: f.dir }, 'BAD_REQUEST'],
+      ...[
+        null,
+        1,
+        '',
+        '  ',
+        './repo',
+        '~/repo',
+        '/x\u0001y',
+        '/x\u007fy',
+        '/' + 'x'.repeat(4096),
+      ].map((cwd): [Record<string, unknown>, string] => [{ cwd }, 'INVALID_WORKSPACE_PATH']),
+    ];
+    for (const [i, [params, code]] of cases.entries()) {
+      const id = `manual-invalid-${i}`;
+      client.ws.send(JSON.stringify({ id, method: 'thread.create', params }));
+      assert.equal((await client.reply(id)).error.code, code);
+    }
+    assert.equal(existsSync(missing), false);
+    assert.deepEqual(f.local.creates, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('manual SSH paths are checked on the selected backend instead of the gateway host', async () => {
+  const f = await fixture();
+  try {
+    const remotePath = '/remote-only/work space/$(literal);`literal`';
+    f.remote.workspaceDirectory = async (path) => {
+      f.remote.workspaceChecks.push(path);
+      return path === remotePath;
+    };
+    const client = await f.connect('/api/v1/targets/remote/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'manual-remote',
+        method: 'thread.create',
+        params: { cwd: remotePath, mode: 'plan' },
+      }),
+    );
+    assert.equal((await client.reply('manual-remote')).result.thread.cwd, remotePath);
+    client.ws.send(
+      JSON.stringify({ id: 'local-only', method: 'thread.create', params: { cwd: f.dir } }),
+    );
+    assert.equal((await client.reply('local-only')).error.code, 'WORKSPACE_NOT_DIRECTORY');
+    client.ws.send(
+      JSON.stringify({
+        id: 'windows-remote',
+        method: 'thread.create',
+        params: { cwd: 'C:\\workspace' },
+      }),
+    );
+    assert.equal((await client.reply('windows-remote')).error.code, 'INVALID_WORKSPACE_PATH');
+    assert.deepEqual(f.remote.workspaceChecks, [remotePath, f.dir]);
+    assert.deepEqual(f.remote.creates, [{ cwd: remotePath, mode: 'plan' }]);
+    assert.deepEqual(f.local.creates, []);
+    assert.deepEqual(f.local.workspaceChecks, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('manual remote metadata failures reject creation while existing project IDs remain compatible', async () => {
+  const f = await fixture();
+  try {
+    let errorCode = 'CODEX_-32601';
+    f.remote.workspaceDirectory = async () => {
+      throw Object.assign(new Error('private remote details'), { code: errorCode });
+    };
+    const client = await f.connect('/api/v1/targets/remote/ws');
+    for (const [code, expected] of [
+      ['CODEX_-32601', 'WORKSPACE_CHECK_UNAVAILABLE'],
+      ['CODEX_-32603', 'WORKSPACE_CHECK_FAILED'],
+      ['INVALID_WORKSPACE_METADATA', 'WORKSPACE_CHECK_FAILED'],
+    ]) {
+      errorCode = code;
+      client.ws.send(
+        JSON.stringify({ id: code, method: 'thread.create', params: { cwd: '/remote/repo' } }),
+      );
+      const response = await client.reply(code);
+      assert.equal(response.error.code, expected);
+      assert.ok(!JSON.stringify(response).includes('private remote details'));
+    }
+    assert.deepEqual(f.remote.creates, []);
+    client.ws.send(
+      JSON.stringify({
+        id: 'compatible',
+        method: 'thread.create',
+        params: { projectId: 'project' },
+      }),
+    );
+    assert.equal((await client.reply('compatible')).result.thread.cwd, '/same/project');
+    assert.deepEqual(f.remote.creates, [{ cwd: '/same/project' }]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('manual remote metadata checks cannot cross backend disconnection or device revocation', async () => {
+  for (const interruption of ['disconnect', 'revoke', 'revoke-error']) {
+    const f = await fixture();
+    try {
+      let release!: () => void;
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      f.remote.workspaceDirectory = () =>
+        new Promise<boolean>((resolve, reject) => {
+          release = () =>
+            interruption === 'revoke-error'
+              ? reject(new Error('metadata unavailable'))
+              : resolve(true);
+          entered();
+        });
+      const client = await f.connect('/api/v1/targets/remote/ws');
+      client.ws.send(
+        JSON.stringify({
+          id: interruption,
+          method: 'thread.create',
+          params: { cwd: '/remote/repo' },
+        }),
+      );
+      await started;
+      if (interruption === 'disconnect')
+        f.remote.connection = { connected: false, message: 'offline', sharedBackend: true };
+      else f.gateway.auth.revoke(f.gateway.auth.list()[0].id);
+      release();
+      if (interruption === 'disconnect')
+        assert.equal((await client.reply(interruption)).error.code, 'BACKEND_UNAVAILABLE');
+      else await delay(30);
+      assert.deepEqual(f.remote.creates, []);
+      assert.equal(
+        client.messages.some((message) => message.id === interruption && message.result),
+        false,
+      );
+    } finally {
+      await f.cleanup();
+    }
+  }
+});
+
+test('discovered workspace IDs are revalidated at creation instead of trusting an earlier bootstrap', async () => {
+  const f = await fixture();
+  try {
+    f.local.listWorkspaces = async () => [
+      { cwd: '/removed/workspace', threadCount: 1, activeCount: 0, updatedAt: 1 },
+    ];
+    const before = await (await f.request('/api/v1/bootstrap')).json();
+    f.local.listWorkspaces = async () => [];
+    const client = await f.connect('/api/v1/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'removed-project',
+        method: 'thread.create',
+        params: { projectId: before.projects[1].id },
+      }),
+    );
+    assert.equal((await client.reply('removed-project')).error.code, 'PROJECT_UNAVAILABLE');
+    assert.deepEqual(f.local.creates, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('workspace discovery failure and offline bootstrap preserve configured choices with a visible warning', async () => {
+  const f = await fixture();
+  try {
+    let reads = 0;
+    f.local.listWorkspaces = async () => {
+      reads++;
+      throw new Error('private-workspace-error');
+    };
+    const boot = await (await f.request('/api/v1/bootstrap')).json();
+    assert.deepEqual(boot.projects, f.targets[0].projects);
+    assert.match(boot.projectsWarning, /读取失败/);
+    assert.ok(!JSON.stringify(boot).includes('private-workspace-error'));
+    const client = await f.connect('/api/v1/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'configured-project',
+        method: 'thread.create',
+        params: { projectId: 'project' },
+      }),
+    );
+    assert.equal((await client.reply('configured-project')).result.thread.cwd, '/same/project');
+    assert.equal(reads, 1);
+    client.ws.send(
+      JSON.stringify({
+        id: 'unknown-project',
+        method: 'thread.create',
+        params: { projectId: 'unknown' },
+      }),
+    );
+    assert.equal((await client.reply('unknown-project')).error.code, 'WORKSPACES_UNAVAILABLE');
+    assert.equal(f.local.creates.length, 1);
+    f.local.connection = { connected: false, message: 'offline', sharedBackend: true };
+    const offline = await (await f.request('/api/v1/bootstrap')).json();
+    assert.deepEqual(offline.projects, f.targets[0].projects);
+    assert.match(offline.projectsWarning, /离线/);
+    assert.equal(reads, 2);
+    client.ws.send(
+      JSON.stringify({
+        id: 'offline-project',
+        method: 'thread.create',
+        params: { projectId: 'project' },
+      }),
+    );
+    assert.equal((await client.reply('offline-project')).error.code, 'BACKEND_UNAVAILABLE');
+    assert.equal(f.local.creates.length, 1);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('workspace discovery cannot cross a disconnect before creating a session', async () => {
+  const f = await fixture();
+  try {
+    let release!: (
+      value: { cwd: string; threadCount: number; activeCount: number; updatedAt: number }[],
+    ) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    f.local.listWorkspaces = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        entered();
+      });
+    const client = await f.connect('/api/v1/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'disconnect-create',
+        method: 'thread.create',
+        params: { projectId: 'unknown' },
+      }),
+    );
+    await started;
+    f.local.connection = { connected: false, message: 'offline', sharedBackend: true };
+    release([]);
+    assert.equal((await client.reply('disconnect-create')).error.code, 'BACKEND_UNAVAILABLE');
+    assert.deepEqual(f.local.creates, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('revoking a device during workspace discovery cannot create a session afterwards', async () => {
+  const f = await fixture();
+  try {
+    const workspaces = [{ cwd: '/later/workspace', threadCount: 1, activeCount: 0, updatedAt: 1 }];
+    const projectId = creationProjects([], workspaces, 'local')[0].id;
+    let release!: (
+      value: { cwd: string; threadCount: number; activeCount: number; updatedAt: number }[],
+    ) => void;
+    let entered!: () => void;
+    const started = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    f.local.listWorkspaces = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        entered();
+      });
+    const client = await f.connect('/api/v1/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'revoked-create',
+        method: 'thread.create',
+        params: { projectId },
+      }),
+    );
+    await started;
+    f.gateway.auth.revoke(f.gateway.auth.list()[0].id);
+    release(workspaces);
+    await delay(30);
+    assert.deepEqual(f.local.creates, []);
+    assert.equal(
+      client.messages.some((message) => message.id === 'revoked-create' && message.result),
+      false,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('diagnostic request histories and backend state are isolated by target', async () => {
   const f = await fixture();
   try {
@@ -234,6 +694,165 @@ test('diagnostic request histories and backend state are isolated by target', as
     );
     assert.ok(!JSON.stringify({ local, remote }).includes('private-'));
     assert.equal((await f.request('/api/v1/targets/missing/diagnostics')).status, 404);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('weekly usage HTTP reads and events are authenticated and isolated by target', async () => {
+  const f = await fixture();
+  try {
+    assert.equal((await f.request('/api/v1/targets/remote/rate-limits', {}, false)).status, 401);
+    assert.equal(f.remote.usageReads, 0);
+    f.remote.weeklyRemaining = 80;
+    const local = await (await f.request('/api/v1/rate-limits')).json();
+    const scoped = await (await f.request('/api/v1/targets/local/rate-limits')).json();
+    const remote = await (await f.request('/api/v1/targets/remote/rate-limits')).json();
+    assert.deepEqual(local, scoped);
+    assert.equal(local.buckets[0].weekly.remainingPercent, 25);
+    assert.equal(remote.buckets[0].weekly.remainingPercent, 80);
+    const a = await f.connect('/api/v1/ws');
+    const b = await f.connect('/api/v1/targets/remote/ws');
+    f.remote.emit('event', { type: 'rateLimits.updated', rateLimits: remote });
+    await delay(10);
+    assert.equal(
+      a.messages.some((m) => m.event?.type === 'rateLimits.updated'),
+      false,
+    );
+    assert.deepEqual(
+      b.messages.find((m) => m.event?.type === 'rateLimits.updated')?.event.rateLimits,
+      remote,
+    );
+    assert.equal((await f.request('/api/v1/targets/missing/rate-limits')).status, 404);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('rename commands are target scoped, trimmed, validated and deduplicated across legacy and scoped sockets', async () => {
+  const f = await fixture();
+  try {
+    const local = await f.connect('/api/v1/ws');
+    const scoped = await f.connect('/api/v1/targets/local/ws');
+    const remote = await f.connect('/api/v1/targets/remote/ws');
+    for (const [index, name] of [
+      '',
+      ' ',
+      'bad\nname',
+      'bad\x7f',
+      'a'.repeat(201),
+      null,
+    ].entries()) {
+      const id = `invalid-name-${index}`;
+      local.ws.send(
+        JSON.stringify({ id, method: 'thread.rename', params: { threadId: 'same-thread', name } }),
+      );
+      assert.equal((await local.reply(id)).error.code, 'INVALID_THREAD_NAME');
+    }
+    local.ws.send(
+      JSON.stringify({
+        id: 'extra-rename',
+        method: 'thread.rename',
+        params: { threadId: 'same-thread', name: 'new', cwd: '/elsewhere' },
+      }),
+    );
+    assert.ok((await local.reply('extra-rename')).error);
+    assert.equal(f.local.renames.length, 0);
+    const command = JSON.stringify({
+      id: 'rename-one',
+      method: 'thread.rename',
+      params: { threadId: 'same-thread', name: '  新名称  ' },
+    });
+    local.ws.send(command);
+    scoped.ws.send(command);
+    remote.ws.send(command);
+    assert.equal((await local.reply('rename-one')).result.thread.title, '新名称');
+    assert.equal((await scoped.reply('rename-one')).result.thread.title, '新名称');
+    assert.equal((await remote.reply('rename-one')).result.thread.title, '新名称');
+    assert.deepEqual(f.local.renames, [{ threadId: 'same-thread', name: '新名称' }]);
+    assert.deepEqual(f.remote.renames, [{ threadId: 'same-thread', name: '新名称' }]);
+    assert.equal(
+      f.local.creates.length +
+        f.remote.creates.length +
+        f.local.sends.length +
+        f.remote.sends.length,
+      0,
+    );
+    remote.ws.send(
+      JSON.stringify({
+        id: 'remote-second',
+        method: 'thread.rename',
+        params: { threadId: 'same-thread', name: '远端名称' },
+      }),
+    );
+    await remote.reply('remote-second');
+    assert.equal(
+      local.messages.some((m) => m.event?.thread?.title === '远端名称'),
+      false,
+    );
+    assert.equal(
+      remote.messages.some((m) => m.event?.thread?.title === '远端名称'),
+      true,
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('permission options and changes remain target scoped, reject raw overrides and share send deduplication locks', async () => {
+  const f = await fixture();
+  try {
+    assert.equal(
+      (await f.request('/api/v1/targets/remote/threads/same-thread/permission-options', {}, false))
+        .status,
+      401,
+    );
+    const options = await (
+      await f.request('/api/v1/targets/remote/threads/same-thread/permission-options')
+    ).json();
+    assert.deepEqual(options.profiles, [{ id: ':read-only', label: '只读' }]);
+    const a = await f.connect('/api/v1/ws');
+    const b = await f.connect('/api/v1/targets/remote/ws');
+    a.ws.send(
+      JSON.stringify({
+        id: 'forbidden',
+        method: 'thread.permissions.update',
+        params: { threadId: 'same-thread', profileId: ':read-only', approvalPolicy: 'never' },
+      }),
+    );
+    assert.ok((await a.reply('forbidden')).error);
+    assert.equal(f.local.permissionWrites.length, 0);
+    const command = JSON.stringify({
+      id: 'same-permission-change',
+      method: 'thread.permissions.update',
+      params: { threadId: 'same-thread', profileId: ':read-only' },
+    });
+    a.ws.send(command);
+    a.ws.send(command);
+    b.ws.send(command);
+    a.ws.send(
+      JSON.stringify({
+        id: 'concurrent-send',
+        method: 'turn.send',
+        params: { threadId: 'same-thread', text: 'wait' },
+      }),
+    );
+    assert.ok((await a.reply('concurrent-send')).error);
+    assert.equal(
+      (await a.reply('same-permission-change')).result.metadata.permissions.permissionProfile.id,
+      ':read-only',
+    );
+    assert.equal(
+      (await b.reply('same-permission-change')).result.metadata.permissions.permissionProfile.id,
+      ':read-only',
+    );
+    assert.deepEqual(f.local.permissionWrites, [
+      { threadId: 'same-thread', profileId: ':read-only' },
+    ]);
+    assert.deepEqual(f.remote.permissionWrites, [
+      { threadId: 'same-thread', profileId: ':read-only' },
+    ]);
+    assert.equal(f.local.sends.length, 0);
   } finally {
     await f.cleanup();
   }

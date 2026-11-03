@@ -1,15 +1,17 @@
 import { createServer as httpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
 import { readFileSync, existsSync, statSync, realpathSync, watch } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Config } from './config.js';
 import { AuthError, AuthStore, PairingLimiter, sessionToken, sessionCookie } from './auth.js';
 import { MAX_IMAGE_BYTES } from './uploads.js';
-import type { CodexAdapter } from './codex.js';
+import { normalizeThreadName, type CodexAdapter } from './codex.js';
 import { TargetManager, type TargetRuntime } from './targets.js';
 import { GatewayDiagnostics } from './diagnostics.js';
+import { creationProjects, manualWorkspacePath } from './creation-projects.js';
 import { diagnosticOperation, utf8Bytes } from '../shared/diagnostics.js';
 import type {
   ConversationItem,
@@ -307,14 +309,32 @@ export function createGateway(
         if (targetMatch) path = '/api/v1' + targetMatch[2];
         if (path === '/api/v1/diagnostics' && method === 'GET')
           return json(res, 200, diagnostics.report(device.id, target.id));
-        if (path === '/api/v1/bootstrap' && method === 'GET')
+        if (path === '/api/v1/bootstrap' && method === 'GET') {
+          let projects = creationProjects(target.projects, [], target.kind);
+          let projectsWarning: string | undefined;
+          if (target.connection.connected) {
+            try {
+              projects = creationProjects(
+                target.projects,
+                await codex.listWorkspaces(),
+                target.kind,
+              );
+            } catch {
+              projectsWarning = '工作区列表读取失败，暂仅显示已配置工作区。请刷新后重试。';
+            }
+          } else {
+            projectsWarning = '目标机器离线，暂仅显示已配置工作区；连接恢复后可刷新完整列表。';
+          }
+          deviceFor(req);
           return json(res, 200, {
             device,
-            projects: target.projects,
+            projects,
+            ...(projectsWarning ? { projectsWarning } : {}),
             connection: target.connection,
             capabilities: target.capabilities,
             ...(!legacy ? { target: targetSummary(target) } : {}),
           });
+        }
         if (method === 'GET' && /^\/api\/v1\/(workspaces|models|threads(?:\/[^/]+)?)$/.test(path))
           requireBackend(target);
         if (path === '/api/v1/workspaces' && method === 'GET')
@@ -345,6 +365,17 @@ export function createGateway(
           );
         if (path === '/api/v1/models' && method === 'GET')
           return json(res, 200, { data: await codex.models() });
+        const permissionOptionsMatch = /^\/api\/v1\/threads\/([^/]+)\/permission-options$/.exec(
+          path,
+        );
+        if (permissionOptionsMatch && method === 'GET')
+          return json(
+            res,
+            200,
+            await codex.permissionOptions(decodeURIComponent(permissionOptionsMatch[1])),
+          );
+        if (path === '/api/v1/rate-limits' && method === 'GET')
+          return json(res, 200, await codex.rateLimits());
         if (path === '/api/v1/uploads' && method === 'POST') {
           const bytes = await body(req, MAX_IMAGE_BYTES);
           try {
@@ -640,13 +671,89 @@ export function createGateway(
       );
     }
     if (method === 'thread.create') {
-      const project = target.projects.find((x) => x.id === p.projectId);
-      if (!project) throw new HttpError(400, '请选择已配置的项目');
+      if (
+        Object.keys(p).some((key) => !['projectId', 'cwd', 'model', 'effort', 'mode'].includes(key))
+      )
+        throw new HttpError(400, '新建会话仅接受工作区选项与模型设置');
+      if (Object.hasOwn(p, 'projectId') === Object.hasOwn(p, 'cwd'))
+        throw new HttpError(400, '请选择已有工作区或手动输入路径，二者只能提供一个');
+      const chosenSettings = settings(p);
+      if ('cwd' in p) {
+        const cwd = manualWorkspacePath(p.cwd, target.kind);
+        if (!cwd)
+          throw new HttpError(
+            400,
+            '工作区必须是有效的绝对路径，最多 4096 字符且不含控制字符',
+            'INVALID_WORKSPACE_PATH',
+          );
+        let isDirectory: boolean;
+        try {
+          isDirectory =
+            target.kind === 'local'
+              ? (await stat(cwd)).isDirectory()
+              : await codex.workspaceDirectory(cwd);
+        } catch (error) {
+          assertReady();
+          const code = (error as { code?: string })?.code;
+          if (code === 'CODEX_-32601')
+            throw new HttpError(
+              503,
+              '远端 Codex 暂不支持检查手动路径，请更新远端 Codex 或选择已有工作区',
+              'WORKSPACE_CHECK_UNAVAILABLE',
+            );
+          if (code === 'ENOENT' || code === 'ENOTDIR')
+            throw new HttpError(
+              400,
+              '工作区目录不存在，请输入已有目录的绝对路径',
+              'WORKSPACE_UNAVAILABLE',
+            );
+          throw new HttpError(
+            503,
+            '无法检查工作区目录，请确认路径存在且可访问后重试',
+            'WORKSPACE_CHECK_FAILED',
+          );
+        }
+        assertReady();
+        if (!isDirectory)
+          throw new HttpError(400, '工作区路径不是目录，请选择已有目录', 'WORKSPACE_NOT_DIRECTORY');
+        return snapshotForBrowser(
+          await codex.createThread({ cwd, ...chosenSettings }, assertReady),
+          target,
+          false,
+        );
+      }
+      const projectId = text(p.projectId, '工作区');
+      let project = creationProjects(target.projects, [], target.kind).find(
+        (x) => x.id === projectId,
+      );
+      if (!project) {
+        try {
+          project = creationProjects(
+            target.projects,
+            await codex.listWorkspaces(),
+            target.kind,
+          ).find((x) => x.id === projectId);
+        } catch {
+          assertReady();
+          throw new HttpError(503, '无法核对工作区列表，请刷新后重试', 'WORKSPACES_UNAVAILABLE');
+        }
+      }
+      assertReady();
+      if (!project)
+        throw new HttpError(400, '所选工作区已不可用，请刷新工作区列表', 'PROJECT_UNAVAILABLE');
       return snapshotForBrowser(
-        await codex.createThread({ cwd: project.path, ...settings(p) }, assertReady),
+        await codex.createThread({ cwd: project.path, ...chosenSettings }, assertReady),
         target,
         false,
       );
+    }
+    if (method === 'thread.rename') {
+      if (Object.keys(p).some((key) => !['threadId', 'name'].includes(key)))
+        throw new HttpError(400, '修改名称只接受会话 ID 和名称');
+      const threadId = text(p.threadId, '会话 ID');
+      const name = normalizeThreadName(p.name);
+      assertReady();
+      return codex.renameThread(threadId, name, assertReady);
     }
     if (method === 'turn.send') {
       const threadId = text(p.threadId, '会话 ID');
@@ -686,6 +793,24 @@ export function createGateway(
     }
     if (method === 'turn.interrupt')
       return codex.interrupt(text(p.threadId, '会话 ID'), text(p.turnId, '轮次 ID'));
+    if (method === 'thread.permissions.update') {
+      if (Object.keys(p).some((key) => !['threadId', 'profileId'].includes(key)))
+        throw new HttpError(400, '权限切换只接受会话和后端提供的模式 ID');
+      const threadId = text(p.threadId, '会话 ID');
+      const lockKey = JSON.stringify([target.id, threadId]);
+      if (commandLocks.has(lockKey))
+        throw new HttpError(409, '会话正在处理另一条操作，请同步后重试');
+      commandLocks.add(lockKey);
+      try {
+        return await codex.updatePermissions(
+          threadId,
+          text(p.profileId, '权限模式 ID', 200),
+          assertReady,
+        );
+      } finally {
+        commandLocks.delete(lockKey);
+      }
+    }
     if (method === 'request.respond') {
       const requestId = text(p.requestId, '审批 ID');
       const answer: RequestAnswer = {};

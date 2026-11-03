@@ -113,7 +113,7 @@ export class NativeLiveClient {
   command(method: string, params: string): Promise<string> {
     const socket = this.ws;
     let read = method === 'thread.subscribe';
-    if (['thread.subscribe', 'thread.create', 'turn.send', 'turn.interrupt', 'request.respond'].indexOf(method) < 0) {
+    if (['thread.subscribe', 'thread.create', 'thread.rename', 'thread.permissions.update', 'turn.send', 'turn.interrupt', 'request.respond'].indexOf(method) < 0) {
       return Promise.reject(new Error('不支持此操作。'));
     }
     try {
@@ -224,9 +224,9 @@ export class NativeLiveClient {
     this.pending.forEach((command: PendingCommand) => {
       clearTimeout(command.timeout);
       if (disconnected && command.read) command.reject(new LiveReadError('连接中断，会话同步未完成。恢复连接后会重新同步。') as Error);
-      else if (disconnected) command.reject(new LiveCommandError(message) as Error);
+      else if (!command.read) command.reject(new LiveCommandError(disconnected ? message : '连接已关闭，操作结果尚未确认。请核对后再试。') as Error);
       else command.reject(new Error(message));
-      diagnosticLog.record({ at: Date.now(), layer: 'websocket', action: 'command', outcome: disconnected && !command.read ? 'unknown' : 'canceled', operation: command.method, durationMs: Date.now() - command.startedAt });
+      diagnosticLog.record({ at: Date.now(), layer: 'websocket', action: 'command', outcome: !command.read ? 'unknown' : 'canceled', operation: command.method, durationMs: Date.now() - command.startedAt });
     });
     this.pending.clear();
   }

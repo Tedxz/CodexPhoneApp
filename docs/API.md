@@ -10,17 +10,23 @@
 
 新客户端使用 `/api/v1/targets/:targetId` 作为会话接口前缀：
 
-| 方法与路径                                  | 作用                                                    |
-| ------------------------------------------- | ------------------------------------------------------- |
-| `GET /api/v1/targets/:targetId/bootstrap`   | 原 `Bootstrap` 加 `target` 摘要，项目和能力均来自该目标 |
-| `GET /api/v1/targets/:targetId/workspaces`  | 目标工作路径列表                                        |
-| `GET /api/v1/targets/:targetId/threads`     | 目标会话列表，查询参数不变                              |
-| `GET /api/v1/targets/:targetId/threads/:id` | 目标会话快照与历史                                      |
-| `GET /api/v1/targets/:targetId/models`      | 目标可用模型                                            |
-| `GET /api/v1/targets/:targetId/diagnostics` | 当前客户端及目标的脱敏连接诊断                          |
-| `POST /api/v1/targets/:targetId/uploads`    | 上传图片，返回该目标作用域的图片 URL                    |
-| `GET /api/v1/targets/:targetId/uploads/:id` | 读取该目标托管图片                                      |
-| `/api/v1/targets/:targetId/ws`              | 固定绑定该目标的实时连接，命令与事件结构不变            |
+`Bootstrap.projects` 合并该目标的配置项目与后端已有会话的有效工作路径，按路径去重并保留配置项目的 ID 与名称。`projectsWarning` 为可选的目录发现失败或后端离线说明，此时仍返回配置项目。`thread.create` 接收互斥的 `projectId` 或 `cwd`。选择已有项目时，服务端重新核验其属于该目标的配置或发现目录；手动路径须为目标机器上的绝对路径，去除首尾空白后不超过 4096 字符，不含 C0 或 DEL 控制字符，不展开 `~` 或环境变量。网关确认手动路径存在且为目录：本机使用文件元数据，远端调用该目标的 `fs/getMetadata`；验证失败、不支持或目标离线均不创建会话。前端打开新建页面时刷新选项，旧请求不能覆盖切换机器后的列表，也不覆盖手动输入。
+
+| 方法与路径                                                     | 作用                                                    |
+| -------------------------------------------------------------- | ------------------------------------------------------- |
+| `GET /api/v1/targets/:targetId/bootstrap`                      | 原 `Bootstrap` 加 `target` 摘要，项目和能力均来自该目标 |
+| `GET /api/v1/targets/:targetId/workspaces`                     | 目标工作路径列表                                        |
+| `GET /api/v1/targets/:targetId/threads`                        | 目标会话列表，查询参数不变                              |
+| `GET /api/v1/targets/:targetId/threads/:id`                    | 目标会话快照与历史                                      |
+| `GET /api/v1/targets/:targetId/threads/:id/permission-options` | 当前会话工作目录下，后端及管理策略允许选择的权限配置    |
+| `GET /api/v1/targets/:targetId/models`                         | 目标可用模型                                            |
+| `GET /api/v1/targets/:targetId/rate-limits`                    | 目标账户的归一化周剩余额度，不包含账户身份和凭据        |
+| `GET /api/v1/targets/:targetId/diagnostics`                    | 当前客户端及目标的脱敏连接诊断                          |
+| `POST /api/v1/targets/:targetId/uploads`                       | 上传图片，返回该目标作用域的图片 URL                    |
+| `GET /api/v1/targets/:targetId/uploads/:id`                    | 读取该目标托管图片                                      |
+| `/api/v1/targets/:targetId/ws`                                 | 固定绑定该目标的实时连接，命令与事件结构不变            |
+
+工作路径摘要增加可选 `visibilityThreads`，包含该路径同次完整扫描的每个会话的 `id`、`status`、`activeTurnId?`、`updatedAt`、`lastActivityAt?`，成员数与 `threadCount` 一致；不包含标题、正文或消息。客户端据此应用本地隐藏偏好，仅在全部成员隐藏时隐藏路径；缺少或不完整的摘要不用于隐藏路径。搜索及显示隐藏时保留全部路径。
 
 旧会话接口及 `/api/v1/ws` 始终指向 `local`，不会随其他客户端选择而改变。目标不存在返回 `404 TARGET_NOT_FOUND`，目标不可用不回退到本机。新客户端只有在旧网关的 `/targets` 明确返回 404 时才使用单机兼容模式；认证、网络或其他错误不触发回退。
 
@@ -47,6 +53,7 @@
 | `GET /api/v1/workspaces`                            | `{ data: WorkspaceSummary[] }`，全部会话分页按工作路径聚合                                 |
 | `GET /api/v1/threads/:id?cursor=...`                | `ThreadSnapshot`：会话、消息、历史游标、待处理请求、设置、`eventCursor: { epoch, seq }`    |
 | `GET /api/v1/models`                                | `{ data: ModelOption[] }`                                                                  |
+| `GET /api/v1/rate-limits`                           | 本机目标的 `RateLimitsSnapshot`                                                            |
 | `GET /api/v1/diagnostics`                           | 本机目标的 `DiagnosticReport`，需要设备登录                                                |
 | `POST /api/v1/devices/current/identify`             | `{ clientKey, clientType }` → `{ device }`；要求现有有效 Cookie，不轮换 Cookie             |
 | `GET /api/v1/devices`                               | `{ data: Device[] }`，标记当前客户端                                                       |
@@ -60,6 +67,8 @@
 `ConversationItem.createdAt` 为可选的 Unix 毫秒时间戳，表示后端实际记录的消息发送或生成开始时间。历史消息从 item 分页条目的 `startedAtMs` 读取，实时消息从 `item/started` 读取；后续增量、完成事件和缺少时间的刷新不会清除已知时间。仅有完成时间、旧版轮次历史未记录逐条时间或时间值无效时，字段省略；客户端不应使用接收时间或会话、轮次时间代替消息时间。时间按客户端本地时区展示。
 
 `ConversationItem.questions` 为可选的异步问题列表，使用 `InputQuestion` 格式，来自后端 `agentMessage` 的异步提问。每个问题的 `id` 是 `JSON.stringify(['request_user_input_async', 原消息ID, 原始问题序号])`；序号从 0 开始，过滤无效条目不会改变其他问题的序号。选项和自由文本回答均受支持。它们不属于 `pendingRequests`，也不通过 `request.respond` 提交。
+
+忽略异步问题是客户端本地偏好，按 Server、目标、会话与原问题 ID 隔离保存，不产生网关命令，不写入 `answeredQuestionIds`。忽略后不计入待处理列表，原题可恢复；部分问题忽略后，只提交仍可回答的问题。发送中、已发送等待确认或结果未知时禁止忽略，防止把未确认提交隐藏为已处理。阻塞式问题和审批保持原有协议，不作为本地忽略处理。
 
 客户端把未答问题的回答作为 `turn.send.text` 提交，格式与当前桌面客户端一致：
 
@@ -78,6 +87,40 @@
 SSH 目标发送图片前，网关先经 SFTP 上传到配置的私有目录，成功后才向 Codex 提交远端路径。图片记录绑定目标，远端路径映射持久保存，历史回显使用网关保留的原文件。传输失败不会启动任务，发送结果不明时不会重放。未配置或无法使用 SFTP 时，目标可报告 `images: false`，其他能力独立可用；网关不会按历史内容任意读取远端文件。
 
 错误响应为 `{ error: { code, message } }`。常见状态码：`400` 无效输入、`401` 未配对或凭据失效、`403` 来源不允许、`409` 身份冲突、`413` 内容过大、`429` 限流、`503` 后端不可用。后端离线时页面仍可显示连接状态。
+
+## 会话名称
+
+WebSocket `thread.rename` 接收 `{ threadId, name }`，成功返回 `{ thread: ThreadSummary }`，并通过 `thread.changed` 更新其他客户端。名称去除首尾空白后必须为 1–200 个 UTF-16 代码单元，原始输入不能包含 C0 或 DEL 控制字符；无效输入返回 `INVALID_THREAD_NAME`。名称保存在所选目标的 Codex 会话中，不是设备本地别名。
+
+网关只调用该目标的 `thread/name/set { threadId, name }`，不启动轮次或通过 resume 修改其他设置。重命名不主动改写最近活动时间。后端版本不支持时返回 `RENAME_UNAVAILABLE`；超时或断线后的结果未知遵循现有写操作规则，不自动重放。命令去重和授权按当前客户端、目标与请求 ID 隔离。
+
+## 周剩余额度
+
+`GET /api/v1/targets/:targetId/rate-limits` 需要配对，读取该目标已有 Codex 后端的 `account/rateLimits/read`。返回 `RateLimitsSnapshot`，包含 `status: 'ready' | 'unavailable'`、可选的 `updatedAt`（Unix 毫秒）、`message` 和 `buckets`。每个桶包含 `id`、`label`、可选 `model`，以及可选 `weekly: { remainingPercent, resetsAt? }`；重置时间也是 Unix 毫秒。
+
+仅将 `windowDurationMins: 10080` 识别为周窗口，可以位于后端的 `primary` 或 `secondary`。剩余百分比按 `100 - usedPercent` 计算；后端没有周窗口时省略 `weekly`，不得把未知额度显示为 100%。额度与所选目标绑定，客户端优先选择与模型精确对应的桶，再使用通用 Codex 桶。失联、数据过期或跨目标切换时不能沿用旧数据作为当前额度。
+
+后端缓存读数 30 秒并合并并发读取；收到 `account/rateLimits/updated` 后重新读取完整额度，再发送 `rateLimits.updated` 事件，避免把部分通知误当完整结果。接口不返回账户邮箱、访问凭据或付费积分余额字段。
+
+`resetCredits?: { availableCount, expirations?: [{ count, expiresAt? }] }` 展示账户获得的使用限额重置额度，与付费积分和周窗口的自动重置时间分开。读取时传 `excludeResetCreditDetails: false`，以 `rateLimitResetCredits.availableCount` 为权威剩余次数；仅汇总 `codexRateLimits` 类型且状态为 `available` 的明细，按到期时间分组，不向客户端转发额度 ID、标题或描述。`expiresAt` 使用 Unix 毫秒，`null` 表示明确无到期时间，省略表示未知；省略 `expirations` 表示服务未提供明细。明细可能截断或部分缺失，不能按明细条数推算余额。后端未提供重置额度时省略该字段，不能当作 0。
+
+两端在“使用限额重置”中显示剩余次数及每批到期时间，采用设备本地时区。断线、账户失效、目标切换或超过 5 分钟的旧数据不作为当前余额展示；已知额度到期后显示待刷新，不自行扣减次数。此接口及界面只读，不调用消费重置额度的方法。
+
+## 会话用量与权限
+
+`ThreadSnapshot.metadata` 和 `thread.metadata.updated` 事件携带同一 `ThreadMetadata` 结构；事件中的 `metadata` 是完整替换，`{}` 明确表示没有可用观测值。数据绑定当前 Server、目标和会话，后端断线时清空，不跨会话复用。客户端分页不能用旧页元数据覆盖当前快照，快照读取期间发生的更新仍按 `eventCursor` 回放。
+
+`metadata.tokenUsage` 来自后端 `thread/tokenUsage/updated`，包含采集时间 `updatedAt`、可选 `turnId`、`total`（会话累计）和 `last`（最近一次后端报告）。两组计数的字段是 `totalTokens`、`inputTokens`、`cachedInputTokens`、`cacheWriteInputTokens`、`outputTokens`、`reasoningOutputTokens`；未知字段省略，不把未提供的计数当作 0。网关不按消息字符数估算 Token，不使用累计 Token 充当当前上下文。
+
+`contextWindow` 来自后端的 `modelContextWindow`。同时知道 `last.totalTokens` 时，按桌面客户端相同算法计算 `contextUsedTokens = min(last.totalTokens, contextWindow)`、`contextRemainingTokens = contextWindow - contextUsedTokens`。这些值代表最近报告的上下文，不是对正在生成中的消息实时估算。当前运行后端的 `thread/read`、`thread/resume` 没有历史 Token 读数；新网关连接尚未收到用量通知时，详情显示未知。
+
+`metadata.permissions` 来自无覆盖参数的 `thread/resume` 响应及 `thread/settings/updated` 通知。字段包括 `updatedAt`、`approvalPolicy`、`approvalsReviewer`、`sandboxMode`、`networkAccess`、`writableRoots`、`permissionProfile: { id, extends? }`；按后端实际提供的值返回，未知值省略。`granular` 策略另提供命名明确的布尔项。`approvalPolicy: 'never'` 表示不发起审批，不能解读为所有操作均被允许；沙箱边界和审批策略分别展示。当前可批准的操作及按钮仍由 `pendingRequests[].decisions` 决定。
+
+`GET /api/v1/targets/:targetId/threads/:id/permission-options`（本机兼容路径 `/api/v1/threads/:id/permission-options`）返回 `PermissionOptions: { status, updatedAt?, profiles, message? }`。每项是 `{ id, label, description? }`。网关以该会话真实工作目录调用 `permissionProfile/list` 完成全部分页，要求配置项的 `allowed: true`，并额外执行 `configRequirements/read` 中的配置名单和已知内置沙箱模式限制。缺少这些验证数据、版本不支持或分页不完整时返回 `unavailable`，不生成默认可选项。当前模式仅按 `metadata.permissions.permissionProfile.id` 标记，不能根据沙箱类型猜测配置 ID。
+
+用户选择后，通过 WebSocket `thread.permissions.update` 发送 `{ threadId, profileId }`。网关再次读取允许列表、会话状态和当前轮次，要求空闲、可写、授权仍有效；只调用 `thread/settings/update { threadId, permissions: profileId }`，拒绝额外的审批策略、沙箱对象及任意 RPC 参数。运行中会话返回 `TURN_ACTIVE`，配置不允许返回 `PERMISSION_PROFILE_NOT_ALLOWED`。此操作只影响所选会话，不修改全局设置，也不通过发送消息或覆盖 resume 参数来间接切换。
+
+成功响应为 `{ metadata: ThreadMetadata }`，必须同时收到 RPC 成功和新有效设置中匹配的配置 ID。运行后端的 RPC 响应实际是 `{}`，网关会继续等待 `thread/settings/updated`，不会提前宣称成功。跨客户端与发送操作共享会话锁；结果未知返回 `OUTCOME_UNKNOWN`，不重发，未确认期间阻止新权限切换和发送。迟到的匹配设置通知可解除锁；如果通知已确认而 RPC 回应超时，返回结果未知供用户核对，但不保留永久锁。版本不支持时关闭切换能力，不尝试其他修改途径。
 
 ## 连接诊断
 
@@ -135,15 +178,23 @@ Web 下载 JSON、HarmonyOS 复制 JSON，外层均为 `{ version: 1, client: Di
 
 回复为 `{ id, result }` 或 `{ id, error: { code, message } }`。
 
-| method             | params                                                                   | 成功结果                                             |
-| ------------------ | ------------------------------------------------------------------------ | ---------------------------------------------------- |
-| `thread.subscribe` | `{ threadId, retryWrite? }`                                              | `ThreadSnapshot`，连接并同步会话                     |
-| `thread.create`    | `{ projectId, model?, effort?, mode? }`                                  | `ThreadSnapshot`                                     |
-| `turn.send`        | `{ threadId, text, imageIds?, expectedTurnId?, model?, effort?, mode? }` | 新轮次 `{ turnId, status }`；运行中追加 `{ turnId }` |
-| `turn.interrupt`   | `{ threadId, turnId }`                                                   | Codex 停止结果                                       |
-| `request.respond`  | `{ requestId, decision? , answers? }`                                    | 审批/交互结果                                        |
+| method                      | params                                                                   | 成功结果                                             |
+| --------------------------- | ------------------------------------------------------------------------ | ---------------------------------------------------- |
+| `thread.subscribe`          | `{ threadId, retryWrite? }`                                              | `ThreadSnapshot`，连接并同步会话                     |
+| `thread.create`             | `{ projectId?, cwd?, model?, effort?, mode? }`                           | `ThreadSnapshot`                                     |
+| `thread.rename`             | `{ threadId, name }`                                                     | `{ thread: ThreadSummary }`                          |
+| `thread.permissions.update` | `{ threadId, profileId }`                                                | 已确认的 `{ metadata: ThreadMetadata }`              |
+| `turn.send`                 | `{ threadId, text, imageIds?, expectedTurnId?, model?, effort?, mode? }` | 新轮次 `{ turnId, status }`；运行中追加 `{ turnId }` |
+| `turn.interrupt`            | `{ threadId, turnId }`                                                   | Codex 停止结果                                       |
+| `request.respond`           | `{ requestId, decision? , answers? }`                                    | 审批/交互结果                                        |
 
 `mode` 为 `default` 或 `plan`。审批 decision 为 `accept`、`decline` 或 `cancel`；交互 answers 为 `{ [questionId]: string[] }`。客户端按 `PendingRequest.kind` 和允许选项绘制控件，不提交无法识别的审批。
+
+`PendingRequest.kind: 'guardian'` 表示后端自动审查拒绝后可申请的一次重试批准。请求来自后端真实的自动审查通知，显示被拒绝的操作及原因；`accept` 调用后端的单次批准接口，`decline` 关闭该提醒。客户端只发送请求 ID 和选择，不能传入或改写待批准操作。批准成功表示已记录一次重试许可，不表示该操作已执行成功，也不会由网关自动发送新任务。连接失效、请求过期和结果未知时不自动重复批准。
+
+`PendingRequest.kind: 'elicitation'` 表示已验证的 Computer Use 工具访问确认，来自 `cua_repl` 的 `mcpServer/elicitation/request` 空表单，且带有 `codex_approval_kind: 'mcp_tool_call'`。手机提供“允许本次／拒绝／取消”；网关转换为 `{ action, content, _meta }`，批准时 `content: {}`，拒绝或取消时 `content: null`，`_meta` 始终为 `null`，不设置会话或永久授权。详情只包含请求消息、服务和工具的展示字段，不透传内部调用及工作区元数据。需要输入的表单、URL 授权和其他尚未验证的确认类型仍提示在电脑处理。
+
+Guardian 请求只来自网关当前后端连接实际收到的通知，最多保留每个会话最近十条；后端未重放的旧拒绝无法从普通消息恢复。`PendingRequest.responding` 表示操作已经提交，客户端禁用重复操作。`request.resolved.reason: 'expired'` 表示请求已失效，不证明先前的批准成功；正在发送或结果未知的操作仍须等待明确响应或由用户核对。
 
 当接入会话遇到该会话已有 active writer 的确切错误时，`thread.subscribe` 改为读取历史，并返回 `ThreadSnapshot.readOnly: true`。只读状态下仍可读取、刷新及分页查看历史，网关拒绝发送、停止任务和审批回复，返回 `THREAD_READ_ONLY`。未提供 `readOnly` 的旧响应按原有行为处理。客户端应保留草稿，并禁用写入控件。
 
@@ -162,7 +213,11 @@ Web 下载 JSON、HarmonyOS 复制 JSON，外层均为 `{ version: 1, client: Di
 }
 ```
 
-事件包含连接变化、会话变化、消息更新/增量、待审批/审批完成与 resync，具体字段见共享类型。`epoch` 随网关重启改变，`seq` 在当前实例中递增。会话快照附带 `eventCursor`，用于与正在接收的事件对齐。事件是实时通知，不是持久事件日志；客户端重连、发现序号缺口或收到 resync 时，重新获取会话快照与待处理请求。
+事件包含连接变化、会话变化、会话用量/权限元数据、账户额度、消息更新/增量、轮次结束、待审批/审批完成与 resync，具体字段见共享类型。`epoch` 随网关重启改变，`seq` 在当前实例中递增。会话快照附带 `eventCursor`，用于与正在接收的事件对齐。事件是实时通知，不是持久事件日志；客户端重连、发现序号缺口或收到 resync 时，重新获取会话快照与待处理请求。
+
+`turn.completed` 携带 `{ threadId, turnId, status: 'completed' | 'failed' | 'interrupted' }`，只由后端实际 `turn/completed` 通知产生。客户端可据成功完成状态发送系统提醒，不能把 `thread.changed` 的空闲状态、重命名或读取历史当作回复完成。问题提醒来自包含异步问题的 `item.updated` 或 `request.pending`，批准提醒也使用 `request.pending`。通知去重按 Server、目标机器、会话和稳定的轮次/消息/请求 ID 隔离，快照只用于记录已见状态，不触发历史通知。客户端通知不更改任务、问题和批准的实际状态，也不保证 App 被挂起或关闭后的推送送达。
+
+`ThreadSummary.isSubagent` 按后端 `parentThreadId` 或 `source.subAgent` 元数据标记自动派生会话；手动 fork 不因此视为子代理。上述提醒事件另带 `notificationEligible`：仅来源已确认的主会话为 `true`，子代理或来源尚未确定为 `false`，不会删除或阻止实时消息本身。客户端对静默事件仍消费去重键，避免稍后补发；旧网关可回退使用 `isSubagent` / `source: 'subAgent'`。打开且实际显示会话时清除同 Server、机器、会话的全部系统提醒；前台正在查看的会话保持静默，后台仍按正常规则提醒。
 
 ## 恢复与兼容
 
@@ -186,6 +241,10 @@ Web 和原生使用 [`shared/sync.ts`](../shared/sync.ts) 的同一套状态说�
 | `live`       | 当前快照已同步；若 `readOnly` 为真，另说明其他客户端占用写入权限 |
 
 普通实时订阅的传输失败可以回退到 HTTP；后端业务错误及显式 `retryWrite` 失败不会触发此回退。HTTP 降级是独立的客户端状态，不改写 `ThreadSnapshot.readOnly`，也不代表 active writer 占用。降级刷新失败会展示同步失败，不能继续声称历史已更新。
+
+首次打开会话支持展示预览：两端使用有界运行内存缓存（最多 6 个会话、总估算 4 MiB、单条 2 MiB、10 分钟过期），并在普通订阅超过约 400 ms 时尝试只读 HTTP 历史预览。400 ms 是开始备用读取的门槛，不是首屏耗时保证；订阅继续执行，传输失败时复用同一 HTTP 请求降级。预览剥除待审批和权限/用量数据，不确认待处理状态，也不开放发送、审批、改名、权限切换、恢复编辑或历史分页。最终按游标合并已确认快照，旧缓存不混入新后端世代；更晚 HTTP 快照可保留完整数据，但写入权限仍以订阅结果为准。退出登录、切换目标或移除连接时清理对应运行缓存。只读预览和订阅合并均不会重放写命令。
+
+同一会话选中版本及连接代次内的普通在途订阅合并，断线、重同步、显式恢复编辑不会复用旧读取。网关也合并后端世代、状态版本、会话及分页游标均相同的在途快照；新事件到来后独立读取，不缓存已完成结果。原生已连接的聊天页直接同步消息，避免每次先等待 bootstrap；草稿保存和恢复仍按顺序执行，但不阻塞正文读取。
 
 「最近同步」仅在最新快照成功读取并合并后更新，使用客户端本地日期时间及 UTC 偏移；历史分页、实时增量和失败请求不会更新此时间，也不表示全部历史已经加载。切换会话后重新计时。写入要求实时连接、后端连接及当前快照均就绪，且不在同步、失败、HTTP 降级或 writer 只读状态；单条会话失败不会禁用会话列表的新建操作。
 

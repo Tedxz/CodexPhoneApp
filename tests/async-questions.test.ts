@@ -155,3 +155,66 @@ test('generated native question helpers match the shared source', () => {
     `// Generated from ${source}; run npm run generate:shared. Do not edit.\n${readFileSync(source, 'utf8').replace("from './protocol'", "from './Protocol'")}`,
   );
 });
+
+test('dismissed async questions leave pending work without pretending to answer and can be restored', () => {
+  for (const helpers of [questions, nativeQuestions]) {
+    let dismissed = helpers.setQuestionDismissed([], 'thread', qid(0), true);
+    dismissed = helpers.setQuestionDismissed(dismissed, 'thread', qid(0), true);
+    assert.equal(dismissed.length, 1);
+    assert.equal(helpers.isQuestionDismissed(dismissed, 'thread', qid(0)), true);
+    assert.equal(helpers.isQuestionDismissed(dismissed, 'other', qid(0)), false);
+    const pending = helpers.unansweredQuestions(questionItem, [questionItem], [qid(0)]);
+    assert.deepEqual(
+      pending.map((q) => q.id),
+      [qid(2)],
+    );
+    const reply = helpers.asyncAnswerText(pending, [
+      { id: qid(2), answers: ['仅回答仍相关的问题'] },
+    ]);
+    const payload = JSON.parse(reply.slice(reply.indexOf('\n') + 1, reply.lastIndexOf('\n')));
+    assert.deepEqual(
+      payload.map((value: { questionItemId: string }) => value.questionItemId),
+      [qid(2)],
+    );
+    assert.equal(helpers.questionsAnswered([qid(0)], [questionItem]), false);
+    dismissed = helpers.setQuestionDismissed(dismissed, 'thread', qid(0), false);
+    assert.equal(helpers.isQuestionDismissed(dismissed, 'thread', qid(0)), false);
+    assert.deepEqual(
+      helpers.unansweredQuestions(questionItem, [questionItem]).map((q) => q.id),
+      [qid(0), qid(2)],
+    );
+  }
+});
+
+test('question dismissal persistence validates records and separates server, target and thread identities', () => {
+  for (const helpers of [questions, nativeQuestions]) {
+    const values = [
+      { threadId: 'a', questionId: 'b:c' },
+      { threadId: 'a:b', questionId: 'c' },
+      { threadId: 'a', questionId: 'b:c', extra: 'not persisted' },
+      null,
+      [],
+      { threadId: '', questionId: 'id' },
+      { threadId: 'a', questionId: 7 },
+    ];
+    const parsed = helpers.parseQuestionDismissals(JSON.stringify(values));
+    assert.deepEqual(parsed, [
+      { threadId: 'a', questionId: 'b:c' },
+      { threadId: 'a:b', questionId: 'c' },
+    ]);
+    assert.deepEqual(helpers.parseQuestionDismissals(JSON.stringify(parsed)), parsed);
+    for (const raw of ['{', 'null', '{}', '[true,0,"x"]'])
+      assert.deepEqual(helpers.parseQuestionDismissals(raw), []);
+    assert.notEqual(
+      helpers.questionDismissalsKey('server-a', 'local'),
+      helpers.questionDismissalsKey('server-b', 'local'),
+    );
+    assert.notEqual(
+      helpers.questionDismissalsKey('server-a', 'local'),
+      helpers.questionDismissalsKey('server-a', 'remote'),
+    );
+    const restored = helpers.setQuestionDismissed(parsed, 'a', 'b:c', false);
+    assert.deepEqual(restored, [{ threadId: 'a:b', questionId: 'c' }]);
+    assert.equal(parsed.length, 2);
+  }
+});

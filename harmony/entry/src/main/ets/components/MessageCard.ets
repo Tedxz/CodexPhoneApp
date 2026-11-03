@@ -26,15 +26,8 @@ export struct MessageCard {
             .maxLines(1)
             .accessibilityText(`消息时间：${messageTime(this.item.createdAt)}`)
         }.width('100%')
-        if (this.item.role === 'assistant') {
+        if (this.item.text || this.item.role === 'assistant') {
           MarkdownText({ text: this.item.text })
-        } else if (this.item.text) {
-          Text(this.item.text)
-            .fontSize(16)
-            .lineHeight(25)
-            .fontColor(INK)
-            .width('100%')
-            .copyOption(CopyOptions.LocalDevice)
         }
         ForEach(this.item.images || [], (path: string, index: number) => {
           if (this.imageSource(path)) {

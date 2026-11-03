@@ -21,6 +21,7 @@ export interface DiagnosticReport {
 }
 
 const actions: string[] = [
+  'preview',
   'request',
   'response',
   'connect',
@@ -96,6 +97,7 @@ const operations: string[] = [
   'replay',
   'thread.subscribe',
   'thread.create',
+  'thread.rename',
   'turn.send',
   'turn.interrupt',
   'request.respond',

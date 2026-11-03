@@ -1,0 +1,51 @@
+import { GREEN, MUTED, PALE_GREEN } from './Theme';
+
+@Component
+export struct SyncStatusBar {
+  @Prop @Watch('resetDetails') scope: string = '';
+  @Prop @Watch('resetDetails') phase: string = 'live';
+  @Prop label: string = '';
+  @Prop detail: string = '';
+  @Prop confirming: boolean = false;
+  @Prop diagnosticBusy: boolean = false;
+  @State detailsOpen: boolean = false;
+  onDiagnostics: () => void = () => {};
+  onConfirm: () => void = () => {};
+
+  aboutToAppear(): void { this.resetDetails(); }
+
+  private resetDetails(): void {
+    this.detailsOpen = this.phase === 'error' || this.phase === 'offline' ||
+      this.phase === 'history' || this.phase === 'confirming';
+  }
+
+  build() {
+    Column({ space: 4 }) {
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          Text(this.label).fontSize(12).fontWeight(FontWeight.Medium)
+            .fontColor(this.phase === 'live' ? GREEN : MUTED).layoutWeight(1)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Image($r('app.media.composer_chevron')).width(12).height(12)
+            .rotate({ angle: this.detailsOpen ? 0 : 180 }).accessibilityLevel('no')
+        }.width('100%')
+      }
+      .id('toggle-sync-details').height(44).width('100%').padding(0)
+      .backgroundColor(Color.Transparent).borderRadius(8)
+      .accessibilityText(`${this.label}，${this.detailsOpen ? '收起连接详情' : '展开连接详情'}`)
+      .onClick(() => this.detailsOpen = !this.detailsOpen)
+      if (this.detailsOpen) {
+        Text(this.detail).fontSize(11).lineHeight(17).fontColor(MUTED).width('100%')
+        Button(this.diagnosticBusy ? '正在导出…' : '复制诊断')
+          .id('copy-connection-diagnostics').height(44).fontSize(12).fontColor(GREEN)
+          .backgroundColor(Color.Transparent).padding({ left: 0, right: 12 })
+          .enabled(!this.diagnosticBusy).onClick(() => this.onDiagnostics())
+      }
+      if (this.confirming) {
+        Button('我已核对').height(44).fontSize(12).fontColor(GREEN).backgroundColor(PALE_GREEN)
+          .onClick(() => this.onConfirm())
+      }
+    }.width('100%').padding({ left: 20, right: 20, bottom: this.detailsOpen || this.confirming ? 8 : 0 })
+      .alignItems(HorizontalAlign.Start)
+  }
+}

@@ -3,7 +3,7 @@ import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import {
   Bootstrap, ClientType, Device, DevicePage, ErrorReply, ModelPage, PairReply,
-  ThreadPage, ThreadSnapshot, UploadResult, WorkspacePage, TargetPage
+  ThreadPage, ThreadSnapshot, UploadResult, WorkspacePage, TargetPage, RateLimitsSnapshot, PermissionOptions
 } from '../model/Protocol';
 import { diagnosticLog } from './Diagnostics';
 import { diagnosticOperation, utf8Bytes, sanitizeDiagnosticReport } from '../model/Diagnostics';
@@ -104,6 +104,14 @@ export class GatewayApi {
 
   async models(): Promise<ModelPage> {
     return this.parse(await this.targetJson('/models')) as ModelPage;
+  }
+
+  async rateLimits(): Promise<RateLimitsSnapshot> {
+    return this.parse(await this.targetJson('/rate-limits', 5000)) as RateLimitsSnapshot;
+  }
+
+  async permissionOptions(threadId: string): Promise<PermissionOptions> {
+    return this.parse(await this.targetJson(`/threads/${encodeURIComponent(threadId)}/permission-options`, 5000)) as PermissionOptions;
   }
 
   async devices(): Promise<DevicePage> {

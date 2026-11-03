@@ -3,17 +3,25 @@ import { Icon } from './components';
 import { workspaceName, type ThreadBrowserMode } from './thread-browser';
 import { useEffect, useRef, useState } from 'react';
 import {
-  isWorkspaceWithin,
+  parseThreadVisibility,
+  setThreadVisibility,
+  threadHiddenReason,
+  threadVisibilityKey,
+  visibleThreads,
+  workspaceHasVisibleThreads,
+  type ThreadVisibilityOverride,
+} from '../shared/thread-visibility';
+import { ThreadPress } from './thread-press';
+import { applyThreadNames, type ThreadName } from './thread-names';
+import {
   parseWorkspacePins,
   workspacePathLabel,
   workspacePinsKey,
-  workspaceBottomKey,
-  workspaceBottomRoot,
-  workspaceBottomTreesKey,
   workspaceSections,
 } from './workspaces';
 
 interface ThreadBrowserProps {
+  threadNames?: ThreadName[];
   targetId: string;
   loadWorkspaceThreads: WorkspaceLoader;
   mode: ThreadBrowserMode;
@@ -45,6 +53,7 @@ const timeLabel = (time: number) =>
     : '';
 
 export function ThreadBrowser({
+  threadNames = [],
   targetId,
   loadWorkspaceThreads,
   mode,
@@ -65,6 +74,53 @@ export function ThreadBrowser({
   onRetry,
 }: ThreadBrowserProps) {
   const storageKey = workspacePinsKey(location.origin, targetId);
+  const visibilityKey = threadVisibilityKey(location.origin, targetId);
+  const [visibility, setVisibility] = useState<ThreadVisibilityOverride[]>(() => {
+    try {
+      return parseThreadVisibility(localStorage.getItem(visibilityKey) || '[]');
+    } catch {
+      return [];
+    }
+  });
+  const [showHidden, setShowHidden] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const [threadActions, setThreadActions] = useState<ThreadSummary | null>(null);
+  const threadDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 60_000);
+    const foreground = () => {
+      if (document.visibilityState === 'visible') setNow(Date.now());
+    };
+    document.addEventListener('visibilitychange', foreground);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', foreground);
+    };
+  }, []);
+  useEffect(() => {
+    const update = (event: StorageEvent) => {
+      if (event.key === visibilityKey || event.key === null) {
+        setVisibility(parseThreadVisibility(event.newValue || '[]'));
+      }
+    };
+    window.addEventListener('storage', update);
+    return () => window.removeEventListener('storage', update);
+  }, [visibilityKey]);
+  useEffect(() => {
+    if (threadActions) threadDialog.current?.showModal();
+    else threadDialog.current?.close();
+  }, [threadActions]);
+  const updateVisibility = (id: string, mode: 'hidden' | 'visible') => {
+    const next = setThreadVisibility(visibility, id, mode);
+    setVisibility(next);
+    try {
+      localStorage.setItem(visibilityKey, JSON.stringify(next));
+      setMessage(mode === 'hidden' ? '已隐藏会话' : '已恢复显示会话');
+    } catch {
+      setMessage('显示偏好已在本次浏览中生效，但未能保存到设备。');
+    }
+    setThreadActions(null);
+  };
   const [pins, setPins] = useState<string[]>(() => {
     try {
       return parseWorkspacePins(localStorage.getItem(storageKey) || '[]');
@@ -72,34 +128,10 @@ export function ThreadBrowser({
       return [];
     }
   });
-  const bottomKey = workspaceBottomKey(location.origin, targetId);
-  const [bottom, setBottom] = useState<string[]>(() => {
-    try {
-      return parseWorkspacePins(localStorage.getItem(bottomKey) || '[]');
-    } catch {
-      return [];
-    }
-  });
-  const bottomTreesKey = workspaceBottomTreesKey(location.origin, targetId);
-  const [bottomTrees, setBottomTrees] = useState<string[]>(() => {
-    try {
-      return parseWorkspacePins(localStorage.getItem(bottomTreesKey) || '[]');
-    } catch {
-      return [];
-    }
-  });
-  const saveOrder = (
-    nextPins: string[],
-    nextBottom: string[],
-    nextBottomTrees: string[] = bottomTrees,
-  ) => {
+  const savePins = (nextPins: string[]) => {
     setPins(nextPins);
-    setBottom(nextBottom);
-    setBottomTrees(nextBottomTrees);
     try {
       localStorage.setItem(storageKey, JSON.stringify(nextPins));
-      localStorage.setItem(bottomKey, JSON.stringify(nextBottom));
-      localStorage.setItem(bottomTreesKey, JSON.stringify(nextBottomTrees));
       setMessage('');
     } catch {
       setMessage('排序已在本次浏览中生效，但未能保存到设备。');
@@ -113,32 +145,24 @@ export function ThreadBrowser({
     else dialog.current?.close();
   }, [details]);
   const togglePin = (cwd: string) =>
-    saveOrder(
-      pins.includes(cwd) ? pins.filter((path) => path !== cwd) : [...pins, cwd],
-      bottom.filter((path) => path !== cwd),
-    );
-  const toggleBottom = (cwd: string) =>
-    saveOrder(
-      pins.filter((path) => path !== cwd),
-      bottom.includes(cwd) ? bottom.filter((path) => path !== cwd) : [...bottom, cwd],
-    );
-  const toggleBottomTree = (cwd: string) => {
-    if (!cwd) return;
-    const removing = bottomTrees.includes(cwd);
-    saveOrder(
-      removing ? pins : pins.filter((path) => !isWorkspaceWithin(path, cwd)),
-      bottom,
-      removing ? bottomTrees.filter((path) => path !== cwd) : [...bottomTrees, cwd],
-    );
-  };
+    savePins(pins.includes(cwd) ? pins.filter((path) => path !== cwd) : [...pins, cwd]);
   const overview = mode === 'workspaces' && workspace === null;
   const inFolder = mode === 'workspaces' && workspace !== null;
-  const sections = workspaceSections(workspaces, pins, search, bottom, bottomTrees);
-  const detailsBottomRoot =
-    details === null ? undefined : workspaceBottomRoot(details, bottomTrees);
+  const includeHidden = showHidden || !!search.trim();
+  const sections = workspaceSections(
+    workspaces.filter((item) => workspaceHasVisibleThreads(item, visibility, includeHidden, now)),
+    pins,
+    search,
+  );
   const visibleWorkspaces = sections.flatMap((section) => section.items);
   const paths = workspaces.map((item) => item.cwd);
-  const empty = overview ? visibleWorkspaces.length === 0 : threads.length === 0;
+  const displayedThreads = visibleThreads(
+    applyThreadNames(threads, threadNames),
+    visibility,
+    includeHidden,
+    now,
+  );
+  const empty = overview ? visibleWorkspaces.length === 0 : displayedThreads.length === 0;
   const searchLabel = overview ? '搜索工作路径' : inFolder ? '搜索此路径下的会话' : '搜索会话';
 
   return (
@@ -179,11 +203,73 @@ export function ThreadBrowser({
             onChange={(event) => onSearchChange(event.target.value)}
           />
         </label>
+        <div className="thread-visibility-controls">
+          <button
+            type="button"
+            aria-pressed={includeHidden}
+            disabled={!!search.trim()}
+            onClick={() => setShowHidden((value) => !value)}
+          >
+            {search.trim() ? '搜索含隐藏' : showHidden ? '收起隐藏' : '显示隐藏'}
+          </button>
+          <span>
+            {search.trim()
+              ? '搜索结果包含隐藏会话'
+              : showHidden
+                ? '正在显示全部会话'
+                : '默认隐藏 3 天无交互的会话'}
+          </span>
+        </div>
         <div className="thread-browser-caption">
           <span>{overview ? '工作路径' : inFolder ? '此路径下的会话' : '你的会话'}</span>
-          <span>{overview ? visibleWorkspaces.length : threads.length}</span>
+          <span>{overview ? visibleWorkspaces.length : displayedThreads.length}</span>
         </div>
+        {message && (
+          <p className="thread-visibility-notice" role="status">
+            {message}
+          </p>
+        )}
       </div>
+      <dialog
+        ref={threadDialog}
+        className="workspace-dialog thread-actions-dialog"
+        onCancel={() => setThreadActions(null)}
+        onClose={() => setThreadActions(null)}
+        aria-labelledby="thread-actions-title"
+      >
+        <h2 id="thread-actions-title">会话显示</h2>
+        {threadActions && (
+          <>
+            <p className="workspace-full-path">{threadActions.title || '新会话'}</p>
+            <p className="workspace-notice">
+              {threadHiddenReason(threadActions, visibility, now) === 'manual'
+                ? '此会话已手动隐藏。'
+                : threadHiddenReason(threadActions, visibility, now) === 'inactive'
+                  ? '此会话因 3 天无交互而自动隐藏。'
+                  : '此设置仅影响当前设备上的会话列表。'}
+            </p>
+            {threadHiddenReason(threadActions, visibility, now) && (
+              <p className="workspace-notice">恢复后保持显示，直到再次手动隐藏。</p>
+            )}
+            <div className="workspace-dialog-actions">
+              <button
+                type="button"
+                onClick={() =>
+                  updateVisibility(
+                    threadActions.id,
+                    threadHiddenReason(threadActions, visibility, now) ? 'visible' : 'hidden',
+                  )
+                }
+              >
+                {threadHiddenReason(threadActions, visibility, now) ? '恢复显示' : '隐藏会话'}
+              </button>
+              <button type="button" onClick={() => setThreadActions(null)}>
+                取消
+              </button>
+            </div>
+          </>
+        )}
+      </dialog>
       <dialog
         ref={dialog}
         className="workspace-dialog"
@@ -193,43 +279,12 @@ export function ThreadBrowser({
       >
         <h2 id="workspace-dialog-title">完整工作路径</h2>
         <p className="workspace-full-path">{details || '未记录工作路径'}</p>
-        {details !== null && detailsBottomRoot !== undefined && (
-          <p className="workspace-full-path">
-            {detailsBottomRoot === details
-              ? pins.includes(details)
-                ? '此路径及子路径已设置底规则，此路径已单独置顶'
-                : '此路径及子路径已置底'
-              : pins.includes(details)
-                ? `上级路径置底规则：${detailsBottomRoot}（此路径已单独置顶）`
-                : `随上级路径置底：${detailsBottomRoot}`}
-          </p>
-        )}
         <div className="workspace-dialog-actions">
           {details !== null && (
             <button onClick={() => togglePin(details)}>
               {pins.includes(details) ? '取消置顶' : '置顶路径'}
             </button>
           )}
-          {details !== null && (
-            <button
-              disabled={detailsBottomRoot !== undefined}
-              onClick={() => toggleBottom(details)}
-            >
-              {bottom.includes(details) ? '取消置底' : '置底路径'}
-            </button>
-          )}
-          {details !== null && (
-            <button disabled={!details} onClick={() => toggleBottomTree(details)}>
-              {bottomTrees.includes(details) ? '取消路径及子路径置底' : '置底路径及子路径'}
-            </button>
-          )}
-          {details !== null &&
-            detailsBottomRoot !== undefined &&
-            !bottomTrees.includes(details) && (
-              <button onClick={() => toggleBottomTree(detailsBottomRoot)}>
-                取消上级路径及子路径置底
-              </button>
-            )}
           <button
             disabled={!details}
             onClick={async () => {
@@ -267,8 +322,14 @@ export function ThreadBrowser({
                     item={item}
                     label={workspacePathLabel(item.cwd, paths)}
                     load={loadWorkspaceThreads}
+                    threadNames={threadNames}
                     selectedId={selectedId}
                     onChoose={onChooseThread}
+                    visibility={visibility}
+                    includeHidden={includeHidden}
+                    now={now}
+                    onThreadActions={setThreadActions}
+                    onShowHidden={() => setShowHidden(true)}
                     onDetails={() => {
                       setMessage('');
                       setDetails(item.cwd);
@@ -277,12 +338,14 @@ export function ThreadBrowser({
                 ))}
               </div>
             ))
-          : threads.map((thread) => (
+          : displayedThreads.map((thread) => (
               <ThreadCard
                 key={thread.id}
                 thread={thread}
                 selectedId={selectedId}
                 onChoose={onChooseThread}
+                hiddenReason={threadHiddenReason(thread, visibility, now)}
+                onActions={() => setThreadActions(thread)}
               />
             ))}
         {error && (
@@ -307,10 +370,16 @@ export function ThreadBrowser({
                   ? '没有匹配的工作路径'
                   : '没有匹配的会话'
                 : overview
-                  ? '现有会话的工作路径会出现在这里。'
+                  ? workspaces.length
+                    ? '这些工作路径下的会话均已隐藏，可搜索路径或显示隐藏会话。'
+                    : '现有会话的工作路径会出现在这里。'
                   : inFolder
-                    ? '此工作路径下还没有会话。'
-                    : '还没有会话，从一个新想法开始。'}
+                    ? threads.length
+                      ? '已载入的会话均已隐藏，可显示隐藏会话或继续加载。'
+                      : '此工作路径下还没有会话。'
+                    : threads.length
+                      ? '已载入的会话均已隐藏，可显示隐藏会话或继续加载。'
+                      : '还没有会话，从一个新想法开始。'}
           </p>
         )}
         {!overview && nextCursor && (
@@ -328,41 +397,86 @@ type WorkspaceLoader = (
   cursor?: string,
 ) => Promise<{ data: ThreadSummary[]; nextCursor: string | null }>;
 
-function ThreadCard({
+export function ThreadCard({
   thread,
   selectedId,
   onChoose,
+  hiddenReason,
+  onActions,
 }: {
   thread: ThreadSummary;
   selectedId: string | null;
   onChoose: (id: string) => void;
+  hiddenReason: ReturnType<typeof threadHiddenReason>;
+  onActions: () => void;
 }) {
+  const action = useRef(onActions);
+  action.current = onActions;
+  const [press] = useState(() => new ThreadPress(() => action.current()));
+  useEffect(() => () => press.end(), [press]);
+  const activity = thread.lastActivityAt || thread.updatedAt;
   return (
-    <button
-      className={`thread-button ${selectedId === thread.id ? 'selected' : ''}`}
-      onClick={() => onChoose(thread.id)}
-      aria-current={selectedId === thread.id ? 'page' : undefined}
-    >
-      <span className="thread-card-heading">
-        <span className="thread-title">
-          {thread.status === 'active' && (
-            <>
-              <span className="connection-dot" />
-              <span className="sr-only">运行中：</span>
-            </>
-          )}
-          {thread.title || '新会话'}
-        </span>
+    <div className={`thread-card ${selectedId === thread.id ? 'selected' : ''}`}>
+      <button
+        type="button"
+        className="thread-button"
+        onPointerDown={(event) => {
+          if (event.isPrimary && event.button === 0) press.start(event.clientX, event.clientY);
+        }}
+        onPointerMove={(event) => press.move(event.clientX, event.clientY)}
+        onPointerUp={() => press.end()}
+        onPointerCancel={() => press.cancel()}
+        onPointerLeave={() => press.cancel()}
+        onContextMenu={(event) => {
+          event.preventDefault();
+          press.contextMenu();
+        }}
+        onKeyDown={(event) => {
+          if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+            event.preventDefault();
+            press.contextMenu();
+          } else if (event.key === 'Enter' || event.key === ' ') press.reset();
+        }}
+        onClick={() => {
+          if (!press.consumeClick()) onChoose(thread.id);
+        }}
+        aria-current={selectedId === thread.id ? 'page' : undefined}
+      >
+        <span className="thread-card-heading">
+          <span className="thread-title">
+            {thread.status === 'active' && (
+              <>
+                <span className="connection-dot" />
+                <span className="sr-only">运行中：</span>
+              </>
+            )}
+            {thread.title || '新会话'}
+          </span>
 
-        <time
-          className="thread-time"
-          dateTime={thread.updatedAt ? new Date(thread.updatedAt).toISOString() : undefined}
-        >
-          {timeLabel(thread.updatedAt)}
-        </time>
-      </span>
-      {thread.preview && <span className="thread-preview">{thread.preview}</span>}
-    </button>
+          <time
+            className="thread-time"
+            dateTime={activity ? new Date(activity).toISOString() : undefined}
+          >
+            {timeLabel(activity)}
+          </time>
+        </span>
+        {thread.preview && <span className="thread-preview">{thread.preview}</span>}
+        {hiddenReason && (
+          <span className="thread-hidden-badge">
+            {hiddenReason === 'manual' ? '已隐藏 · 手动' : '已隐藏 · 3 天无交互'}
+          </span>
+        )}
+      </button>
+      <button
+        type="button"
+        className="thread-card-menu"
+        aria-haspopup="dialog"
+        aria-label={`${thread.title || '新会话'}：会话显示选项`}
+        onClick={onActions}
+      >
+        <span aria-hidden="true">⋯</span>
+      </button>
+    </div>
   );
 }
 
@@ -373,6 +487,12 @@ function WorkspaceGroup({
   selectedId,
   onChoose,
   onDetails,
+  visibility,
+  includeHidden,
+  now,
+  onThreadActions,
+  onShowHidden,
+  threadNames,
 }: {
   item: WorkspaceSummary;
   label: string;
@@ -380,6 +500,12 @@ function WorkspaceGroup({
   selectedId: string | null;
   onChoose: (id: string) => void;
   onDetails: () => void;
+  visibility: ThreadVisibilityOverride[];
+  includeHidden: boolean;
+  now: number;
+  onThreadActions: (thread: ThreadSummary) => void;
+  onShowHidden: () => void;
+  threadNames: ThreadName[];
 }) {
   const [expanded, setExpanded] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
@@ -388,6 +514,12 @@ function WorkspaceGroup({
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const generation = useRef(0);
+  const displayedThreads = visibleThreads(
+    applyThreadNames(threads, threadNames),
+    visibility,
+    includeHidden,
+    now,
+  );
   useEffect(() => {
     const version = ++generation.current;
     if (!expanded) return;
@@ -443,13 +575,13 @@ function WorkspaceGroup({
               {expanded ? '⌄' : '›'}
             </span>
             <strong>{workspaceName(item.cwd)}</strong>
-            <span className="workspace-count">{item.threadCount}</span>
             {item.activeCount > 0 && (
               <span className="workspace-active">● {item.activeCount} 进行中</span>
             )}
           </span>
           <span className="workspace-summary">
             <span className="workspace-short-path">{label}</span>
+            <span className="workspace-count">{item.threadCount} · 含隐藏</span>
           </span>
         </button>
         <button
@@ -479,12 +611,14 @@ function WorkspaceGroup({
           aria-label={`${workspaceName(item.cwd)}的会话`}
           aria-busy={busy}
         >
-          {threads.map((thread) => (
+          {displayedThreads.map((thread) => (
             <ThreadCard
               key={thread.id}
               thread={thread}
               selectedId={selectedId}
               onChoose={onChoose}
+              hiddenReason={threadHiddenReason(thread, visibility, now)}
+              onActions={() => onThreadActions(thread)}
             />
           ))}
           {busy && <p role="status">正在加载会话…</p>}
@@ -499,7 +633,19 @@ function WorkspaceGroup({
               </button>
             </div>
           )}
-          {!busy && !error && !threads.length && <p>此工作路径下还没有会话。</p>}
+          {!busy &&
+            !error &&
+            !displayedThreads.length &&
+            (threads.length ? (
+              <div className="workspace-hidden-empty">
+                <p>已载入的会话均已隐藏。</p>
+                <button className="browser-retry" onClick={onShowHidden}>
+                  显示隐藏会话
+                </button>
+              </div>
+            ) : (
+              <p>此工作路径下还没有会话。</p>
+            ))}
           {cursor && !error && (
             <button className="browser-load-more" disabled={busy} onClick={() => void more()}>
               加载更多会话

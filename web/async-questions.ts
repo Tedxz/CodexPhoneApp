@@ -17,6 +17,10 @@ export class AsyncAnswerSubmissions {
     return this.entries.get(JSON.stringify([threadId, itemId]))?.state;
   }
 
+  questionIds(threadId: string, itemId: string): string[] {
+    return this.entries.get(JSON.stringify([threadId, itemId]))?.questionIds.slice() || [];
+  }
+
   hasSending(threadId: string | null): boolean {
     return [...this.entries.values()].some(
       (entry) => entry.threadId === threadId && entry.state === 'sending',
@@ -78,11 +82,17 @@ export function prepareAsyncAnswer(
   snapshot: ThreadSnapshot,
   itemId: string,
   answers: QuestionAnswer[],
+  ignoredQuestionIds: string[] = [],
 ): { questionIds: string[]; params: Record<string, unknown> } {
   const item = snapshot.items.find((candidate) => candidate.id === itemId);
   if (!item) throw new Error('问题已更新，请刷新会话后重试。');
-  const questions = unansweredQuestions(item, snapshot.items);
-  if (!questions.length) throw new Error('这些问题已经回答。');
+  const questions = unansweredQuestions(item, snapshot.items, ignoredQuestionIds);
+  if (!questions.length)
+    throw new Error(
+      unansweredQuestions(item, snapshot.items).length
+        ? '这些问题已忽略，请先恢复回答。'
+        : '这些问题已经回答。',
+    );
   if (snapshot.thread.status === 'active' && !snapshot.thread.activeTurnId)
     throw new Error('当前任务状态尚未同步，请刷新后再提交回答。');
   return {

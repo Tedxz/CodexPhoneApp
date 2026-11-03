@@ -17,21 +17,25 @@ export function workspaceName(cwd: string): string {
   return path.split(/[\\/]/).at(-1) || cwd;
 }
 
+export function threadMatchesScope(thread: ThreadSummary, scope: ThreadBrowserScope): boolean {
+  const inFolder = scope.mode === 'workspaces' && scope.workspace !== null;
+  const search =
+    scope.mode === 'workspaces' && scope.workspace === null
+      ? ''
+      : scope.search.trim().slice(0, 200).toLocaleLowerCase();
+  return (
+    (!inFolder || thread.cwd === scope.workspace) &&
+    (!search || thread.title.toLocaleLowerCase().includes(search))
+  );
+}
+
 /** Keep live notifications within the same scope as the visible API result. */
 export function updateVisibleThreads(
   threads: ThreadSummary[],
   thread: ThreadSummary,
   scope: ThreadBrowserScope,
 ): ThreadSummary[] {
-  const inFolder = scope.mode === 'workspaces' && scope.workspace !== null;
-  const search =
-    scope.mode === 'workspaces' && scope.workspace === null
-      ? ''
-      : scope.search.trim().slice(0, 200).toLocaleLowerCase();
-  const matches = (item: ThreadSummary) =>
-    (!inFolder || item.cwd === scope.workspace) &&
-    (!search || item.title.toLocaleLowerCase().includes(search));
   return [thread, ...threads.filter((item) => item.id !== thread.id)]
-    .filter(matches)
+    .filter((item) => threadMatchesScope(item, scope))
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }

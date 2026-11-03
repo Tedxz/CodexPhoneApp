@@ -1,17 +1,23 @@
-import { UIAbility, ConfigurationConstant } from '@kit.AbilityKit';
+import { UIAbility, ConfigurationConstant, Want } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { INK } from '../components/Theme';
+import { captureNotificationWant } from '../transport/SessionNotifications';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
 
-  onCreate(): void {
+  onCreate(want: Want): void {
+    captureNotificationWant(want);
     try {
       this.context.getApplicationContext().setColorMode(ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT);
     } catch {
       hilog.warn(0, 'CodexPhone', 'Unable to set preferred color mode.');
     }
+  }
+  onNewWant(want: Want): void {
+    captureNotificationWant(want);
+    this.context.eventHub.emit('codex:notification');
   }
   onWindowStageCreate(stage: window.WindowStage): void {
     try {

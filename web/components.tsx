@@ -10,11 +10,22 @@ import type {
 } from '../shared/protocol';
 import { safeImageUrl, describeError } from './state';
 import { formatMessageTime, validMessageTime } from './message-time';
+import type { RequestSubmissionState } from './approval-requests';
 
 export function Icon({
   name,
 }: {
-  name: 'plus' | 'arrow' | 'back' | 'settings' | 'image' | 'stop' | 'close' | 'refresh' | 'send';
+  name:
+    | 'plus'
+    | 'arrow'
+    | 'back'
+    | 'settings'
+    | 'image'
+    | 'stop'
+    | 'close'
+    | 'refresh'
+    | 'send'
+    | 'pencil';
 }) {
   const paths = {
     plus: 'M12 5v14M5 12h14',
@@ -26,6 +37,7 @@ export function Icon({
     close: 'm6 6 12 12M6 18 18 6',
     refresh: 'M20 8a8 8 0 1 0 0 8M20 3v5h-5',
     send: 'm21 3-6.5 18-4-7.5L3 9.5 21 3ZM10.5 13.5 21 3',
+    pencil: 'm16 3 5 5M4 20l5-1L21 7a2.1 2.1 0 0 0-5-3L4 16l-1 5Z',
   };
   return (
     <svg
@@ -102,7 +114,7 @@ export function Message({
         <MessageTime createdAt={item.createdAt} />
       </div>
       <div className="message-body">
-        {item.role === 'assistant' ? <Markdown text={item.text || '…'} /> : <p>{item.text}</p>}
+        {(item.text || item.role === 'assistant') && <Markdown text={item.text || '…'} />}
         {!!item.images?.length && (
           <div className="image-grid">
             {item.images.map(
@@ -242,16 +254,20 @@ export function ModelControls({
 export function RequestCard({
   request,
   connected,
+  state,
   answer,
 }: {
   request: PendingRequest;
   connected: boolean;
+  state?: RequestSubmissionState;
   answer(id: string, input: RequestAnswer): Promise<void>;
 }) {
   const [values, setValues] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const locked = busy || !!state || !!request.responding || !connected;
   async function submit(input: RequestAnswer) {
+    if (locked) return;
     setBusy(true);
     setError('');
     try {
@@ -263,8 +279,10 @@ export function RequestCard({
     }
   }
   return (
-    <section className="pending-card">
-      <div className="eyebrow">需要你的确认</div>
+    <section className="pending-card" data-request-id={request.id} tabIndex={-1}>
+      <div className="eyebrow">
+        {request.kind === 'userInput' ? '需要你的回答' : '需要你的批准'}
+      </div>
       <h3>{request.title}</h3>
       {request.detail && <pre>{request.detail}</pre>}
       {request.questions?.map((q) => (
@@ -278,7 +296,7 @@ export function RequestCard({
                 aria-pressed={values[q.id] === option.label}
                 key={option.label}
                 onClick={() => setValues({ ...values, [q.id]: option.label })}
-                disabled={busy || !connected}
+                disabled={locked}
               >
                 <strong>{option.label}</strong>
                 {option.description && <small>{option.description}</small>}
@@ -292,7 +310,7 @@ export function RequestCard({
             onChange={(e) => setValues({ ...values, [q.id]: e.target.value })}
             placeholder="也可以输入你的回答"
             autoComplete="off"
-            disabled={busy || !connected}
+            disabled={locked}
           />
         </div>
       ))}
@@ -301,11 +319,23 @@ export function RequestCard({
           {error}
         </p>
       )}
+      {(state || request.responding) && (
+        <p className="notice" role="status">
+          {state === 'sending'
+            ? '正在提交…'
+            : state === 'sent'
+              ? '已提交，等待电脑确认，无需重复操作。'
+              : '提交结果尚未确认，请刷新核对后再操作。'}
+        </p>
+      )}
+      {request.kind !== 'userInput' && !request.decisions?.length && (
+        <p className="notice">当前请求暂不支持在手机处理，请在电脑查看。</p>
+      )}
       <div className="request-actions">
         {request.kind === 'userInput' ? (
           <button
             className="primary"
-            disabled={busy || !connected || request.questions?.some((q) => !values[q.id]?.trim())}
+            disabled={locked || request.questions?.some((q) => !values[q.id]?.trim())}
             onClick={() =>
               void submit({
                 answers: Object.fromEntries(Object.entries(values).map(([k, v]) => [k, [v]])),
@@ -319,10 +349,20 @@ export function RequestCard({
             <button
               className={decision === 'accept' ? 'primary' : 'secondary'}
               key={decision}
-              disabled={busy || !connected}
+              disabled={locked}
               onClick={() => void submit({ decision: decision as RequestAnswer['decision'] })}
             >
-              {decision === 'accept' ? '允许本次' : decision === 'decline' ? '拒绝' : '取消任务'}
+              {decision === 'accept'
+                ? request.kind === 'guardian'
+                  ? '批准一次重试'
+                  : '允许本次'
+                : decision === 'decline'
+                  ? request.kind === 'guardian'
+                    ? '忽略'
+                    : '拒绝'
+                  : request.kind === 'elicitation'
+                    ? '取消'
+                    : '取消任务'}
             </button>
           ))
         )}

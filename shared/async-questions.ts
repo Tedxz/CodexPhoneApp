@@ -7,6 +7,66 @@ interface AsyncReply {
   answer: string;
 }
 
+export interface QuestionDismissal {
+  threadId: string;
+  questionId: string;
+}
+
+/** Local presentation only: dismissing never answers a question or resolves an approval. */
+export function isQuestionDismissed(
+  entries: QuestionDismissal[],
+  threadId: string,
+  questionId: string,
+): boolean {
+  return entries.some(
+    (entry: QuestionDismissal) => entry.threadId === threadId && entry.questionId === questionId,
+  );
+}
+
+export function setQuestionDismissed(
+  entries: QuestionDismissal[],
+  threadId: string,
+  questionId: string,
+  dismissed: boolean,
+): QuestionDismissal[] {
+  if (!threadId || !questionId) return entries.slice();
+  const remaining = entries.filter(
+    (entry: QuestionDismissal) => entry.threadId !== threadId || entry.questionId !== questionId,
+  );
+  return dismissed ? remaining.concat([{ threadId: threadId, questionId: questionId }]) : remaining;
+}
+
+export function parseQuestionDismissals(raw: string): QuestionDismissal[] {
+  try {
+    const values = JSON.parse(raw) as QuestionDismissal[];
+    if (!Array.isArray(values)) return [];
+    const entries = new Map<string, QuestionDismissal>();
+    values.forEach((value: QuestionDismissal) => {
+      if (
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        typeof value.threadId === 'string' &&
+        value.threadId.length > 0 &&
+        typeof value.questionId === 'string' &&
+        value.questionId.length > 0
+      ) {
+        entries.set(JSON.stringify([value.threadId, value.questionId]), {
+          threadId: value.threadId,
+          questionId: value.questionId,
+        });
+      }
+    });
+    return Array.from(entries.values());
+  } catch {
+    return [];
+  }
+}
+
+export function questionDismissalsKey(server: string, target: string): string {
+  return `codex-phone:question-dismissals:v1:${JSON.stringify([server, target])}`;
+}
+
 export function questionsAnswered(questionIds: string[], items: ConversationItem[]): boolean {
   if (questionIds.length === 0) return false;
   const answered = new Set<string>();
@@ -20,10 +80,12 @@ export function questionsAnswered(questionIds: string[], items: ConversationItem
 export function unansweredQuestions(
   item: ConversationItem,
   items: ConversationItem[],
+  ignoredQuestionIds: string[] = [],
 ): InputQuestion[] {
   if (item.role !== 'assistant') return [];
   return (item.questions || []).filter(
-    (question: InputQuestion) => !questionsAnswered([question.id], items),
+    (question: InputQuestion) =>
+      !ignoredQuestionIds.includes(question.id) && !questionsAnswered([question.id], items),
   );
 }
 

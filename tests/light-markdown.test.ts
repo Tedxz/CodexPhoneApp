@@ -1,0 +1,164 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import test from 'node:test';
+import ts from 'typescript';
+
+interface Run {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+  code: boolean;
+  strike: boolean;
+  url: string;
+}
+interface Block {
+  id: string;
+  kind: string;
+  text: string;
+  level: number;
+  marker: string;
+  depth: number;
+  runs: Run[];
+  rows: { cells: { runs: Run[] }[] }[];
+}
+interface MarkdownModule {
+  parseMarkdown(value: string): Block[];
+  markdownInline(value: string): Run[];
+  safeMarkdownUrl(value: string): string;
+}
+
+// Run the shipped pure ArkTS parser, rather than a second implementation.
+const exports: Record<string, unknown> = {};
+const source = readFileSync(resolve('harmony/entry/src/main/ets/model/LightMarkdown.ets'), 'utf8');
+const compiled = ts.transpileModule(source, {
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+}).outputText;
+new Function('exports', compiled)(exports);
+const { parseMarkdown, markdownInline, safeMarkdownUrl } = exports as unknown as MarkdownModule;
+const visible = (runs: Run[]) => runs.map((run) => run.text).join('');
+
+test('native inline Markdown renders emphasis, nested emphasis, strike and literal inline code', () => {
+  const runs = markdownInline(
+    '正文 **粗体与 *斜体***，*斜体与 **粗体***，***全部*** ~~删除~~ `**原样**`',
+  );
+  assert.equal(visible(runs), '正文 粗体与 斜体，斜体与 粗体，全部 删除 **原样**');
+  assert.ok(runs.some((run) => run.text === '粗体与 ' && run.bold && !run.italic));
+  assert.ok(runs.some((run) => run.text === '斜体' && run.bold && run.italic));
+  assert.ok(runs.some((run) => run.text === '斜体与 ' && run.italic && !run.bold));
+  assert.ok(runs.some((run) => run.text === '粗体' && run.bold && run.italic));
+  assert.ok(runs.some((run) => run.text === '全部' && run.bold && run.italic));
+  assert.ok(runs.some((run) => run.text === '删除' && run.strike));
+  assert.ok(runs.some((run) => run.text === '**原样**' && run.code && !run.bold));
+  assert.equal(visible(markdownInline('foo_bar_baz \\*原文\\*')), 'foo_bar_baz *原文*');
+  assert.equal(visible(markdownInline('`` a ` b ``')), ' a ` b ');
+  assert.equal(visible(markdownInline('`a `` b`')), 'a `` b');
+});
+
+test('native Markdown keeps unfinished streamed syntax and unsupported content readable', () => {
+  for (const text of [
+    '**尚未完成',
+    '[链接](https://example.com',
+    '`未完成',
+    '<b>HTML 原文</b>',
+    '![图片](https://example.com/a.png)',
+    '[引用][ref]',
+  ]) {
+    assert.equal(visible(markdownInline(text)), text);
+    assert.ok(markdownInline(text).every((run) => !run.url));
+  }
+  assert.equal(visible(markdownInline('**尚未完成**')), '尚未完成');
+  assert.equal(parseMarkdown('前一行\n后一行')[0].text, '前一行\n后一行');
+});
+
+test('native Markdown headings, lists, nested task items and quotes retain their content', () => {
+  const blocks = parseMarkdown(
+    '# C#\n## 二级 ##\n\n- **项目**\n  - [x] 已完成\n1. 第一项\n2) 第二项\n> 引用第一行\n> 引用第二行\n\n---',
+  );
+  assert.deepEqual(
+    blocks.map((block) => block.kind),
+    ['heading', 'heading', 'list', 'list', 'list', 'list', 'quote', 'rule'],
+  );
+  assert.equal(blocks[0].text, 'C#');
+  assert.equal(blocks[1].text, '二级');
+  assert.equal(blocks[1].level, 2);
+  assert.equal(blocks[2].marker, '•');
+  assert.ok(blocks[2].runs[0].bold);
+  assert.equal(blocks[3].marker, '☑');
+  assert.equal(blocks[3].depth, 1);
+  assert.equal(blocks[4].marker, '1.');
+  assert.equal(blocks[5].marker, '2)');
+  assert.equal(blocks[6].text, '引用第一行\n引用第二行');
+  assert.equal(parseMarkdown('- [ ] 待办')[0].marker, '☐');
+});
+
+test('native fenced code preserves spacing and syntax, including unfinished streams', () => {
+  const text = '```ts\n  const x = "**literal**";\n\n[link](javascript:alert(1))\n```\n后续';
+  const blocks = parseMarkdown(text);
+  assert.equal(blocks[0].kind, 'code');
+  assert.equal(blocks[0].marker, 'ts');
+  assert.equal(blocks[0].text, '  const x = "**literal**";\n\n[link](javascript:alert(1))');
+  assert.deepEqual(blocks[0].runs, []);
+  assert.equal(blocks[1].text, '后续');
+  assert.equal(parseMarkdown('```sh\n  printf "$HOME"\n')[0].text, '  printf "$HOME"\n');
+  assert.equal(parseMarkdown('````\na\n```\nb\n````')[0].text, 'a\n```\nb');
+  assert.equal(parseMarkdown('~~~\n```\n~~~')[0].text, '```');
+});
+
+test('native Markdown links only expose http(s) destinations and never render image or HTML requests', () => {
+  const runs = markdownInline(
+    '[**文档**](https://example.com/a_(b)?x=1 "标题") [主页](<http://example.com>)',
+  );
+  assert.equal(visible(runs), '文档 主页');
+  assert.equal(runs[0].url, 'https://example.com/a_(b)?x=1');
+  assert.ok(runs[0].bold);
+  assert.equal(runs[2].url, 'http://example.com');
+  for (const destination of [
+    'javascript:alert(1)',
+    'data:text/html,test',
+    'file:///private/key',
+    '//example.com',
+    'https://user:password@example.com',
+    'https://example.com\\evil',
+    'https://example.com/\u0000',
+  ]) {
+    assert.equal(safeMarkdownUrl(destination), '', destination);
+    const text = `[链接](${destination})`;
+    assert.equal(visible(markdownInline(text)), text);
+    assert.ok(markdownInline(text).every((run) => !run.url));
+  }
+  for (const value of ['https://', 'https://?x=1', 'https://:80', 'https://example.com/a b'])
+    assert.equal(safeMarkdownUrl(value), '');
+  assert.equal(safeMarkdownUrl('HTTPS://example.com/path#part'), 'HTTPS://example.com/path#part');
+  assert.equal(safeMarkdownUrl('http://[::1]:8080/path'), 'http://[::1]:8080/path');
+});
+
+test('native tables parse inline content and literal pipes while retaining raw text for stream refresh', () => {
+  const text = '| 名称 | 值 |\n| :--- | ---: |\n| **粗体** | `a|b` |\n| 转义\\|竖线 | 2 |';
+  const table = parseMarkdown(text)[0];
+  assert.equal(table.kind, 'table');
+  assert.equal(table.text, text);
+  assert.equal(table.rows.length, 3);
+  assert.equal(table.rows[0].cells.length, 2);
+  assert.ok(table.rows[1].cells[0].runs[0].bold);
+  assert.equal(visible(table.rows[1].cells[1].runs), 'a|b');
+  assert.ok(table.rows[1].cells[1].runs[0].code);
+  assert.equal(visible(table.rows[2].cells[0].runs), '转义|竖线');
+  const malformed = parseMarkdown('a|b\n---|---\nc|d|e\n最后');
+  assert.equal(malformed[0].rows.length, 1);
+  assert.equal(malformed[1].text, 'c|d|e\n最后');
+  assert.equal(parseMarkdown('| a | b |\n| -- | -- |')[0].kind, 'paragraph');
+  assert.notEqual(parseMarkdown(text)[0].text, parseMarkdown(text + '\n| 新行 | 3 |')[0].text);
+});
+
+test('native parser bounds expensive inline work without dropping large responses', () => {
+  const large = '内容'.repeat(14000) + '**尾部未格式化**';
+  assert.equal(visible(markdownInline(large)), large);
+  const manyDelimiters = '**x** '.repeat(1000);
+  const runs = markdownInline(manyDelimiters);
+  assert.equal(runs.filter((run) => run.bold).length, 300);
+  assert.ok(visible(runs).endsWith('**x** '));
+  const blocks = parseMarkdown(Array.from({ length: 1000 }, (_, i) => `第${i}行`).join('\n\n'));
+  assert.ok(blocks.length <= 801);
+  assert.ok(blocks[blocks.length - 1].text.endsWith('第999行'));
+});

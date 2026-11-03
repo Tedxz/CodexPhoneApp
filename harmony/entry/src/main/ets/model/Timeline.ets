@@ -1,4 +1,35 @@
 import { ConversationItem } from './Protocol';
+import { ActivityRow } from './ActivityGroups';
+
+// All List positions use display rows; raw message indices only belong to the data model.
+export function activityRowForItem(rows: ActivityRow[], itemId: string): number {
+  return rows.findIndex((row: ActivityRow) => row.items.some((item: ConversationItem) => item.id === itemId));
+}
+
+export function messageIndexForActivityRow(rows: ActivityRow[], rowIndex: number, itemCount: number): number {
+  if (rowIndex < 0) return -1;
+  return rowIndex < rows.length ? rows[rowIndex].startIndex : itemCount;
+}
+
+export function pendingRequestRow(rows: ActivityRow[], hasHistory: boolean, hasWarning: boolean,
+  requestIndex: number): number {
+  return (hasHistory ? 1 : 0) + Math.max(1, rows.length) + (hasWarning ? 1 : 0) + requestIndex;
+}
+
+export function restoredActivityRow(rows: ActivityRow[], rowId: string, itemId: string): number {
+  const exact = rows.findIndex((row: ActivityRow) => row.id === rowId);
+  return exact >= 0 ? exact : activityRowForItem(rows, itemId);
+}
+
+export function activityRowRenderKey(row: ActivityRow, imageVersion: number): string {
+  const hasImages = row.items.some((item: ConversationItem) => !!item.images?.length);
+  return `${row.id}:${row.kind}:${JSON.stringify(row.items)}:${hasImages ? imageVersion : 0}`;
+}
+
+export function activityAnchorTop(row: ActivityRow, previousRowId: string, top: number, expanded: boolean): number {
+  // A formerly tall live card can become a short collapsed header when the next reply arrives.
+  return row.kind === 'activity' && row.id !== previousRowId && !expanded ? Math.max(0, top) : top;
+}
 
 export function validMessageTime(value?: number): boolean {
   return value !== undefined && Number.isFinite(value) && value > 0 && Number.isFinite(new Date(value).getTime());

@@ -169,6 +169,10 @@ function fixture(
           case 'thread/settings/update':
             s.reply(message, { threadSettings: { ...state.settings, ...message.params } });
             break;
+          case 'thread/name/set':
+            state.thread.name = message.params.name;
+            s.reply(message, {});
+            break;
         }
       });
       sockets.push(socket);
@@ -193,6 +197,241 @@ const pending = (events: GatewayEvent[]) =>
   events.filter(
     (e): e is Extract<GatewayEvent, { type: 'request.pending' }> => e.type === 'request.pending',
   );
+
+test('completion notifications come only from a real terminal turn event with known status', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  await f.adapter.snapshot('thread-1');
+  const completed = () => f.events.filter((event) => event.type === 'turn.completed');
+  assert.equal(completed().length, 0);
+  f.socket.push({
+    method: 'thread/status/changed',
+    params: { threadId: 'thread-1', status: { type: 'idle' } },
+  });
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: { id: 'a', type: 'agentMessage', text: 'answer' },
+    },
+  });
+  f.socket.push({
+    method: 'thread/name/updated',
+    params: { threadId: 'thread-1', threadName: 'renamed' },
+  });
+  assert.equal(completed().length, 0);
+  for (const status of ['completed', 'failed', 'interrupted']) {
+    f.socket.push({
+      method: 'turn/completed',
+      params: { threadId: 'thread-1', turn: { id: `turn-${status}`, status } },
+    });
+  }
+  assert.deepEqual(
+    completed(),
+    ['completed', 'failed', 'interrupted'].map((status) => ({
+      type: 'turn.completed',
+      threadId: 'thread-1',
+      turnId: `turn-${status}`,
+      status,
+      notificationEligible: true,
+    })),
+  );
+  for (const turn of [
+    { id: 'unknown', status: 'unknown' },
+    { id: '', status: 'completed' },
+    { id: 'missing' },
+  ]) {
+    f.socket.push({ method: 'turn/completed', params: { threadId: 'thread-1', turn } });
+  }
+  assert.equal(completed().length, 3);
+});
+
+test('reminder eligibility follows structural subagent metadata, not titles or manual forks', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  const cases = [
+    { id: 'main', name: 'subagent task', canAcceptDirectInput: false },
+    { id: 'fork', forkedFromId: 'main', sessionId: 'main' },
+    { id: 'child-parent', parentThreadId: 'main', source: 'cli' },
+    {
+      id: 'child-spawn',
+      source: { subAgent: { thread_spawn: { parent_thread_id: 'main', depth: 1 } } },
+    },
+    { id: 'child-review', source: { subAgent: 'review' } },
+    { id: 'child-compact', source: { subAgent: 'compact' } },
+    { id: 'child-legacy', source: 'subAgent' },
+  ];
+  for (const value of cases) {
+    f.socket.push({ method: 'thread/started', params: { thread: baseThread(value) } });
+    const summary = f.events.filter((e) => e.type === 'thread.changed').at(-1)!;
+    assert.equal(summary.thread.isSubagent, value.id.startsWith('child-'), value.id);
+  }
+  // A sparse metadata refresh cannot erase already known lineage.
+  f.socket.push({ method: 'thread/started', params: { thread: { id: 'child-parent' } } });
+  for (const id of [...cases.map((value) => value.id), 'unknown-broadcast']) {
+    f.socket.push({
+      method: 'turn/completed',
+      params: { threadId: id, turn: { id: 'done', status: 'completed' } },
+    });
+    const event = f.events.filter((e) => e.type === 'turn.completed').at(-1)!;
+    assert.equal(event.threadId, id, 'all live events still reach the conversation UI');
+    assert.equal(event.notificationEligible, id === 'main' || id === 'fork', id);
+    f.socket.push({
+      method: 'item/completed',
+      params: {
+        threadId: id,
+        turnId: 'done',
+        item: {
+          id: 'question',
+          type: 'agentMessage',
+          text: '',
+          delivery: 'async',
+          questions: [{ title: 'Choose', options: ['A', 'B'] }],
+        },
+      },
+    });
+    const questionEvent = f.events
+      .filter((e) => e.type === 'item.updated' && e.item.questions?.length)
+      .at(-1)!;
+    assert.ok(questionEvent, 'async questions still reach UI');
+    assert.equal(questionEvent.notificationEligible, id === 'main' || id === 'fork', id);
+    f.socket.push({
+      id: `approval-${id}`,
+      method: 'item/tool/requestUserInput',
+      params: {
+        threadId: id,
+        questions: [{ id: 'q', question: 'Choose', options: [{ label: 'A' }] }],
+      },
+    });
+    assert.equal(
+      pending(f.events).at(-1)?.notificationEligible,
+      id === 'main' || id === 'fork',
+      id,
+    );
+  }
+});
+
+test('rename persists a trimmed name without resuming or starting a turn and preserves recency', async (t) => {
+  const f = fixture(t, { active: true });
+  f.state.thread.recencyAt = 1_700_000_000;
+  await f.adapter.connect();
+  const result = await f.adapter.renameThread('thread-1', '  新的会话名称  ');
+  assert.equal(result.thread.title, '新的会话名称');
+  assert.equal(result.thread.updatedAt, 1_800_000_000_000);
+  assert.equal(result.thread.lastActivityAt, 1_700_000_000_000);
+  assert.equal(result.thread.status, 'active');
+  assert.deepEqual(
+    requests(f.socket, 'thread/name/set').map((r) => r.params),
+    [{ threadId: 'thread-1', name: '新的会话名称' }],
+  );
+  assert.equal(requests(f.socket, 'thread/resume').length, 0);
+  assert.equal(requests(f.socket, 'turn/start').length, 0);
+  assert.equal(requests(f.socket, 'turn/steer').length, 0);
+  assert.equal((await f.adapter.listThreads()).data[0].title, '新的会话名称');
+  assert.ok(
+    f.events.some(
+      (event) => event.type === 'thread.changed' && event.thread.title === '新的会话名称',
+    ),
+  );
+});
+
+test('rename rejects invalid names before contacting the backend and does not change names on refusal', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/name/set') return false;
+      socket.push({ id: message.id, error: { code: -32601, message: 'Method not found' } });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  for (const name of ['', '   ', 'a'.repeat(201), 'a\nb', '\tname', 'name\x7f', null, 1])
+    await assert.rejects(f.adapter.renameThread('thread-1', name), { code: 'INVALID_THREAD_NAME' });
+  assert.equal(requests(f.socket, 'thread/read').length, 0);
+  await assert.rejects(f.adapter.renameThread('thread-1', 'new'), { code: 'RENAME_UNAVAILABLE' });
+  assert.equal((await f.adapter.listThreads()).data[0].title, '测试会话');
+  assert.equal(f.events.filter((event) => event.type === 'thread.changed').length, 0);
+});
+
+test('revocation during rename metadata lookup prevents the name write', async (t) => {
+  let authorized = true;
+  let release!: () => void;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/read') return false;
+      release = () => socket.reply(message, { thread: baseThread() });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const result = assert.rejects(
+    f.adapter.renameThread('thread-1', 'new', () => {
+      if (!authorized) throw new Error('authorization revoked');
+    }),
+    /authorization revoked/,
+  );
+  await delay(0);
+  authorized = false;
+  release();
+  await result;
+  assert.equal(requests(f.socket, 'thread/name/set').length, 0);
+});
+
+test('rename protects its title from an earlier list response and respects a later name notification', async (t) => {
+  let releaseList!: () => void;
+  let releaseRename!: () => void;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method === 'thread/list') {
+        releaseList = () => socket.reply(message, { data: [baseThread()], nextCursor: null });
+        return true;
+      }
+      if (message.method === 'thread/name/set') {
+        releaseRename = () => {
+          socket.push({
+            method: 'thread/name/updated',
+            params: { threadId: 'thread-1', threadName: '手机名称' },
+          });
+          socket.push({
+            method: 'thread/name/updated',
+            params: { threadId: 'thread-1', threadName: '另一端的新名称' },
+          });
+          socket.reply(message, {});
+        };
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  const list = f.adapter.listThreads();
+  const rename = f.adapter.renameThread('thread-1', '手机名称');
+  await delay(0);
+  await assert.rejects(f.adapter.renameThread('thread-1', 'duplicate'), { code: 'RENAME_PENDING' });
+  releaseRename();
+  assert.equal((await rename).thread.title, '另一端的新名称');
+  releaseList();
+  assert.equal((await list).data[0].title, '另一端的新名称');
+});
+
+test('rename timeout is an uncertain mutation and never retries or optimistically changes the title', async (t) => {
+  let holdRename = true;
+  const f = fixture(t, {
+    timeout: 30,
+    handler: (message) => holdRename && message.method === 'thread/name/set',
+  });
+  await f.adapter.connect();
+  await assert.rejects(f.adapter.renameThread('thread-1', 'new'), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal(requests(f.socket, 'thread/name/set').length, 1);
+  assert.equal((await f.adapter.listThreads()).data[0].title, '测试会话');
+  assert.equal(f.events.filter((event) => event.type === 'thread.changed').length, 0);
+  holdRename = false;
+  assert.equal(
+    (await f.adapter.renameThread('thread-1', 'after checking')).thread.title,
+    'after checking',
+  );
+  assert.equal(requests(f.socket, 'thread/name/set').length, 2);
+});
 
 test('revocation while creating a thread waits on model discovery prevents thread/start', async (t) => {
   let authorized = true;
@@ -358,6 +597,92 @@ test('connects only to existing Unix socket, negotiates experimental protocol, l
   assert.equal(JSON.stringify(f.adapter.connection).includes('/private/not-forwarded'), false);
 });
 
+test('thread activity uses backend recency independently of later metadata updates', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  f.state.thread.recencyAt = 1_700_000_000;
+  const page = await f.adapter.listThreads();
+  assert.equal(page.data[0].lastActivityAt, 1_700_000_000_000);
+  assert.equal(page.data[0].updatedAt, 1_800_000_000_000);
+  for (const recencyAt of [undefined, null, -1, '1700000000', 9_000_000_000_000]) {
+    f.state.thread = baseThread({ id: `legacy-${String(recencyAt)}`, recencyAt });
+    assert.equal('lastActivityAt' in (await f.adapter.listThreads()).data[0], false);
+  }
+});
+
+test('passive reads without recency preserve known thread activity instead of using updatedAt', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  f.state.thread.recencyAt = 1_700_000_000;
+  await f.adapter.listThreads();
+  delete f.state.thread.recencyAt;
+  f.state.thread.updatedAt = 1_900_000_000;
+  assert.equal((await f.adapter.listThreads()).data[0].lastActivityAt, 1_700_000_000_000);
+  f.state.thread.recencyAt = null;
+  const snapshot = await f.adapter.subscribe('thread-1');
+  assert.equal(snapshot.thread.lastActivityAt, 1_700_000_000_000);
+  assert.equal(snapshot.thread.updatedAt, 1_900_000_000_000);
+});
+
+test('observed turn start and completion update activity and metadata timestamps together', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  f.state.thread.recencyAt = 1_000;
+  await f.adapter.listThreads();
+  for (const method of ['turn/started', 'turn/completed']) {
+    const before = Date.now();
+    f.socket.push({
+      method,
+      params: { threadId: 'thread-1', turn: { id: 'turn-live', items: [] } },
+    });
+    const event = f.events
+      .filter(
+        (entry): entry is Extract<GatewayEvent, { type: 'thread.changed' }> =>
+          entry.type === 'thread.changed',
+      )
+      .at(-1);
+    assert.equal(event?.type, 'thread.changed');
+    if (event?.type !== 'thread.changed') assert.fail('missing thread change');
+    assert.equal(event.thread.lastActivityAt, event.thread.updatedAt);
+    assert.ok(event.thread.lastActivityAt! >= before && event.thread.lastActivityAt! <= Date.now());
+    delete f.state.thread.recencyAt;
+    assert.equal(
+      (await f.adapter.listThreads()).data[0].lastActivityAt,
+      event.thread.lastActivityAt,
+    );
+  }
+});
+
+test('a later read with stale backend recency cannot undo observed turn activity', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  f.state.thread.recencyAt = 1_000;
+  await f.adapter.listThreads();
+  for (const method of ['turn/started', 'turn/completed']) {
+    f.socket.push({
+      method,
+      params: { threadId: 'thread-1', turn: { id: 'turn-live', items: [] } },
+    });
+  }
+  const event = f.events
+    .filter(
+      (entry): entry is Extract<GatewayEvent, { type: 'thread.changed' }> =>
+        entry.type === 'thread.changed',
+    )
+    .at(-1)!;
+  assert.equal(event.thread.status, 'idle');
+  // Start this read after the notification, so the read-revision guard cannot
+  // protect the new activity from backend metadata that has not caught up yet.
+  const stale = (await f.adapter.listThreads()).data[0];
+  assert.equal(stale.lastActivityAt, event.thread.lastActivityAt);
+  assert.equal(stale.status, 'idle');
+  f.state.thread.recencyAt = Math.ceil(event.thread.lastActivityAt! / 1000) + 60;
+  assert.equal(
+    (await f.adapter.listThreads()).data[0].lastActivityAt,
+    f.state.thread.recencyAt * 1000,
+  );
+});
+
 test('thread lists preserve exact native cwd filters alongside search and pagination', async (t) => {
   const f = fixture(t);
   await f.adapter.connect();
@@ -458,6 +783,7 @@ test('workspace scans traverse every page, deduplicate sessions, keep exact path
       cwd: '/one/repo',
       updatedAt: 100 + i,
       status: { type: i === 0 ? 'active' : 'idle' },
+      ...(i === 0 ? { recencyAt: 95, turns: [{ id: 'active-0', status: 'inProgress' }] } : {}),
     }),
   );
   const f = fixture(t, {
@@ -487,7 +813,7 @@ test('workspace scans traverse every page, deduplicate sessions, keep exact path
               status: { type: 'active' },
             }),
             baseThread({ id: 'thread-201', cwd: '', updatedAt: 300 }),
-            baseThread({ id: 'thread-202', cwd: '/one/repo', updatedAt: 301 }),
+            baseThread({ id: 'thread-202', cwd: '/one/repo', updatedAt: 301, recencyAt: 250 }),
             baseThread({ id: 'thread-203', cwd: '/else/repo', updatedAt: 300 }),
             baseThread({ id: 'thread-204', cwd: undefined, updatedAt: 200 }),
           ],
@@ -500,13 +826,189 @@ test('workspace scans traverse every page, deduplicate sessions, keep exact path
   await f.adapter.connect();
   const first = f.adapter.listWorkspaces();
   assert.equal(f.adapter.listWorkspaces(), first);
-  assert.deepEqual(await first, [
-    { cwd: '/one/repo', threadCount: 201, activeCount: 2, updatedAt: 301_000 },
-    { cwd: '', threadCount: 2, activeCount: 0, updatedAt: 300_000 },
-    { cwd: '/else/repo', threadCount: 1, activeCount: 0, updatedAt: 300_000 },
-    { cwd: '/two/repo', threadCount: 1, activeCount: 1, updatedAt: 300_000 },
-  ]);
+  const workspaces = await first;
+  assert.deepEqual(
+    workspaces.map(({ visibilityThreads, ...workspace }) => workspace),
+    [
+      { cwd: '/one/repo', threadCount: 201, activeCount: 2, updatedAt: 301_000 },
+      { cwd: '', threadCount: 2, activeCount: 0, updatedAt: 300_000 },
+      { cwd: '/else/repo', threadCount: 1, activeCount: 0, updatedAt: 300_000 },
+      { cwd: '/two/repo', threadCount: 1, activeCount: 1, updatedAt: 300_000 },
+    ],
+  );
+  for (const workspace of workspaces)
+    assert.equal(workspace.visibilityThreads?.length, workspace.threadCount);
+  const visibility = workspaces.flatMap((workspace) => workspace.visibilityThreads!);
+  assert.equal(visibility.length, 205);
+  assert.equal(new Set(visibility.map((thread) => thread.id)).size, 205);
+  assert.deepEqual(
+    workspaces[0].visibilityThreads?.map((thread) => thread.id),
+    [...firstPage.map((thread) => thread.id), 'thread-202'],
+  );
+  assert.deepEqual(
+    visibility.find((thread) => thread.id === 'thread-0'),
+    {
+      id: 'thread-0',
+      status: 'active',
+      updatedAt: 100_000,
+      lastActivityAt: 95_000,
+      activeTurnId: 'active-0',
+    },
+  );
+  assert.deepEqual(
+    visibility.find((thread) => thread.id === 'thread-1'),
+    {
+      id: 'thread-1',
+      status: 'active',
+      updatedAt: 101_000,
+    },
+  );
+  assert.deepEqual(
+    visibility.find((thread) => thread.id === 'thread-202'),
+    {
+      id: 'thread-202',
+      status: 'idle',
+      updatedAt: 301_000,
+      lastActivityAt: 250_000,
+    },
+  );
+  for (const thread of visibility)
+    assert.ok(
+      Object.keys(thread).every((key) =>
+        ['id', 'status', 'updatedAt', 'lastActivityAt', 'activeTurnId'].includes(key),
+      ),
+    );
   assert.equal(requests(f.socket, 'thread/list').length, 2);
+});
+
+test('workspace scans merge live new and revived threads missing from later pages without restoring unrelated cached paths', async (t) => {
+  const cached = [
+    baseThread({ id: 'revived', cwd: '/revived/path', updatedAt: 100, recencyAt: 90 }),
+    baseThread({ id: 'old-cache', cwd: '/unrelated/cached/path', updatedAt: 99 }),
+  ];
+  const overlap = baseThread({ id: 'overlap', cwd: '/old/path', updatedAt: 200 });
+  const steady = baseThread({ id: 'steady', cwd: '/steady/path', updatedAt: 150 });
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      if (message.params.limit === 40) {
+        socket.reply(message, { data: cached, nextCursor: null });
+      } else if (!message.params.cursor) {
+        socket.reply(message, { data: [overlap, steady], nextCursor: 'page-2' });
+      } else {
+        socket.push({
+          method: 'thread/started',
+          params: {
+            thread: baseThread({
+              id: 'new-live',
+              cwd: '/new/path',
+              updatedAt: 400,
+              recencyAt: 400,
+            }),
+          },
+        });
+        socket.push({
+          method: 'thread/started',
+          params: { thread: baseThread({ id: 'overlap', cwd: '/moved/path', updatedAt: 500 }) },
+        });
+        socket.push({
+          method: 'turn/started',
+          params: { threadId: 'revived', turn: { id: 'revived-turn', items: [] } },
+        });
+        socket.reply(message, {
+          data: [overlap, baseThread({ id: 'steady', cwd: '/stale/path', updatedAt: 1 })],
+          nextCursor: null,
+        });
+      }
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  await f.adapter.listThreads();
+  const scanStartedAt = Date.now();
+  const workspaces = await f.adapter.listWorkspaces();
+  assert.deepEqual(workspaces.map((workspace) => workspace.cwd).sort(), [
+    '/moved/path',
+    '/new/path',
+    '/revived/path',
+    '/steady/path',
+  ]);
+  assert.equal(
+    workspaces.reduce((count, workspace) => count + workspace.threadCount, 0),
+    4,
+  );
+  assert.equal(
+    new Set(
+      workspaces.flatMap((workspace) => workspace.visibilityThreads!.map((thread) => thread.id)),
+    ).size,
+    4,
+  );
+  const revived = workspaces.find((workspace) => workspace.cwd === '/revived/path')!;
+  assert.equal(revived.activeCount, 1);
+  assert.equal(revived.visibilityThreads![0].activeTurnId, 'revived-turn');
+  assert.ok(revived.visibilityThreads![0].lastActivityAt! >= scanStartedAt);
+  assert.equal(workspaces.find((workspace) => workspace.cwd === '/moved/path')!.updatedAt, 500_000);
+  assert.equal(
+    workspaces.find((workspace) => workspace.cwd === '/new/path')!.visibilityThreads![0]
+      .lastActivityAt,
+    400_000,
+  );
+  assert.equal(requests(f.socket, 'thread/list').length, 3);
+});
+
+test('workspace scan removals exclude deleted and archived threads, retain closed threads and expire before later restoration', async (t) => {
+  const rows = ['deleted', 'archived', 'closed'].map((id) =>
+    baseThread({ id, cwd: `/${id}/path` }),
+  );
+  let restoring = false;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      if (message.params.limit === 40 || restoring) {
+        socket.reply(message, { data: restoring ? [rows[1]] : rows, nextCursor: null });
+      } else if (!message.params.cursor) {
+        socket.reply(message, { data: rows, nextCursor: 'page-2' });
+      } else {
+        for (const name of ['deleted', 'archived', 'closed']) {
+          socket.push({ method: `thread/${name}`, params: { threadId: name } });
+          // Late status notifications must not recreate a removed cache entry.
+          socket.push({
+            method: 'thread/status/changed',
+            params: { threadId: name, status: { type: 'active' } },
+          });
+        }
+        for (const id of ['transient', 'restarted']) {
+          socket.push({
+            method: 'thread/started',
+            params: { thread: baseThread({ id, cwd: `/${id}/old` }) },
+          });
+          socket.push({ method: 'thread/archived', params: { threadId: id } });
+        }
+        socket.push({
+          method: 'thread/started',
+          params: { thread: baseThread({ id: 'restarted', cwd: '/restarted/new' }) },
+        });
+        socket.reply(message, { data: rows, nextCursor: null });
+      }
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  await f.adapter.listThreads();
+  const workspaces = await f.adapter.listWorkspaces();
+  assert.deepEqual(workspaces.map((workspace) => workspace.cwd).sort(), [
+    '/closed/path',
+    '/restarted/new',
+  ]);
+  assert.equal(workspaces.find((workspace) => workspace.cwd === '/closed/path')!.activeCount, 1);
+  restoring = true;
+  f.socket.push({ method: 'thread/unarchived', params: { threadId: 'archived' } });
+  const restored = await f.adapter.listWorkspaces();
+  assert.deepEqual(
+    restored.map((workspace) => workspace.cwd),
+    ['/archived/path'],
+  );
+  assert.equal(restored[0].activeCount, 0);
 });
 
 test('workspace scans reject cursor cycles without partial results and can be retried', async (t) => {
@@ -514,6 +1016,8 @@ test('workspace scans reject cursor cycles without partial results and can be re
   const f = fixture(t, {
     handler(message, socket) {
       if (message.method !== 'thread/list') return false;
+      if (cyclic && !message.params.cursor)
+        socket.push({ method: 'thread/archived', params: { threadId: 'thread-1' } });
       socket.reply(message, {
         data: [baseThread()],
         nextCursor: cyclic ? 'repeated-cursor' : null,
@@ -526,9 +1030,57 @@ test('workspace scans reject cursor cycles without partial results and can be re
   assert.equal(requests(f.socket, 'thread/list').length, 2);
   cyclic = false;
   assert.deepEqual(await f.adapter.listWorkspaces(), [
-    { cwd: '/project', threadCount: 1, activeCount: 0, updatedAt: 1_800_000_000_000 },
+    {
+      cwd: '/project',
+      threadCount: 1,
+      activeCount: 0,
+      updatedAt: 1_800_000_000_000,
+      visibilityThreads: [{ id: 'thread-1', status: 'idle', updatedAt: 1_800_000_000_000 }],
+    },
   ]);
   assert.equal(requests(f.socket, 'thread/list').at(-1)?.params.cursor, undefined);
+});
+
+test('workspace directory metadata uses the target RPC with literal paths and validates its response', async (t) => {
+  let metadata: unknown = { isDirectory: true, isFile: false, isSymlink: false };
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'fs/getMetadata') return false;
+      socket.reply(message, metadata);
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const path = '/remote/path $(literal);`literal`/link/../repo';
+  assert.equal(await f.adapter.workspaceDirectory(path), true);
+  assert.deepEqual(requests(f.socket, 'fs/getMetadata')[0].params, { path });
+  metadata = { isDirectory: false, isFile: true };
+  assert.equal(await f.adapter.workspaceDirectory(path), false);
+  for (const invalid of [null, {}, { isDirectory: 'true' }]) {
+    metadata = invalid;
+    await assert.rejects(f.adapter.workspaceDirectory(path), {
+      code: 'INVALID_WORKSPACE_METADATA',
+    });
+  }
+  assert.equal(requests(f.socket, 'thread/start').length, 0);
+});
+
+test('unsupported or failed workspace metadata RPCs fail without probing through shell commands', async (t) => {
+  let code = -32601;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'fs/getMetadata') return false;
+      socket.push({ id: message.id, error: { code, message: 'metadata unavailable' } });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  await assert.rejects(f.adapter.workspaceDirectory('/remote/repo'), { code: 'CODEX_-32601' });
+  code = -32603;
+  await assert.rejects(f.adapter.workspaceDirectory('/remote/missing'), { code: 'CODEX_-32603' });
+  assert.equal(requests(f.socket, 'fs/getMetadata').length, 2);
+  assert.equal(requests(f.socket, 'command/exec').length, 0);
+  assert.equal(requests(f.socket, 'thread/start').length, 0);
 });
 
 test('passive subscription preserves backend settings and pages chronological items with original image paths', async (t) => {
@@ -1090,6 +1642,157 @@ test('unrelated turn-list errors and incomplete full reads never become empty su
   assert.equal(requests(f.socket, 'thread/read').filter((m) => m.params.includeTurns).length, 0);
   exact = true;
   await assert.rejects(f.adapter.snapshot('thread-1'), { code: 'INCOMPLETE_HISTORY' });
+});
+
+test('simultaneous snapshots share backend reads only while the same generation and revision is pending', async (t) => {
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  let hold = true;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (hold && message.method === 'thread/items/list') {
+        held.push({ message, socket });
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  const first = f.adapter.snapshot('thread-1');
+  const second = f.adapter.snapshot('thread-1');
+  const third = f.adapter.snapshot('thread-1');
+  await delay(0);
+  assert.equal(held.length, 1);
+  assert.equal(requests(f.socket, 'thread/read').length, 1);
+  assert.equal(requests(f.socket, 'thread/turns/list').length, 1);
+  held[0].socket.reply(held[0].message, { data: [], nextCursor: null });
+  const results = await Promise.all([first, second, third]);
+  assert.deepEqual(results[0], results[1]);
+  assert.deepEqual(results[0], results[2]);
+  hold = false;
+  await f.adapter.snapshot('thread-1');
+  assert.equal(requests(f.socket, 'thread/items/list').length, 2, 'completed reads are not cached');
+});
+
+test('snapshot coalescing separates threads, cursors and metadata or approval events', async (t) => {
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method === 'thread/read') {
+        socket.reply(message, { thread: baseThread({ id: message.params.threadId }) });
+        return true;
+      }
+      if (message.method === 'thread/items/list') {
+        held.push({ message, socket });
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  const reads = [
+    f.adapter.snapshot('thread-1'),
+    f.adapter.snapshot('thread-2'),
+    f.adapter.snapshot('thread-1', 'older'),
+  ];
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'thread-1', tokenUsage: { total: { totalTokens: 25 } } },
+  });
+  reads.push(f.adapter.snapshot('thread-1'));
+  f.socket.push({
+    id: 'approval',
+    method: 'item/commandExecution/requestApproval',
+    params: { threadId: 'thread-1', command: 'echo hello' },
+  });
+  reads.push(f.adapter.snapshot('thread-1'));
+  await delay(0);
+  assert.equal(held.length, 5, 'new events must not reuse the earlier in-flight result');
+  for (const entry of held) entry.socket.reply(entry.message, { data: [], nextCursor: null });
+  const results = await Promise.all(reads);
+  assert.equal(results[1].thread.id, 'thread-2');
+  assert.ok(results[4].pendingRequests.some((request) => request.kind === 'command'));
+});
+
+test('a disconnected shared snapshot rejects all waiters and a fresh generation reads again', async (t) => {
+  let held = false;
+  const f = fixture(t, {
+    handler(message) {
+      if (held && message.method === 'thread/items/list') return true;
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  held = true;
+  const first = assert.rejects(f.adapter.snapshot('thread-1'), { code: 'DISCONNECTED' });
+  const second = assert.rejects(f.adapter.snapshot('thread-1'), { code: 'DISCONNECTED' });
+  await delay(0);
+  assert.equal(requests(f.socket, 'thread/items/list').length, 1);
+  f.socket.terminate();
+  held = false;
+  await f.adapter.connect();
+  const fresh = await f.adapter.snapshot('thread-1');
+  await Promise.all([first, second]);
+  assert.equal(fresh.items[1].text, 'answer');
+  assert.equal(requests(f.socket, 'thread/items/list').length, 1);
+});
+
+test('context and old-live history lookups start together without delaying either dependent scan', async (t) => {
+  const old = { id: 'old-tool', type: 'commandExecution', command: 'pwd', status: 'completed' };
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  let simultaneous = false;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      if (!message.params.cursor) {
+        socket.reply(message, {
+          data: [
+            {
+              turnId: 'long-turn',
+              item: { id: 'final', type: 'agentMessage', text: 'final answer' },
+            },
+          ],
+          nextCursor: 'older',
+        });
+      } else {
+        held.push({ message, socket });
+        if (held.length === 2) {
+          simultaneous = true;
+          for (const entry of held)
+            entry.socket.reply(entry.message, {
+              data: [
+                { turnId: 'long-turn', item: old },
+                {
+                  turnId: 'long-turn',
+                  item: {
+                    id: 'prompt',
+                    type: 'userMessage',
+                    content: [{ type: 'text', text: 'question' }],
+                  },
+                },
+              ],
+              nextCursor: null,
+            });
+        }
+      }
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  f.socket.push({
+    method: 'item/completed',
+    params: { threadId: 'thread-1', turnId: 'long-turn', item: old },
+  });
+  const snapshot = await f.adapter.snapshot('thread-1');
+  assert.ok(simultaneous);
+  assert.deepEqual(
+    snapshot.items.map((item) => item.id),
+    ['final'],
+  );
+  assert.equal(
+    snapshot.contextUser?.id,
+    'prompt',
+    'context must not be lost to an avoidable first-scan timeout',
+  );
 });
 
 test('paginated context finds the nearest steering message and caches only exact item anchors', async (t) => {
@@ -1771,6 +2474,173 @@ test('permission grants are exact and turn scoped; user answers use nested proto
   });
 });
 
+test('MCP tool-access confirmations reply with action and content without persisting authorization', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  for (const decision of ['accept', 'decline', 'cancel'] as const) {
+    const wireId = `mcp-${decision}`;
+    f.socket.push({
+      id: wireId,
+      method: 'mcpServer/elicitation/request',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-1',
+        serverName: 'cua_repl',
+        mode: 'form',
+        message: 'Allow access to Notes?',
+        requestedSchema: { type: 'object', properties: {} },
+        _meta: {
+          codex_approval_kind: 'mcp_tool_call',
+          connector_id: 'computer-use',
+          connector_name: 'Example Tools',
+          tool_name: 'read_notes',
+          tool_params_display: [{ display_name: 'App', value: 'Notes' }],
+          persist: ['session', 'always'],
+          callId: 'private-call',
+          'x-codex-turn-metadata': { workspace: '/private-workspace' },
+        },
+      },
+    });
+    const request = pending(f.events).at(-1)!.request;
+    assert.equal(request.kind, 'elicitation');
+    assert.deepEqual(request.decisions, ['accept', 'decline', 'cancel']);
+    assert.match(request.detail, /Allow access to Notes/);
+    assert.match(request.detail, /App：Notes/);
+    assert.doesNotMatch(JSON.stringify(request), /private-|always|session/);
+    assert.equal(
+      f.socket.sent.some((m) => m.id === wireId),
+      false,
+    );
+    const first = f.adapter.respond(request.id, { decision });
+    await assert.rejects(f.adapter.respond(request.id, { decision }), { code: 'REQUEST_EXPIRED' });
+    assert.deepEqual(await first, { sent: true });
+    assert.deepEqual(
+      f.socket.sent.filter((m) => m.id === wireId),
+      [
+        {
+          id: wireId,
+          result: { action: decision, content: decision === 'accept' ? {} : null, _meta: null },
+        },
+      ],
+    );
+  }
+});
+
+test('MCP confirmations reject unknown decisions and injected form answers without sending', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  f.socket.push({
+    id: 'mcp-invalid-answer',
+    method: 'mcpServer/elicitation/request',
+    params: {
+      threadId: 'thread-1',
+      serverName: 'cua_repl',
+      mode: 'form',
+      message: 'Allow once?',
+      requestedSchema: { type: 'object', properties: {} },
+      _meta: { codex_approval_kind: 'mcp_tool_call', connector_id: 'computer-use' },
+    },
+  });
+  const id = pending(f.events).at(-1)!.request.id;
+  await assert.rejects(f.adapter.respond(id, { decision: 'acceptForSession' as any }), {
+    code: 'INVALID_DECISION',
+  });
+  await assert.rejects(f.adapter.respond(id, {}), { code: 'INVALID_DECISION' });
+  for (const decision of ['accept', 'decline', 'cancel'] as const)
+    await assert.rejects(f.adapter.respond(id, { decision, answers: {} }), {
+      code: 'INVALID_ANSWER',
+    });
+  assert.equal(
+    f.socket.sent.some((m) => m.id === 'mcp-invalid-answer'),
+    false,
+  );
+  assert.equal(pending(f.events).at(-1)!.request.responding, undefined);
+  await f.adapter.respond(id, { decision: 'decline' });
+});
+
+test('unsupported MCP schemas and external authorization requests stay on desktop without responses', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  const variants = [
+    { mode: 'form', requestedSchema: { type: 'object', properties: { code: { type: 'string' } } } },
+    { mode: 'form', requestedSchema: { type: 'object', properties: {}, minProperties: 1 } },
+    { mode: 'url', url: 'https://private-auth.example/login?token=private-token' },
+    { mode: 'openai/form', requestedSchema: { type: 'object', properties: {} } },
+    { serverName: 'codex_apps' },
+    { _meta: { connector_id: 'computer-use' } },
+    {
+      _meta: {
+        codex_approval_kind: 'mcp_tool_call',
+        connector_id: 'computer-use',
+        approveDisabled: true,
+      },
+    },
+    {
+      _meta: {
+        codex_approval_kind: 'mcp_tool_call',
+        connector_id: 'computer-use',
+        executionBound: true,
+      },
+    },
+  ];
+  for (const [index, variant] of variants.entries()) {
+    const wireId = `mcp-unsupported-${index}`;
+    f.socket.push({
+      id: wireId,
+      method: 'mcpServer/elicitation/request',
+      params: {
+        threadId: 'thread-1',
+        serverName: 'cua_repl',
+        mode: 'form',
+        message: 'Confirm',
+        requestedSchema: { type: 'object', properties: {} },
+        _meta: { codex_approval_kind: 'mcp_tool_call', connector_id: 'computer-use' },
+        ...variant,
+      },
+    });
+    const request = pending(f.events).at(-1)!.request;
+    assert.equal(request.kind, 'unsupported');
+    assert.deepEqual(request.decisions, []);
+    assert.match(request.detail, /手机尚不支持/);
+    assert.doesNotMatch(JSON.stringify(request), /private-/);
+    await assert.rejects(f.adapter.respond(request.id, { decision: 'accept' }), {
+      code: 'UNSUPPORTED_REQUEST',
+    });
+    assert.equal(
+      f.socket.sent.some((m) => m.id === wireId),
+      false,
+    );
+  }
+});
+
+test('MCP responses with unknown transport outcome are not replayed after disconnect', async (t) => {
+  const f = fixture(t, { timeout: 25, reconnect: 5 });
+  await f.adapter.connect();
+  f.socket.push({
+    id: 'mcp-unconfirmed',
+    method: 'mcpServer/elicitation/request',
+    params: {
+      threadId: 'thread-1',
+      serverName: 'cua_repl',
+      mode: 'form',
+      message: 'Allow once?',
+      requestedSchema: { type: 'object', properties: {} },
+      _meta: { codex_approval_kind: 'mcp_tool_call', connector_id: 'computer-use' },
+    },
+  });
+  const id = pending(f.events).at(-1)!.request.id;
+  f.socket.holdWrites = true;
+  await assert.rejects(f.adapter.respond(id, { decision: 'accept' }), { code: 'OUTCOME_UNKNOWN' });
+  await assert.rejects(f.adapter.respond(id, { decision: 'accept' }), { code: 'REQUEST_EXPIRED' });
+  f.socket.terminate();
+  for (let i = 0; i < 30 && f.sockets.length < 2; i++) await delay(5);
+  await assert.rejects(f.adapter.respond(id, { decision: 'accept' }), { code: 'REQUEST_EXPIRED' });
+  assert.equal(
+    f.sockets.flatMap((socket) => socket.sent).filter((m) => m.id === 'mcp-unconfirmed').length,
+    1,
+  );
+});
+
 test('disconnect invalidates old approval IDs; reconnect resumes subscriptions and accepts replayed requests', async (t) => {
   const f = fixture(t, { replayRequest: true, reconnect: 5 });
   await f.adapter.connect();
@@ -1798,6 +2668,622 @@ test('missing approval replay is shown as a limitation, not an empty successful 
   const snapshot = await f.adapter.subscribe('thread-1');
   assert.match(snapshot.warning!, /尚未.*转发请求/);
   assert.deepEqual(snapshot.pendingRequests, []);
+});
+
+const deniedReview = (reviewId = 'review-1') => ({
+  threadId: 'thread-1',
+  turnId: 'turn-1',
+  reviewId,
+  targetItemId: 'command-1',
+  startedAtMs: 1000,
+  completedAtMs: 1100,
+  decisionSource: 'agent',
+  review: {
+    status: 'denied',
+    riskLevel: 'medium',
+    userAuthorization: 'low',
+    rationale: 'Needs user approval',
+  },
+  action: {
+    type: 'command',
+    source: 'unifiedExec',
+    command: 'echo requested-action',
+    cwd: '/project',
+  },
+});
+
+const permissionSettings = (id = ':read-only') => ({
+  approvalPolicy: 'on-request',
+  approvalsReviewer: 'auto_review',
+  sandboxPolicy:
+    id === ':read-only'
+      ? { type: 'readOnly', networkAccess: false }
+      : { type: 'workspaceWrite', networkAccess: false, writableRoots: ['/project'] },
+  activePermissionProfile: { id, extends: null },
+});
+function permissionCatalog(message: Message, socket: FakeSocket): boolean {
+  if (message.method === 'configRequirements/read') {
+    socket.reply(message, { requirements: null });
+    return true;
+  }
+  if (message.method === 'permissionProfile/list') {
+    assert.equal(message.params.cwd, '/project');
+    socket.reply(message, {
+      data: [
+        { id: ':read-only', allowed: true },
+        { id: ':workspace', allowed: true },
+        { id: ':danger-full-access', allowed: false },
+      ],
+      nextCursor: null,
+    });
+    return true;
+  }
+  return false;
+}
+
+test('thread metadata uses backend counters and effective permissions, survives snapshot races, and clears on reconnect', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  assert.deepEqual((await f.adapter.subscribe('thread-1')).metadata, {});
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      tokenUsage: {
+        total: { totalTokens: 500000 },
+        last: { totalTokens: 30000, inputTokens: 29000 },
+        modelContextWindow: 100000,
+      },
+    },
+  });
+  f.socket.push({
+    method: 'thread/settings/updated',
+    params: { threadId: 'thread-1', threadSettings: permissionSettings() },
+  });
+  const metadata = (await f.adapter.snapshot('thread-1')).metadata!;
+  assert.equal(metadata.tokenUsage!.contextUsedTokens, 30000);
+  assert.equal(metadata.tokenUsage!.contextRemainingTokens, 70000);
+  assert.equal(metadata.tokenUsage!.total!.totalTokens, 500000);
+  assert.equal(metadata.permissions!.approvalPolicy, 'on-request');
+  assert.equal(metadata.permissions!.sandboxMode, 'read-only');
+  assert.equal(metadata.permissions!.permissionProfile!.id, ':read-only');
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: {
+      threadId: 'thread-2',
+      turnId: 'turn-other',
+      tokenUsage: { last: { totalTokens: 1 }, modelContextWindow: 50 },
+    },
+  });
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).metadata, metadata);
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'thread-1', tokenUsage: { last: { totalTokens: -1 } } },
+  });
+  assert.equal((await f.adapter.snapshot('thread-1')).metadata!.tokenUsage, undefined);
+  assert.equal(
+    (await f.adapter.snapshot('thread-1')).metadata!.permissions!.sandboxMode,
+    'read-only',
+  );
+  f.socket.terminate();
+  assert.ok(
+    f.events.some(
+      (e) =>
+        e.type === 'thread.metadata.updated' &&
+        e.threadId === 'thread-1' &&
+        Object.keys(e.metadata).length === 0,
+    ),
+  );
+  await f.adapter.connect();
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).metadata, {});
+});
+
+test('a late passive resume cannot overwrite a newer effective permission notification', async (t) => {
+  let held: Message | undefined;
+  const f = fixture(t, {
+    handler(message) {
+      if (message.method === 'thread/resume') {
+        held = message;
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  const subscribed = f.adapter.subscribe('thread-1');
+  await delay(0);
+  f.socket.push({
+    method: 'thread/settings/updated',
+    params: { threadId: 'thread-1', threadSettings: permissionSettings(':workspace') },
+  });
+  f.socket.reply(held!, { thread: f.state.thread, ...permissionSettings(':read-only') });
+  assert.equal((await subscribed).metadata!.permissions!.permissionProfile!.id, ':workspace');
+});
+
+test('permission switching uses only an allowed profile and waits for authoritative confirmation', async (t) => {
+  let held: Message | undefined;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (permissionCatalog(message, socket)) return true;
+      if (message.method === 'thread/settings/update') {
+        held = message;
+        socket.reply(message, {});
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  const options = await f.adapter.permissionOptions('thread-1');
+  assert.equal(options.status, 'ready');
+  assert.deepEqual(
+    options.profiles.map((p) => p.id),
+    [':read-only', ':workspace'],
+  );
+  let resolved = false;
+  const changed = f.adapter.updatePermissions('thread-1', ':workspace').then((value) => {
+    resolved = true;
+    return value;
+  });
+  await delay(0);
+  assert.deepEqual(held!.params, { threadId: 'thread-1', permissions: ':workspace' });
+  assert.equal(resolved, false);
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'PERMISSIONS_PENDING',
+  });
+  await assert.rejects(f.adapter.send({ threadId: 'thread-1', text: 'must wait' }), {
+    code: 'PERMISSIONS_PENDING',
+  });
+  f.socket.push({
+    method: 'thread/settings/updated',
+    params: { threadId: 'other-thread', threadSettings: permissionSettings(':workspace') },
+  });
+  await delay(0);
+  assert.equal(resolved, false);
+  f.socket.push({
+    method: 'thread/settings/updated',
+    params: { threadId: 'thread-1', threadSettings: permissionSettings(':workspace') },
+  });
+  assert.equal((await changed).metadata.permissions!.permissionProfile!.id, ':workspace');
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 1);
+  assert.equal(requests(f.socket, 'turn/start').length, 0);
+  assert.equal(
+    requests(f.socket, 'thread/resume').every(
+      (m) => m.params.approvalPolicy === undefined && m.params.permissions === undefined,
+    ),
+    true,
+  );
+});
+
+test('permission changes reject active sessions, disallowed profiles, revoked authorization and unavailable requirements before mutation', async (t) => {
+  const f = fixture(t, { active: true, handler: permissionCatalog });
+  await f.adapter.connect();
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'TURN_ACTIVE',
+  });
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':danger-full-access'), {
+    code: 'PERMISSION_PROFILE_NOT_ALLOWED',
+  });
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 0);
+  const idle = fixture(t, { handler: permissionCatalog });
+  await idle.adapter.connect();
+  await assert.rejects(
+    idle.adapter.updatePermissions('thread-1', ':workspace', () => {
+      throw Object.assign(new Error('revoked'), { code: 'UNAUTHORIZED' });
+    }),
+    { code: 'UNAUTHORIZED' },
+  );
+  assert.equal(requests(idle.socket, 'thread/settings/update').length, 0);
+  const unavailable = fixture(t, {
+    handler(message, socket) {
+      if (message.method === 'configRequirements/read') {
+        socket.reply(message, {});
+        return true;
+      }
+      return permissionCatalog(message, socket);
+    },
+  });
+  await unavailable.adapter.connect();
+  await assert.rejects(unavailable.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'PERMISSIONS_UNAVAILABLE',
+  });
+  assert.equal(requests(unavailable.socket, 'thread/settings/update').length, 0);
+});
+
+test('unknown permission outcomes are not replayed and a late matching notification releases the lock', async (t) => {
+  const f = fixture(t, {
+    timeout: 20,
+    handler(message, socket) {
+      if (message.method === 'thread/settings/update') {
+        socket.reply(message, {});
+        return true;
+      }
+      return permissionCatalog(message, socket);
+    },
+  });
+  await f.adapter.connect();
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'OUTCOME_UNKNOWN',
+  });
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'PERMISSIONS_PENDING',
+  });
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 1);
+  f.socket.push({
+    method: 'thread/settings/updated',
+    params: { threadId: 'thread-1', threadSettings: permissionSettings(':workspace') },
+  });
+  await assert.rejects(f.adapter.updatePermissions('thread-1', 'not-allowed'), {
+    code: 'PERMISSION_PROFILE_NOT_ALLOWED',
+  });
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 1);
+});
+
+test('fresh in-progress turn evidence blocks permission changes even if an older idle overlay remains', async (t) => {
+  let freshActive = false;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (permissionCatalog(message, socket)) return true;
+      if (message.method === 'thread/turns/list' && freshActive) {
+        socket.reply(message, {
+          data: [{ id: 'new-turn', status: 'inProgress', items: [] }],
+          nextCursor: null,
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  await f.adapter.subscribe('thread-1');
+  f.socket.push({
+    method: 'turn/completed',
+    params: { threadId: 'thread-1', turn: { id: 'previous-turn', status: 'completed', items: [] } },
+  });
+  freshActive = true;
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'TURN_ACTIVE',
+  });
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 0);
+});
+
+test('read-only threads and unsupported permission update methods never fall back to policy overrides', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (permissionCatalog(message, socket)) return true;
+      if (message.method === 'thread/resume') {
+        socket.push({
+          id: message.id,
+          error: { code: -32600, message: 'thread thread-1 already has an active writer' },
+        });
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'THREAD_READ_ONLY',
+  });
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 0);
+  const unsupported = fixture(t, {
+    handler(message, socket) {
+      if (permissionCatalog(message, socket)) return true;
+      if (message.method === 'thread/settings/update') {
+        socket.push({ id: message.id, error: { code: -32601, message: 'not supported' } });
+        return true;
+      }
+      return false;
+    },
+  });
+  await unsupported.adapter.connect();
+  await assert.rejects(unsupported.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'PERMISSIONS_UNAVAILABLE',
+  });
+  assert.equal((await unsupported.adapter.permissionOptions('thread-1')).status, 'unavailable');
+  assert.equal(
+    requests(unsupported.socket, 'thread/resume').every((m) =>
+      Object.keys(m.params).every((k) =>
+        ['threadId', 'excludeTurns', 'initialTurnsPage'].includes(k),
+      ),
+    ),
+    true,
+  );
+  assert.equal(requests(unsupported.socket, 'turn/start').length, 0);
+});
+
+test('a matching settings notification before an RPC timeout does not leave a permanent permission lock', async (t) => {
+  const f = fixture(t, {
+    timeout: 20,
+    handler(message, socket) {
+      if (message.method === 'thread/settings/update') {
+        socket.push({
+          method: 'thread/settings/updated',
+          params: { threadId: 'thread-1', threadSettings: permissionSettings(':workspace') },
+        });
+        return true;
+      }
+      return permissionCatalog(message, socket);
+    },
+  });
+  await f.adapter.connect();
+  await assert.rejects(f.adapter.updatePermissions('thread-1', ':workspace'), {
+    code: 'OUTCOME_UNKNOWN',
+  });
+  assert.equal(
+    (await f.adapter.snapshot('thread-1')).metadata!.permissions!.permissionProfile!.id,
+    ':workspace',
+  );
+  await assert.rejects(f.adapter.updatePermissions('thread-1', 'not-allowed'), {
+    code: 'PERMISSION_PROFILE_NOT_ALLOWED',
+  });
+  assert.equal(requests(f.socket, 'thread/settings/update').length, 1);
+});
+
+test('guardian denials become explicit retry approvals, lock across clients and send only the recorded event once', async (t) => {
+  let held: Message | undefined;
+  const f = fixture(t, {
+    active: true,
+    handler(message) {
+      if (message.method === 'thread/approveGuardianDeniedAction') {
+        held = message;
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  await f.adapter.subscribe('thread-1');
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  const request = pending(f.events).at(-1)!.request;
+  assert.equal(request.kind, 'guardian');
+  assert.deepEqual(request.decisions, ['accept', 'decline']);
+  assert.match(request.detail, /echo requested-action/);
+  assert.match(request.detail, /Needs user approval/);
+  assert.equal(requests(f.socket, 'thread/approveGuardianDeniedAction').length, 0);
+  assert.equal((await f.adapter.snapshot('thread-1')).pendingRequests[0]!.id, request.id);
+  const first = f.adapter.respond(request.id, { decision: 'accept' });
+  await assert.rejects(f.adapter.respond(request.id, { decision: 'accept' }), {
+    code: 'REQUEST_EXPIRED',
+  });
+  assert.equal((await f.adapter.snapshot('thread-1')).pendingRequests[0]!.responding, true);
+  assert.ok(held);
+  assert.deepEqual(held.params, {
+    threadId: 'thread-1',
+    event: {
+      id: 'review-1',
+      target_item_id: 'command-1',
+      turn_id: 'turn-1',
+      status: 'denied',
+      risk_level: 'medium',
+      user_authorization: 'low',
+      rationale: 'Needs user approval',
+      decision_source: 'agent',
+      action: {
+        type: 'command',
+        source: 'unified_exec',
+        command: 'echo requested-action',
+        cwd: '/project',
+      },
+    },
+  });
+  f.socket.reply(held, {});
+  assert.deepEqual(await first, { approved: true });
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).pendingRequests, []);
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).pendingRequests, []);
+  assert.equal(requests(f.socket, 'thread/approveGuardianDeniedAction').length, 1);
+  assert.equal(requests(f.socket, 'turn/start').length, 0);
+  assert.equal(requests(f.socket, 'turn/steer').length, 0);
+});
+
+test('guardian dismissal, invalid IDs, resolved reviews and socket generations never become retry mutations', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  await f.adapter.subscribe('thread-1');
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  const id = pending(f.events).at(-1)!.request.id;
+  assert.deepEqual(await f.adapter.respond(id, { decision: 'decline' }), { dismissed: true });
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).pendingRequests, []);
+  await assert.rejects(f.adapter.respond('client-invented-review', { decision: 'accept' }), {
+    code: 'REQUEST_EXPIRED',
+  });
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview('second') });
+  const second = pending(f.events).at(-1)!.request.id;
+  f.socket.push({
+    method: 'item/autoApprovalReview/completed',
+    params: { ...deniedReview('second'), review: { ...deniedReview().review, status: 'approved' } },
+  });
+  await assert.rejects(f.adapter.respond(second, { decision: 'accept' }), {
+    code: 'REQUEST_EXPIRED',
+  });
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview('third') });
+  const third = pending(f.events).at(-1)!.request.id;
+  f.socket.terminate();
+  await assert.rejects(f.adapter.respond(third, { decision: 'accept' }), {
+    code: 'REQUEST_EXPIRED',
+  });
+  await f.adapter.connect();
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).pendingRequests, []);
+  assert.equal(
+    f.sockets.flatMap((s) => requests(s, 'thread/approveGuardianDeniedAction')).length,
+    0,
+  );
+});
+
+test('guardian unknown outcomes remain locked and unsupported backends remove the approval choice', async (t) => {
+  const f = fixture(t, { timeout: 20 });
+  await f.adapter.connect();
+  await f.adapter.subscribe('thread-1');
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  const id = pending(f.events).at(-1)!.request.id;
+  await assert.rejects(f.adapter.respond(id, { decision: 'accept' }), { code: 'OUTCOME_UNKNOWN' });
+  assert.equal((await f.adapter.snapshot('thread-1')).pendingRequests[0]!.responding, true);
+  await assert.rejects(f.adapter.respond(id, { decision: 'accept' }), { code: 'REQUEST_EXPIRED' });
+  assert.equal(requests(f.socket, 'thread/approveGuardianDeniedAction').length, 1);
+
+  const unsupported = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/approveGuardianDeniedAction') return false;
+      socket.push({ id: message.id, error: { code: -32601, message: 'method not found' } });
+      return true;
+    },
+  });
+  await unsupported.adapter.connect();
+  unsupported.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  const request = pending(unsupported.events).at(-1)!.request;
+  await assert.rejects(unsupported.adapter.respond(request.id, { decision: 'accept' }), {
+    code: 'UNSUPPORTED_REQUEST',
+  });
+  assert.deepEqual(pending(unsupported.events).at(-1)!.request.decisions, ['decline']);
+  assert.equal(pending(unsupported.events).at(-1)!.request.responding, undefined);
+  unsupported.socket.push({
+    method: 'item/autoApprovalReview/completed',
+    params: deniedReview('next'),
+  });
+  assert.deepEqual(pending(unsupported.events).at(-1)!.request.decisions, ['decline']);
+});
+
+test('guardian approval obeys read-only ownership and denies unknown action shapes', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/resume') return false;
+      socket.push({
+        id: message.id,
+        error: { code: -32600, message: 'thread thread-1 already has an active writer' },
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  f.socket.push({ method: 'item/autoApprovalReview/completed', params: deniedReview() });
+  const id = pending(f.events).at(-1)!.request.id;
+  assert.equal((await f.adapter.subscribe('thread-1')).readOnly, true);
+  await assert.rejects(f.adapter.respond(id, { decision: 'accept' }), { code: 'THREAD_READ_ONLY' });
+  assert.deepEqual((await f.adapter.snapshot('thread-1')).pendingRequests, []);
+  assert.equal(requests(f.socket, 'thread/approveGuardianDeniedAction').length, 0);
+
+  const other = fixture(t);
+  await other.adapter.connect();
+  other.socket.push({
+    method: 'item/autoApprovalReview/completed',
+    params: { ...deniedReview(), action: { type: 'futureAction' } },
+  });
+  const malformed = pending(other.events).at(-1)!.request;
+  assert.deepEqual(malformed.decisions, ['decline']);
+  await assert.rejects(other.adapter.respond(malformed.id, { decision: 'accept' }), {
+    code: 'INVALID_DECISION',
+  });
+});
+
+test('rate-limit reads deduplicate, cache, refresh complete snapshots on sparse updates and omit account identity', async (t) => {
+  let used = 75;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'account/rateLimits/read') return false;
+      assert.deepEqual(message.params, { excludeResetCreditDetails: false });
+      socket.reply(message, {
+        accountId: 'private-account',
+        rateLimitResetCredits: {
+          availableCount: used === 75 ? 2 : 1,
+          credits: [
+            {
+              id: 'private-reset-id',
+              status: 'available',
+              resetType: 'codexRateLimits',
+              expiresAt: 1793300272,
+            },
+          ],
+        },
+        rateLimits: {},
+        rateLimitsByLimitId: {
+          codex: {
+            primary: { usedPercent: used, windowDurationMins: 10080, resetsAt: 1793082993 },
+            credits: { balance: 'secret' },
+          },
+          model: {
+            normalModelSlug: 'gpt-model',
+            secondary: { usedPercent: 10, windowDurationMins: 10080 },
+          },
+        },
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const [first, second] = await Promise.all([f.adapter.rateLimits(), f.adapter.rateLimits()]);
+  assert.deepEqual(first, second);
+  assert.equal(first.buckets[0]!.weekly!.remainingPercent, 25);
+  assert.equal(first.buckets[1]!.model, 'gpt-model');
+  assert.deepEqual(first.resetCredits, {
+    availableCount: 2,
+    expirations: [{ count: 1, expiresAt: 1793300272000 }],
+  });
+  assert.equal(requests(f.socket, 'account/rateLimits/read').length, 1);
+  assert.deepEqual(await f.adapter.rateLimits(), first);
+  assert.equal(JSON.stringify(first).includes('private-account'), false);
+  assert.equal(JSON.stringify(first).includes('secret'), false);
+  assert.equal(JSON.stringify(first).includes('private-reset-id'), false);
+  used = 80;
+  f.socket.push({
+    method: 'account/rateLimits/updated',
+    params: { rateLimits: { limitId: 'codex', primary: null, secondary: null } },
+  });
+  const updated = await f.adapter.rateLimits();
+  assert.equal(updated.buckets[0]!.weekly!.remainingPercent, 20);
+  assert.equal(updated.buckets[1]!.weekly!.remainingPercent, 90);
+  assert.equal(updated.resetCredits?.availableCount, 1);
+  assert.equal(requests(f.socket, 'account/rateLimits/read').length, 2);
+  f.socket.terminate();
+  assert.deepEqual((await f.adapter.rateLimits()).buckets, []);
+  assert.equal((await f.adapter.rateLimits()).resetCredits, undefined);
+  assert.equal((f.events.at(-3) as any).rateLimits?.status, 'unavailable');
+});
+
+test('account changes during usage reads discard stale snapshots and failures do not retain a previous quota', async (t) => {
+  let held: Message | undefined;
+  let fail = false;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'account/rateLimits/read') return false;
+      if (fail)
+        socket.push({
+          id: message.id,
+          error: { code: -32601, message: 'includes-private-account' },
+        });
+      else held = message;
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const read = f.adapter.rateLimits();
+  await delay(0);
+  const stale = held!;
+  f.socket.push({ method: 'account/updated', params: { accountId: 'new-private-account' } });
+  f.socket.reply(stale, { rateLimits: { primary: { usedPercent: 1, windowDurationMins: 10080 } } });
+  await delay(0);
+  assert.notEqual(held, stale);
+  f.socket.reply(held!, {
+    rateLimits: { primary: { usedPercent: 60, windowDurationMins: 10080 } },
+  });
+  const current = await read;
+  assert.equal(current.buckets[0]!.weekly!.remainingPercent, 40);
+  assert.equal(
+    f.events.some(
+      (e) =>
+        e.type === 'rateLimits.updated' && e.rateLimits.buckets[0]?.weekly?.remainingPercent === 99,
+    ),
+    false,
+  );
+  fail = true;
+  f.socket.push({ method: 'account/rateLimits/updated', params: { rateLimits: {} } });
+  const unavailable = await f.adapter.rateLimits();
+  assert.equal(unavailable.status, 'unavailable');
+  assert.deepEqual(unavailable.buckets, []);
+  assert.equal(unavailable.updatedAt, undefined);
+  assert.equal(JSON.stringify(unavailable).includes('private-account'), false);
 });
 
 test('unknown plugins and auth requests are never automatically approved or leaked', async (t) => {
@@ -2045,6 +3531,10 @@ test('an older overlapping read retains a live overlay after a newer read confir
   await delay(0);
   assert.ok(held);
   caughtUp = true;
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'thread-1', tokenUsage: {} },
+  });
   assert.equal((await f.adapter.snapshot('thread-1')).items[0].text, 'answer NEW LIVE TEXT');
   held.socket.reply(held.message, {
     data: [{ turnId: 'turn-0', item: { id: 'assistant-0', type: 'agentMessage', text: 'answer' } }],
@@ -2107,8 +3597,13 @@ test('a later-started overlapping read cannot revert an earlier request that con
     },
   });
   hold = true;
-  const first = f.adapter.snapshot('thread-1'),
-    second = f.adapter.snapshot('thread-1');
+  const first = f.adapter.snapshot('thread-1');
+  // A fresh observation must get its own read rather than share the pending snapshot.
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'thread-1', tokenUsage: {} },
+  });
+  const second = f.adapter.snapshot('thread-1');
   await delay(0);
   assert.equal(held.length, 2);
   held[0].socket.reply(held[0].message, {
@@ -2188,8 +3683,12 @@ test('confirmation raises the protected item to fuller persisted content until o
     params: { threadId: 'thread-1', turnId: 'turn-0', itemId: 'assistant-0', delta: ' live' },
   });
   hold = true;
-  const first = f.adapter.snapshot('thread-1'),
-    second = f.adapter.snapshot('thread-1');
+  const first = f.adapter.snapshot('thread-1');
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'thread-1', tokenUsage: {} },
+  });
+  const second = f.adapter.snapshot('thread-1');
   await delay(0);
   held[0].socket.reply(held[0].message, {
     data: [

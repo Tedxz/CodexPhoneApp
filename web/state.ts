@@ -70,6 +70,7 @@ export function applyEvent(
     };
   }
   if (!('threadId' in event) || event.threadId !== snapshot.thread.id) return snapshot;
+  if (event.type === 'thread.metadata.updated') return { ...snapshot, metadata: event.metadata };
   if (event.type === 'item.updated')
     return { ...snapshot, items: mergeItems(snapshot.items, [event.item]) };
   if (event.type === 'item.delta') {
@@ -138,6 +139,7 @@ export class SnapshotTracker {
       // History pages can arrive after an explicit access retry. Only a fresh
       // subscription may change whether the current conversation is writable.
       ...(prepend && sameThread ? { readOnly: sameThread.readOnly } : {}),
+      ...(prepend && sameThread ? { metadata: sameThread.metadata } : {}),
       items,
     };
     if (!cursor) return result;

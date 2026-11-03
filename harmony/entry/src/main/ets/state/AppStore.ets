@@ -4,21 +4,29 @@ import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
-import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, Project, QuestionAnswer, SessionSettings, ThreadSnapshot, ThreadSummary, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
+import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, ThreadSummary, ThreadVisibilitySummary, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
 import { applyEvent, SnapshotTracker } from '../model/State';
-import { asyncAnswerText, questionsAnswered, unansweredQuestions } from '../model/AsyncQuestions';
-import { isWorkspaceWithin, parseWorkspacePins, workspacePinsKey, workspaceBottomKey, workspaceBottomTreesKey } from '../model/Workspaces';
+import { SnapshotCache } from '../model/SnapshotCache';
+import { asyncAnswerText, questionsAnswered, unansweredQuestions, QuestionDismissal, parseQuestionDismissals,
+  questionDismissalsKey, setQuestionDismissed, isQuestionDismissed } from '../model/AsyncQuestions';
+import { parseWorkspacePins, workspacePinsKey } from '../model/Workspaces';
+import { ThreadVisibilityOverride, parseThreadVisibility, setThreadVisibility, threadHiddenReason, threadVisibilityKey, visibleThreads,
+  workspaceHasVisibleThreads } from '../model/ThreadVisibility';
 import { GatewayApi, GatewayError } from '../transport/GatewayApi';
 import { NativeLiveClient, LiveHandlers, LiveReadError, LiveCommandError } from '../transport/NativeLiveClient';
 import { describeSync, SyncView } from '../model/Sync';
 import { diagnosticLog } from '../transport/Diagnostics';
 import { sanitizeDiagnosticReport } from '../model/Diagnostics';
+import { weeklyQuota, WeeklyQuotaView } from '../model/WeeklyQuota';
+import { resetCreditsView, ResetCreditsView } from '../model/ResetCredits';
+import { sessionUsage, UsageDetailSection } from '../model/SessionUsage';
 import { ServerProfile, SessionVault } from '../transport/SessionVault';
 import { parseConnectionInput, safeImagePath } from '../transport/Endpoint';
+import { NotificationDestination, SessionNotifications, takeNotificationDestination } from '../transport/SessionNotifications';
 
 interface ThreadCommand { threadId: string }
 interface SubscribeCommand extends ThreadCommand { retryWrite?: boolean }
-interface CreateCommand extends SessionSettings { projectId: string }
+interface CreateCommand extends SessionSettings { projectId?: string; cwd?: string }
 interface SendCommand extends SessionSettings {
   threadId: string;
   text: string;
@@ -33,6 +41,30 @@ interface AsyncAnswerSubmission {
   questionIds: string[];
   status: string;
   error?: string;
+}
+
+interface RequestSubmission {
+  threadKey: string;
+  requestId: string;
+  status: string;
+}
+
+interface PermissionSubmission {
+  threadKey: string;
+  status: string;
+}
+
+interface PermissionCommand { threadId: string; profileId: string }
+interface RenameCommand { threadId: string; name: string }
+interface RenameReply { thread: ThreadSummary }
+interface RenameSubmission { threadKey: string; name: string; status: string }
+interface ThreadNameUpdate { id: string; name: string; revision: number }
+
+export interface PendingAsyncQuestion {
+  itemId: string;
+  questionId: string;
+  question: string;
+  state: string;
 }
 
 @Observed
@@ -110,9 +142,19 @@ export class AppStore {
   private syncError: string = '';
   error: string = '';
   notice: string = '';
+  notificationsEnabled: boolean = true;
+  notificationsAuthorized: boolean = false;
+  notificationBusy: boolean = false;
+  notificationMessage: string = '';
+  private notifications: SessionNotifications = new SessionNotifications();
+  private notificationBaselines: Map<string, EventEnvelope[]> = new Map();
+  private notificationNavigation: number = 0;
+  private notificationLaunch: () => void = () => { void this.openNotification(); };
   busy: boolean = false;
   listBusy: boolean = false;
   loading: boolean = false;
+  previewOnly: boolean = false;
+  private draftLoading: boolean = false;
   olderBusy: boolean = false;
   sending: boolean = false;
   uploading: boolean = false;
@@ -122,10 +164,13 @@ export class AppStore {
   workspace: string | null = null;
   search: string = '';
   threads: ThreadSummary[] = [];
+  threadVisibility: ThreadVisibilityOverride[] = [];
+  questionDismissals: QuestionDismissal[] = [];
+  showHidden: boolean = false;
+  visibilityNow: number = Date.now();
   workspaces: WorkspaceSummary[] = [];
   workspacePins: string[] = [];
-  workspaceBottom: string[] = [];
-  workspaceBottomTrees: string[] = [];
+  private workspaceRevision: number = 0;
   expandedWorkspaces: string[] = [];
   workspacePages: WorkspaceThreads[] = [];
   nextThreads: string = '';
@@ -133,20 +178,46 @@ export class AppStore {
   draft: string = '';
   attachments: Attachment[] = [];
   models: ModelOption[] = [];
+  rateLimits: RateLimitsSnapshot | undefined = undefined;
+  rateLimitsLoading: boolean = false;
+  permissionOptions: PermissionOptions | undefined = undefined;
+  permissionOptionsLoading: boolean = false;
+  private permissionOptionsScope: string = '';
+  private permissionOptionsVersion: number = 0;
+  private permissionSubmissions: PermissionSubmission[] = [];
+  renameScope: string = '';
+  renameName: string = '';
+  renameError: string = '';
+  private renameSubmissions: RenameSubmission[] = [];
+  private threadNameRevision: number = 0;
+  private threadNameUpdates: ThreadNameUpdate[] = [];
+  private readonly permissionUnknownNotice: string = '上次权限变更结果尚未确认，请同步并核对当前权限后再决定是否重试。';
   settings: SessionSettings = {};
   devices: Device[] = [];
   newProject: string = '';
+  newWorkspaceMode: string = 'existing';
+  newCwd: string = '';
   newSettings: SessionSettings = {};
+  newProjectsLoading: boolean = false;
+  newProjectsError: string = '';
+  private newProjectsVersion: number = 0;
   imageVersion: number = 0;
   onTimelineChanged: () => void = () => {};
   private selectionVersion: number = 0;
   private snapshotVersion: number = 0;
+  private snapshotCache: SnapshotCache = new SnapshotCache();
+  private snapshotTask: Promise<void> | undefined = undefined;
+  private snapshotTaskKey: string = '';
+  private syncGeneration: number = 0;
   private overviewTimer: number = -1;
   private overviewTask: Promise<void> | undefined = undefined;
   private catalogVersion: number = 0;
   private formVersion: number = 0;
   private switchVersion: number = 0;
   private foregroundActive: boolean = true;
+  private quotaTimer: number = -1;
+  private quotaVersion: number = 0;
+  private visibilityTimer: number = -1;
 
   private context: common.UIAbilityContext | undefined = undefined;
   private drafts: preferences.Preferences | undefined = undefined;
@@ -164,11 +235,13 @@ export class AppStore {
   private searchTimer: number = -1;
   private workspaceTimer: number = -1;
   private draftTimer: number = -1;
+  private draftWriteTask: Promise<void> = Promise.resolve();
   private refreshTask: Promise<void> | undefined = undefined;
   private refreshAgain: boolean = false;
   private attachmentDrafts: Map<string, Attachment[]> = new Map();
   private commandNotices: Map<string, string> = new Map();
   private asyncAnswers: AsyncAnswerSubmission[] = [];
+  private requestSubmissions: RequestSubmission[] = [];
   private readonly asyncAnswerNotice: string = '上次回答的结果尚未确认，请同步并核对会话后再决定是否重试。';
   private imageCache: Map<string, string> = new Map();
   private imagePending: Set<string> = new Set();
@@ -176,15 +249,482 @@ export class AppStore {
   private background: () => void = () => {
     this.foregroundActive = false;
     clearTimeout(this.overviewTimer);
+    clearTimeout(this.quotaTimer);
+    clearTimeout(this.visibilityTimer);
     void this.flushDraft();
   };
 
-  get ready(): boolean { return this.live && this.boot?.connection.connected === true && (this.screen !== 'chat' || (!this.syncing && !this.syncFailed && !this.historyOnly)); }
-  get readOnly(): boolean { return this.snapshot?.readOnly === true || this.historyOnly; }
+  get ready(): boolean { return this.live && this.boot?.connection.connected === true && (this.screen !== 'chat' || (!this.draftLoading && !this.previewOnly && !this.syncing && !this.syncFailed && !this.historyOnly)); }
+  get notificationStatus(): string {
+    if (!this.notificationsEnabled) return '提醒已关闭';
+    return this.notificationsAuthorized ? '系统通知已允许' : '尚未允许系统通知';
+  }
+  get canTestNotification(): boolean { return !!this.selected && this.notificationsEnabled && this.notificationsAuthorized; }
+  private updateNotificationState(): void {
+    this.notificationsEnabled = this.notifications.enabled;
+    this.notificationsAuthorized = this.notifications.authorized;
+    this.notificationMessage = this.notifications.message;
+  }
+  async enableNotifications(): Promise<void> {
+    if (this.notificationBusy) return;
+    this.notificationBusy = true;
+    try { await this.notifications.enable(); }
+    finally { this.notificationBusy = false; this.updateNotificationState(); }
+  }
+  async disableNotifications(): Promise<void> {
+    if (this.notificationBusy) return;
+    this.notificationBusy = true;
+    try { await this.notifications.disable(); }
+    finally { this.notificationBusy = false; this.updateNotificationState(); }
+  }
+  async openNotificationSettings(): Promise<void> {
+    if (this.notificationBusy) return;
+    this.notificationBusy = true;
+    try { await this.notifications.openSettings(); }
+    finally { this.notificationBusy = false; this.updateNotificationState(); }
+  }
+  async testNotification(): Promise<void> {
+    if (this.notificationBusy || !this.canTestNotification) return;
+    this.notificationBusy = true;
+    try { await this.notifications.test({ serverId: this.activeServerId, targetId: this.activeTargetId, threadId: this.selected }); }
+    finally { this.notificationBusy = false; this.updateNotificationState(); }
+  }
+  private notificationScope(): string { return JSON.stringify([this.activeServerId, this.activeTargetId]); }
+  private isNotificationThreadVisible(destination: NotificationDestination): boolean {
+    return this.foregroundActive && this.screen === 'chat' && this.activeServerId === destination.serverId &&
+      this.activeTargetId === destination.targetId && this.selected === destination.threadId &&
+      this.snapshot?.thread.id === destination.threadId;
+  }
+  private clearVisibleThreadNotifications(): void {
+    const destination: NotificationDestination = { serverId: this.activeServerId, targetId: this.activeTargetId, threadId: this.selected };
+    if (destination.serverId && destination.targetId && destination.threadId && this.isNotificationThreadVisible(destination)) {
+      void this.notifications.clearThread(destination);
+    }
+  }
+  private clearSubagentNotifications(thread: ThreadSummary): void {
+    if ((thread.isSubagent === true || thread.source === 'subAgent') && this.activeServerId && this.activeTargetId && thread.id) {
+      void this.notifications.clearThread({ serverId: this.activeServerId, targetId: this.activeTargetId, threadId: thread.id });
+    }
+  }
+  private seedNotifications(snapshot: ThreadSnapshot): void {
+    this.clearSubagentNotifications(snapshot.thread);
+    this.notifications.seed(this.notificationScope(), snapshot);
+    const buffered = this.notificationBaselines.get(snapshot.thread.id) || [];
+    this.notificationBaselines.delete(snapshot.thread.id);
+    for (const envelope of buffered) this.notifyEvent(envelope, true);
+  }
+  private discardNotificationBaseline(id: string): void {
+    const buffered = this.notificationBaselines.get(id) || [];
+    this.notificationBaselines.delete(id);
+    for (const envelope of buffered) this.notifyEvent(envelope, true, false);
+  }
+  private notifyEvent(envelope: EventEnvelope, replay: boolean = false, allowed: boolean = true): void {
+    const event = envelope.event;
+    const threadId = event.threadId || event.request?.threadId || event.thread?.id || '';
+    if (!threadId || !this.activeServerId || !this.activeTargetId) return;
+    if (event.type === 'thread.changed' && event.thread) this.clearSubagentNotifications(event.thread);
+    // Resume may re-send old pending requests before the first snapshot arrives.
+    // Seed those from history, while true completion events still alert immediately.
+    const buffered = this.notificationBaselines.get(threadId);
+    if (!replay && buffered && this.notifications.enabled && this.notifications.authorized &&
+      (event.type === 'request.pending' || (event.type === 'item.updated' && !!event.item?.questions?.length))) {
+      this.notificationBaselines.set(threadId, buffered.concat([envelope]).slice(-100));
+      return;
+    }
+    const thread = this.snapshot?.thread.id === threadId ? this.snapshot.thread : this.threads.find((entry: ThreadSummary) => entry.id === threadId);
+    const revision = this.authVersion;
+    const destination: NotificationDestination = { serverId: this.activeServerId, targetId: this.activeTargetId, threadId: threadId };
+    const ignored = event.type === 'item.updated' && !!event.item?.questions?.length && event.item.questions.every((question: InputQuestion) =>
+      isQuestionDismissed(this.questionDismissals, threadId, question.id));
+    const viewed = this.isNotificationThreadVisible(destination);
+    this.notifications.observe(this.notificationScope(), envelope, destination, thread?.title || '',
+      () => revision === this.authVersion && !ignored && allowed && !viewed && !this.isNotificationThreadVisible(destination), replay);
+  }
+  private async openNotification(): Promise<void> {
+    if (!this.checked) return;
+    const destination = takeNotificationDestination();
+    if (!destination) return;
+    const version = ++this.notificationNavigation;
+    const entry = this.servers.find((server: ServerEntry) => server.profile.id === destination.serverId);
+    if (!entry || !entry.profile.cookie) { this.notice = '通知对应的连接已移除或登录已失效。'; return; }
+    if (this.activeServerId !== destination.serverId || this.activeTargetId !== destination.targetId) {
+      if (!entry.targets.some((target: TargetSummary) => target.id === destination.targetId)) await this.probeServer(entry, this.catalogVersion);
+      if (version !== this.notificationNavigation) return;
+      if (!entry.targets.some((target: TargetSummary) => target.id === destination.targetId)) {
+        this.notice = '通知对应的机器暂时无法访问，请在连接列表中检查。';
+        return;
+      }
+      await this.chooseTarget(destination.serverId, destination.targetId);
+    }
+    if (version !== this.notificationNavigation || this.activeServerId !== destination.serverId || this.activeTargetId !== destination.targetId) return;
+    await this.chooseThread(destination.threadId);
+  }
+  get includeHiddenThreads(): boolean { return this.showHidden || !!this.search.trim(); }
+  get displayedThreads(): ThreadSummary[] {
+    return visibleThreads(this.threads, this.threadVisibility, this.includeHiddenThreads, this.visibilityNow);
+  }
+  get displayedWorkspaces(): WorkspaceSummary[] {
+    return this.workspaces.filter((workspace: WorkspaceSummary) =>
+      workspaceHasVisibleThreads(workspace, this.threadVisibility, this.includeHiddenThreads, this.visibilityNow));
+  }
+  displayedWorkspaceThreads(cwd: string): ThreadSummary[] {
+    return visibleThreads(this.workspacePage(cwd).threads, this.threadVisibility, this.includeHiddenThreads, this.visibilityNow);
+  }
+  hiddenReason(thread: ThreadSummary): string {
+    return threadHiddenReason(thread, this.threadVisibility, this.visibilityNow);
+  }
+  hideThread(id: string): void { this.changeThreadVisibility(id, 'hidden'); }
+  restoreThread(id: string): void { this.changeThreadVisibility(id, 'visible'); }
+  private changeThreadVisibility(id: string, mode: 'hidden' | 'visible'): void {
+    if (!id || !this.activeServerId || !this.activeTargetId) return;
+    this.threadVisibility = setThreadVisibility(this.threadVisibility, id, mode);
+    const key = threadVisibilityKey(this.activeServerId, this.activeTargetId);
+    const value = JSON.stringify(this.threadVisibility);
+    const revision = this.authVersion;
+    this.pinWriteTask = this.pinWriteTask.then(async () => {
+      if (!this.browserPreferences) throw new Error('本地存储尚未准备好');
+      await this.browserPreferences.put(key, value);
+      await this.browserPreferences.flush();
+    }).catch(() => {
+      if (revision === this.authVersion) this.notice = '隐藏设置已在本次浏览中生效，但未能保存到设备。';
+    });
+  }
+  private startVisibilityClock(): void {
+    clearTimeout(this.visibilityTimer);
+    this.visibilityNow = Date.now();
+    if (this.foregroundActive) this.visibilityTimer = setTimeout(() => this.startVisibilityClock(), 60000);
+  }
+  get readOnly(): boolean { return this.draftLoading || this.previewOnly || this.snapshot?.readOnly === true || this.historyOnly; }
   get writerReadOnly(): boolean { return this.snapshot?.readOnly === true; }
+  get chatScope(): string {
+    return this.screen === 'chat' && this.selected ? `${this.draftKey(this.selected)}|${this.selectionVersion}` : '';
+  }
+  get renameState(): string {
+    return this.renameSubmissions.find((entry: RenameSubmission) => entry.threadKey === this.draftKey(this.selected))?.status || '';
+  }
+  get renameNameError(): string {
+    if (/[\u0000-\u001f\u007f]/.test(this.renameName)) return '会话名称不能包含换行或控制字符。';
+    const name = this.renameName.trim();
+    if (!name) return '请输入会话名称。';
+    if (name.length > 200) return '会话名称最多 200 个字符。';
+    return '';
+  }
+  get canSaveRename(): boolean {
+    return !!this.renameScope && this.renameScope === this.chatScope && !this.renameNameError &&
+      !this.renameState && !this.previewOnly && this.live && this.boot?.connection.connected === true &&
+      this.snapshot?.thread.id === this.selected;
+  }
+  beginRename(): void {
+    if (!this.chatScope || !this.snapshot || this.snapshot.thread.id !== this.selected) return;
+    const submission = this.renameSubmissions.find((entry: RenameSubmission) => entry.threadKey === this.draftKey(this.selected));
+    this.renameScope = this.chatScope;
+    this.renameName = submission?.name || this.snapshot.thread.title;
+    this.renameError = '';
+  }
+  private threadWithName(thread: ThreadSummary, name: string): ThreadSummary {
+    return { id: thread.id, title: name, preview: thread.preview, cwd: thread.cwd,
+      status: thread.status, activeTurnId: thread.activeTurnId, updatedAt: thread.updatedAt,
+      lastActivityAt: thread.lastActivityAt, model: thread.model, source: thread.source,
+      canAcceptDirectInput: thread.canAcceptDirectInput };
+  }
+  private rememberThreadName(id: string, name: string): void {
+    const update: ThreadNameUpdate = { id: id, name: name, revision: ++this.threadNameRevision };
+    this.threadNameUpdates = this.threadNameUpdates.filter((entry: ThreadNameUpdate) => entry.id !== id).concat([update]).slice(-500);
+  }
+  private mergeThreadNames(incoming: ThreadSummary[], current: ThreadSummary[], startedAt: number): ThreadSummary[] {
+    // Only updates observed after this HTTP read started can supersede its title.
+    // Later fresh reads remain authoritative; the bounded record is cleared on target changes.
+    const updates = this.threadNameUpdates.filter((entry: ThreadNameUpdate) => entry.revision > startedAt);
+    const merged = incoming.map((thread: ThreadSummary): ThreadSummary => {
+      const update = updates.find((entry: ThreadNameUpdate) => entry.id === thread.id);
+      return update ? this.threadWithName(thread, update.name) : thread;
+    });
+    for (const thread of current) {
+      if (updates.some((entry: ThreadNameUpdate) => entry.id === thread.id) &&
+        !merged.some((entry: ThreadSummary) => entry.id === thread.id)) merged.push(thread);
+    }
+    return merged.sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
+  }
+  private applyRenamedTitle(id: string, name: string): void {
+    this.rememberThreadName(id, name);
+    this.threads = this.threads.map((thread: ThreadSummary): ThreadSummary =>
+      thread.id === id ? this.threadWithName(thread, name) : thread).filter((thread: ThreadSummary) => this.matches(thread));
+    for (const page of this.workspacePages) {
+      page.threads = page.threads.map((thread: ThreadSummary): ThreadSummary =>
+        thread.id === id ? this.threadWithName(thread, name) : thread);
+    }
+    this.workspacePages = this.workspacePages.slice();
+    if (this.snapshot?.thread.id === id) {
+      this.snapshot = applyEvent(this.snapshot, { type: 'thread.changed', thread: this.threadWithName(this.snapshot.thread, name) });
+    }
+  }
+  async renameThread(): Promise<boolean> {
+    const client = this.client;
+    if (!client || !this.canSaveRename) return false;
+    const threadId = this.selected;
+    const name = this.renameName.trim();
+    if (name === this.snapshot?.thread.title) return true;
+    const revision = this.authVersion;
+    const scope = this.renameScope;
+    const submission: RenameSubmission = { threadKey: this.draftKey(threadId), name: name, status: 'sending' };
+    this.renameSubmissions = this.renameSubmissions.concat([submission]);
+    this.renameError = '';
+    try {
+      const params: RenameCommand = { threadId: threadId, name: name };
+      const response = await client.command('thread.rename', JSON.stringify(params));
+      let result: RenameReply;
+      try { result = JSON.parse(response) as RenameReply; }
+      catch { throw new LiveCommandError('名称修改结果尚未确认，请刷新核对。'); }
+      if (!result || result.thread?.id !== threadId || typeof result.thread.title !== 'string' ||
+        !result.thread.title.trim() || result.thread.title.length > 200 || /[\u0000-\u001f\u007f]/.test(result.thread.title)) {
+        throw new LiveCommandError('名称修改结果尚未确认，请刷新核对。');
+      }
+      this.renameSubmissions = this.renameSubmissions.filter((entry: RenameSubmission) => entry !== submission);
+      if (revision !== this.authVersion) return false;
+      this.applyRenamedTitle(threadId, result.thread.title);
+      return scope === this.chatScope && scope === this.renameScope;
+    } catch (caught) {
+      if (caught instanceof LiveCommandError) {
+        submission.status = 'unknown';
+        this.renameSubmissions = this.renameSubmissions.slice();
+      } else this.renameSubmissions = this.renameSubmissions.filter((entry: RenameSubmission) => entry !== submission);
+      if (revision === this.authVersion && scope === this.chatScope && scope === this.renameScope) {
+        this.renameError = (caught as Error).message || '名称修改失败，请重试。';
+        if (caught instanceof GatewayError && caught.status === 401) await this.fail(caught as Error);
+      }
+      return false;
+    }
+  }
+  async refreshRenameOutcome(): Promise<boolean> {
+    const api = this.api;
+    const scope = this.renameScope;
+    const revision = this.authVersion;
+    const threadId = this.selected;
+    const submission = this.renameSubmissions.find((entry: RenameSubmission) => entry.threadKey === this.draftKey(threadId));
+    if (!api || !scope || scope !== this.chatScope || submission?.status !== 'unknown') return false;
+    submission.status = 'checking';
+    this.renameSubmissions = this.renameSubmissions.slice();
+    this.renameError = '';
+    try {
+      // A metadata read does not resume a thread or replay an uncertain write.
+      const current = await api.snapshot(threadId);
+      if (current.thread.id !== threadId) throw new Error('返回的会话不匹配，请稍后重试。');
+      if (revision !== this.authVersion || scope !== this.chatScope || scope !== this.renameScope) return false;
+      const reconciled = this.tracker.reconcile(this.snapshot, current);
+      this.applyRenamedTitle(threadId, reconciled.thread.title);
+      this.renameSubmissions = this.renameSubmissions.filter((entry: RenameSubmission) => entry !== submission);
+      if (reconciled.thread.title === submission.name && this.renameName.trim() === submission.name) return true;
+      this.renameError = `当前名称为“${reconciled.thread.title}”，请核对后重新保存。`;
+      return false;
+    } catch (caught) {
+      if (revision === this.authVersion && scope === this.chatScope && scope === this.renameScope) {
+        this.renameError = (caught as Error).message || '名称核对失败，请重试。';
+        if (caught instanceof GatewayError && caught.status === 401) await this.fail(caught as Error);
+      }
+      return false;
+    } finally {
+      if (submission.status === 'checking') submission.status = 'unknown';
+      this.renameSubmissions = this.renameSubmissions.slice();
+    }
+  }
+  get ignoredQuestionIds(): string[] {
+    return this.questionDismissals.filter((entry: QuestionDismissal) => entry.threadId === this.selected)
+      .map((entry: QuestionDismissal) => entry.questionId);
+  }
+  canIgnoreAsyncQuestion(itemId: string, questionId: string): boolean {
+    const current = this.snapshot;
+    if (this.screen !== 'chat' || !current || current.thread.id !== this.selected) return false;
+    const item = current.items.find((entry: ConversationItem) => entry.id === itemId);
+    return !!item && !this.asyncAnswerState(item) &&
+      unansweredQuestions(item, current.items).some((question: InputQuestion) => question.id === questionId);
+  }
+  setAsyncQuestionIgnored(itemId: string, questionId: string, ignored: boolean): void {
+    if (!this.activeServerId || !this.activeTargetId || !this.canIgnoreAsyncQuestion(itemId, questionId)) return;
+    this.questionDismissals = setQuestionDismissed(this.questionDismissals, this.selected, questionId, ignored);
+    const key = questionDismissalsKey(this.activeServerId, this.activeTargetId);
+    const value = JSON.stringify(this.questionDismissals);
+    const revision = this.authVersion;
+    this.pinWriteTask = this.pinWriteTask.then(async () => {
+      if (!this.browserPreferences) throw new Error('本地存储尚未准备好');
+      await this.browserPreferences.put(key, value);
+      await this.browserPreferences.flush();
+    }).catch(() => {
+      if (revision === this.authVersion) this.notice = '问题忽略设置已在本次浏览中生效，但未能保存到设备。';
+    });
+    this.onTimelineChanged();
+  }
+  ignoredAsyncQuestions(item: ConversationItem): InputQuestion[] {
+    return unansweredQuestions(item, this.snapshot?.items || []).filter((question: InputQuestion) =>
+      isQuestionDismissed(this.questionDismissals, this.selected, question.id));
+  }
+  get pendingAsyncQuestions(): PendingAsyncQuestion[] {
+    const current = this.snapshot;
+    if (this.screen !== 'chat' || !current || current.thread.id !== this.selected) return [];
+    const pending: PendingAsyncQuestion[] = [];
+    for (const item of current.items) {
+      if (!item.questions?.length) continue;
+      const state = this.asyncAnswerState(item);
+      for (const question of unansweredQuestions(item, current.items, this.ignoredQuestionIds)) {
+        pending.push({ itemId: item.id, questionId: question.id, question: question.question,
+          state: state === 'sending' ? '提交中' : state === 'sent' || state === 'unknown' ? '待确认' : '待回答' });
+      }
+    }
+    return pending;
+  }
+  get pendingRequests(): PendingRequest[] {
+    const current = this.snapshot;
+    return this.screen === 'chat' && current?.thread.id === this.selected ? current.pendingRequests : [];
+  }
+  get pendingApprovals(): PendingRequest[] {
+    return this.pendingRequests.filter((request: PendingRequest) => request.kind !== 'userInput');
+  }
+  get usageDetails(): UsageDetailSection[] {
+    const metadata = this.screen === 'chat' && this.snapshot?.thread.id === this.selected ? this.snapshot.metadata : undefined;
+    return sessionUsage(metadata, this.live && this.boot?.connection.connected === true, Date.now(), this.currentPermissionOptions?.profiles || []);
+  }
+  get currentPermissionOptions(): PermissionOptions | undefined {
+    return this.chatScope && this.permissionOptionsScope === this.chatScope ? this.permissionOptions : undefined;
+  }
+  get currentPermissionProfile(): string {
+    return this.screen === 'chat' && this.snapshot?.thread.id === this.selected ?
+      this.snapshot.metadata?.permissions?.permissionProfile?.id || '' : '';
+  }
+  get permissionChangeState(): string {
+    const key = this.draftKey(this.selected);
+    return this.permissionSubmissions.find((entry: PermissionSubmission) => entry.threadKey === key)?.status || '';
+  }
+  get permissionDisabledReason(): string {
+    if (this.screen !== 'chat' || !this.snapshot || this.snapshot.thread.id !== this.selected) return '请先打开并同步会话。';
+    if (this.permissionChangeState === 'unknown') return '上次权限变更结果待确认，请刷新核对当前权限后点击“我已核对”。';
+    if (this.permissionChangeState === 'sending') return '正在应用权限模式…';
+    if (this.outcomeUnknown) return '上次操作结果待确认，请先同步并核对会话。';
+    if (this.readOnly) return '只读会话无法切换权限模式。';
+    if (!this.ready) return '请等待实时连接和会话同步恢复。';
+    if (this.snapshot.thread.status !== 'idle') return '任务结束并恢复空闲后，才能切换权限模式。';
+    if (this.busy || this.sending || this.retryingWrite) return '请等待当前操作完成。';
+    if (this.permissionOptionsLoading) return '正在读取可用权限模式…';
+    const options = this.currentPermissionOptions;
+    if (!options) return '尚未读取可用权限模式。';
+    if (options.status !== 'ready' || !options.profiles.length) return options.message || '当前后端未提供可切换的权限模式。';
+    return '';
+  }
+  async loadPermissionOptions(): Promise<void> {
+    const api = this.api;
+    const scope = this.chatScope;
+    const id = this.selected;
+    if (!api || !scope) return;
+    const revision = this.authVersion;
+    const version = ++this.permissionOptionsVersion;
+    if (this.permissionOptionsScope !== scope) this.permissionOptions = undefined;
+    this.permissionOptionsScope = scope;
+    this.permissionOptionsLoading = true;
+    try {
+      const options = await api.permissionOptions(id);
+      if (revision === this.authVersion && version === this.permissionOptionsVersion && scope === this.chatScope && api === this.api) this.permissionOptions = options;
+    } catch {
+      if (revision === this.authVersion && version === this.permissionOptionsVersion && scope === this.chatScope && api === this.api) {
+        this.permissionOptions = { status: 'unavailable', profiles: [], message: '无法读取可用权限模式，请稍后刷新。' };
+      }
+    } finally {
+      if (revision === this.authVersion && version === this.permissionOptionsVersion && scope === this.chatScope && api === this.api) this.permissionOptionsLoading = false;
+    }
+  }
+  async setPermissionProfile(profileId: string): Promise<void> {
+    const client = this.client;
+    const options = this.currentPermissionOptions;
+    if (!client || this.permissionDisabledReason || !profileId || profileId === this.currentPermissionProfile ||
+      !options?.profiles.some((profile: PermissionProfileOption) => profile.id === profileId)) return;
+    const threadId = this.selected;
+    const revision = this.authVersion;
+    const selection = this.selectionVersion;
+    const submission: PermissionSubmission = { threadKey: this.draftKey(threadId), status: 'sending' };
+    this.permissionSubmissions = this.permissionSubmissions.concat([submission]);
+    this.busy = true;
+    this.error = '';
+    try {
+      const params: PermissionCommand = { threadId: threadId, profileId: profileId };
+      const response = await client.command('thread.permissions.update', JSON.stringify(params));
+      let result: PermissionUpdateReply;
+      try { result = JSON.parse(response) as PermissionUpdateReply; }
+      catch { throw new LiveCommandError('权限变更响应无效，结果尚未确认，请刷新后核对。'); }
+      if (!result || result.metadata?.permissions?.permissionProfile?.id !== profileId) {
+        throw new LiveCommandError('权限变更结果尚未确认，请刷新后核对。');
+      }
+      this.permissionSubmissions = this.permissionSubmissions.filter((entry: PermissionSubmission) => entry !== submission);
+      if (revision !== this.authVersion || selection !== this.selectionVersion || this.selected !== threadId || !this.snapshot) return;
+      const current = this.snapshot.metadata;
+      const confirmed = result.metadata;
+      if (current?.tokenUsage && (!confirmed.tokenUsage || current.tokenUsage.updatedAt > confirmed.tokenUsage.updatedAt)) confirmed.tokenUsage = current.tokenUsage;
+      if (current?.permissions && (!confirmed.permissions || current.permissions.updatedAt > confirmed.permissions.updatedAt)) confirmed.permissions = current.permissions;
+      this.snapshot = applyEvent(this.snapshot, { type: 'thread.metadata.updated', threadId: threadId, metadata: confirmed });
+      void this.loadPermissionOptions();
+    } catch (caught) {
+      if (caught instanceof LiveCommandError) {
+        submission.status = 'unknown';
+        this.permissionSubmissions = this.permissionSubmissions.slice();
+        this.commandNotices.set(submission.threadKey, this.permissionUnknownNotice);
+        if (revision === this.authVersion && selection === this.selectionVersion && this.selected === threadId) {
+          this.outcomeUnknown = true;
+          this.notice = this.commandNotices.get(submission.threadKey) || '';
+        }
+      } else this.permissionSubmissions = this.permissionSubmissions.filter((entry: PermissionSubmission) => entry !== submission);
+      if (revision === this.authVersion && selection === this.selectionVersion && this.selected === threadId) await this.fail(caught as Error);
+    } finally { if (revision === this.authVersion) this.busy = false; }
+  }
+  confirmPermissionOutcome(): void {
+    const key = this.draftKey(this.selected);
+    this.permissionSubmissions = this.permissionSubmissions.filter((entry: PermissionSubmission) => entry.threadKey !== key || entry.status !== 'unknown');
+    if (this.commandNotices.get(key) === this.permissionUnknownNotice) this.commandNotices.delete(key);
+    this.outcomeUnknown = this.commandNotices.has(key) ||
+      this.asyncAnswers.some((entry: AsyncAnswerSubmission) => entry.threadKey === key && entry.status === 'unknown') ||
+      this.requestSubmissions.some((entry: RequestSubmission) => entry.threadKey === key && entry.status === 'unknown');
+    if (this.notice === this.permissionUnknownNotice) this.notice = '';
+    this.error = '';
+  }
+  get pendingActionCount(): number { return this.pendingAsyncQuestions.length + this.pendingRequests.length; }
+  get pendingActionLabel(): string {
+    const approvals = this.pendingRequests.filter((request: PendingRequest) => request.kind !== 'userInput').length;
+    const questions = this.pendingAsyncQuestions.length + this.pendingRequests.length - approvals;
+    const parts: string[] = [];
+    if (approvals) parts.push(`${approvals} 个批准请求`);
+    if (questions) parts.push(`${questions} 个问题`);
+    return `${parts.join(' · ')}待处理`;
+  }
+  get weeklyQuotaView(): WeeklyQuotaView {
+    const model = this.settings.model || this.snapshot?.thread.model ||
+      this.models.find((entry: ModelOption) => !!entry.isDefault)?.id || '';
+    return weeklyQuota(this.rateLimits, model, this.live && this.boot?.connection.connected === true);
+  }
+  get resetCreditsView(): ResetCreditsView {
+    return resetCreditsView(this.rateLimits, this.live && this.boot?.connection.connected === true);
+  }
+  async refreshRateLimits(): Promise<void> {
+    const api = this.api;
+    if (!api || this.rateLimitsLoading || !this.foregroundActive) return;
+    clearTimeout(this.quotaTimer);
+    const revision = this.authVersion;
+    const version = this.quotaVersion;
+    this.rateLimitsLoading = true;
+    try {
+      const limits = await api.rateLimits();
+      if (revision === this.authVersion && version === this.quotaVersion) this.rateLimits = limits;
+    } catch (caught) {
+      if (revision === this.authVersion && version === this.quotaVersion) {
+        this.rateLimits = { status: 'unavailable', buckets: [], message: '暂时无法读取周额度，请稍后刷新。' };
+      }
+    } finally {
+      if (revision === this.authVersion) {
+        this.rateLimitsLoading = false;
+        if (this.foregroundActive) this.quotaTimer = setTimeout(() => {
+          this.quotaTimer = -1;
+          void this.refreshRateLimits();
+        }, 60000);
+      }
+    }
+  }
   get syncView(): SyncView {
     return describeSync({ live: this.live, backendConnected: this.boot?.connection.connected === true,
-      syncing: this.syncing, hasSnapshot: this.snapshot !== undefined, historyOnly: this.historyOnly,
+      syncing: this.syncing, hasSnapshot: this.snapshot !== undefined, historyOnly: this.historyOnly || this.previewOnly,
       writerReadOnly: this.writerReadOnly, syncFailed: this.syncFailed, outcomeUnknown: this.outcomeUnknown || this.creationOutcomeUnknown,
       lastSyncedAt: this.lastSyncedAt || undefined });
   }
@@ -193,11 +733,13 @@ export class AppStore {
       const key = this.draftKey(this.selected);
       this.commandNotices.delete(key);
       this.asyncAnswers = this.asyncAnswers.filter((entry: AsyncAnswerSubmission) => entry.threadKey !== key || entry.status !== 'unknown');
+      this.requestSubmissions = this.requestSubmissions.filter((entry: RequestSubmission) => entry.threadKey !== key || entry.status !== 'unknown');
+      this.permissionSubmissions = this.permissionSubmissions.filter((entry: PermissionSubmission) => entry.threadKey !== key || entry.status !== 'unknown');
     }
     this.outcomeUnknown = false;
     this.creationOutcomeUnknown = false;
     this.error = '';
-    this.notice = '已核对操作结果。';
+    this.notice = '';
   }
   confirmCreationOutcome(): void {
     this.creationOutcomeUnknown = false;
@@ -224,7 +766,10 @@ export class AppStore {
     this.context = context;
     context.eventHub.on('codex:foreground', this.foreground);
     context.eventHub.on('codex:background', this.background);
+    context.eventHub.on('codex:notification', this.notificationLaunch);
+    this.notifications.onChange = () => this.updateNotificationState();
     try {
+      await this.notifications.initialize(context);
       this.drafts = await preferences.getPreferences(context, 'codex_phone_drafts');
       try { this.browserPreferences = await preferences.getPreferences(context, 'codex_phone_browser'); }
       catch { this.notice = '无法读取路径排序设置，会话仍可正常使用。'; }
@@ -232,18 +777,25 @@ export class AppStore {
       this.screen = this.servers.length > 0 ? 'servers' : 'pair';
       this.checked = true;
       await this.refreshOverview();
+      await this.openNotification();
     } catch (caught) { await this.fail(caught as Error); }
     finally { this.checked = true; }
   }
 
   dispose(): void {
+    this.snapshotCache.clear();
     void this.flushDraft();
     this.context?.eventHub.off('codex:foreground', this.foreground);
     this.context?.eventHub.off('codex:background', this.background);
+    this.context?.eventHub.off('codex:notification', this.notificationLaunch);
+    this.notifications.onChange = () => {};
+    this.notificationNavigation++;
     this.client?.close();
     this.foregroundActive = false;
     this.catalogVersion++;
     clearTimeout(this.overviewTimer);
+    clearTimeout(this.quotaTimer);
+    clearTimeout(this.visibilityTimer);
     clearTimeout(this.searchTimer);
     clearTimeout(this.workspaceTimer);
     this.listVersion++;
@@ -252,6 +804,10 @@ export class AppStore {
 
   onForeground(): void {
     this.foregroundActive = true;
+    this.clearVisibleThreadNotifications();
+    void this.notifications.refreshPermission();
+    void this.openNotification();
+    this.startVisibilityClock();
     if (this.checked) void this.refreshOverview();
     this.client?.connect();
     void this.refresh();
@@ -293,6 +849,7 @@ export class AppStore {
   }
 
   private async replaceProfile(profile: ServerProfile, previous?: ServerProfile): Promise<void> {
+    this.snapshotCache.clear();
     if (previous && previous.id !== profile.id) await this.vault.remove(previous.id);
     this.catalogVersion++;
     const existing = this.servers.find((entry: ServerEntry) => entry.profile.id === profile.id);
@@ -310,11 +867,11 @@ export class AppStore {
     this.busy = true;
     try {
       await this.vault.remove(id);
+      this.snapshotCache.clear();
       this.catalogVersion++;
       this.servers = this.servers.filter((entry: ServerEntry) => entry.profile.id !== id);
       if (this.activeServerId === id) await this.leaveContext();
       this.screen = 'servers';
-      this.notice = '已从手机移除 Server。网关上的客户端授权可在对应 Server 中撤销。';
     } catch (caught) { this.error = (caught as Error).message; }
     finally { this.busy = false; }
   }
@@ -429,18 +986,20 @@ export class AppStore {
     const revision = this.authVersion;
     try {
       let rawPins: preferences.ValueType = '[]';
-      let rawBottom: preferences.ValueType = '[]';
-      let rawBottomTrees: preferences.ValueType = '[]';
+      let rawVisibility: preferences.ValueType = '[]';
+      let rawDismissals: preferences.ValueType = '[]';
       try {
         await this.pinWriteTask;
         rawPins = await this.browserPreferences?.get(workspacePinsKey(serverId, targetId), '[]') || '[]';
-        rawBottom = await this.browserPreferences?.get(workspaceBottomKey(serverId, targetId), '[]') || '[]';
-        rawBottomTrees = await this.browserPreferences?.get(workspaceBottomTreesKey(serverId, targetId), '[]') || '[]';
-      } catch { this.notice = '无法读取路径排序设置，会话仍可正常使用。'; }
+        rawVisibility = await this.browserPreferences?.get(threadVisibilityKey(serverId, targetId), '[]') || '[]';
+        rawDismissals = await this.browserPreferences?.get(questionDismissalsKey(serverId, targetId), '[]') || '[]';
+      } catch {
+        if (switching === this.switchVersion) this.notice = '无法读取路径排序、隐藏和问题忽略设置，会话仍可正常使用。';
+      }
       if (switching !== this.switchVersion) return;
       this.workspacePins = parseWorkspacePins(typeof rawPins === 'string' ? rawPins : '[]');
-      this.workspaceBottom = parseWorkspacePins(typeof rawBottom === 'string' ? rawBottom : '[]');
-      this.workspaceBottomTrees = parseWorkspacePins(typeof rawBottomTrees === 'string' ? rawBottomTrees : '[]');
+      this.threadVisibility = parseThreadVisibility(typeof rawVisibility === 'string' ? rawVisibility : '[]');
+      this.questionDismissals = parseQuestionDismissals(typeof rawDismissals === 'string' ? rawDismissals : '[]');
       await this.activate(api);
       if (this.api === api && switching === this.switchVersion) {
         const profile = entry.profile;
@@ -471,6 +1030,7 @@ export class AppStore {
   }
 
   private async activate(api: GatewayApi): Promise<void> {
+    this.startVisibilityClock();
     this.authVersion++;
     this.client?.close();
     this.api = api;
@@ -516,11 +1076,12 @@ export class AppStore {
     const handlers: LiveHandlers = {
       status: (connected: boolean) => {
         if (revision !== this.authVersion) return;
+        if (this.live !== connected) this.syncGeneration++;
         this.live = connected;
         if (this.screen === 'chat' && this.selected) this.syncing = connected;
       },
       event: (envelope: EventEnvelope) => { if (revision === this.authVersion) this.receive(envelope); },
-      resync: () => { if (revision === this.authVersion) void this.refresh(); },
+      resync: () => { if (revision === this.authVersion) { this.syncGeneration++; void this.refresh(); } },
       unauthorized: () => { if (revision === this.authVersion) void this.expired(); }
     };
     this.client = new NativeLiveClient(api, handlers);
@@ -552,11 +1113,19 @@ export class AppStore {
     let expectedSnapshotVersion = this.snapshotVersion;
     if (this.screen === 'chat' && this.selected) this.syncing = true;
     try {
+      // An authenticated live connection can refresh the conversation directly.
+      // A directory/bootstrap round trip must not delay already connected chat.
+      if (this.screen === 'chat' && this.selected && this.live && this.boot?.connection.connected && this.client) {
+        expectedSnapshotVersion = this.snapshotVersion + (this.snapshotTask ? 0 : 1);
+        await this.syncSnapshot();
+        return;
+      }
       const boot = await api.bootstrap();
       if (revision !== this.authVersion) return;
       await this.identifyClient(api, boot, revision);
       if (revision !== this.authVersion) return;
       this.boot = boot;
+      void this.refreshRateLimits();
       if (!this.client) this.connectLive(api, revision);
       else this.client.connect();
       diagnosticLog.record({ at: Date.now(), layer: 'backend', action: 'status', outcome: boot.connection.connected ? 'connected' : 'disconnected' });
@@ -584,17 +1153,33 @@ export class AppStore {
 
   private receive(envelope: EventEnvelope): void {
     this.tracker.record(envelope);
+    this.notifyEvent(envelope);
     const event = envelope.event;
+    if (event.type === 'rateLimits.updated' && event.rateLimits) {
+      this.quotaVersion++;
+      this.rateLimits = event.rateLimits;
+    }
     if (event.type === 'connection' && event.connection && this.boot) {
+      if (this.boot.connection.connected !== event.connection.connected) this.syncGeneration++;
       diagnosticLog.record({ at: Date.now(), layer: 'backend', action: 'status', outcome: event.connection.connected ? 'connected' : 'disconnected' });
-      this.boot = { device: this.boot.device, projects: this.boot.projects, capabilities: this.boot.capabilities, connection: event.connection };
+      this.boot = { device: this.boot.device, projects: this.boot.projects, projectsWarning: this.boot.projectsWarning,
+        capabilities: this.boot.capabilities, connection: event.connection };
       if (!event.connection.connected) { this.listVersion++; this.listBusy = false; }
       else void this.refresh();
     }
     if (event.type === 'thread.changed' && event.thread) {
       const thread = event.thread;
+      this.rememberThreadName(thread.id, thread.title);
+      this.visibilityNow = Date.now();
+      this.updateWorkspaceVisibility(thread);
       this.threads = [thread, ...this.threads.filter((item: ThreadSummary) => item.id !== thread.id)]
         .filter((item: ThreadSummary) => this.matches(item)).sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
+      for (const page of this.workspacePages) {
+        const previous = page.threads.filter((item: ThreadSummary) => item.id !== thread.id);
+        page.threads = (thread.cwd === page.cwd ? [thread, ...previous] : previous)
+          .sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
+      }
+      this.workspacePages = this.workspacePages.slice();
       if (this.mode === 'workspaces' && this.workspace === null && this.workspaceTimer < 0) {
         this.workspaceTimer = setTimeout(() => {
           this.workspaceTimer = -1;
@@ -602,11 +1187,15 @@ export class AppStore {
         }, 1500);
       }
     }
-    if (event.type === 'resync') { void this.refresh(); return; }
+    if (event.type === 'resync') { this.syncGeneration++; void this.refresh(); return; }
+    // Preview content carries no authority. Live events are buffered by tracker
+    // above and replayed against the final snapshot, never onto an old cache.
+    if (this.previewOnly) return;
     const cursor = this.snapshot?.eventCursor;
     if (!cursor || cursor.epoch !== envelope.epoch || envelope.seq > cursor.seq) {
       this.snapshot = applyEvent(this.snapshot, event);
       this.reconcileAsyncAnswers();
+      this.reconcileRequestSubmissions();
       this.onTimelineChanged();
       if (event.type === 'item.updated') void this.cacheImages();
     }
@@ -618,6 +1207,36 @@ export class AppStore {
     return thread.title.toLowerCase().includes(this.search.trim().slice(0, 200).toLowerCase());
   }
 
+  private updateWorkspaceVisibility(thread: ThreadSummary): void {
+    this.workspaceRevision++;
+    const summary: ThreadVisibilitySummary = { id: thread.id, status: thread.status, updatedAt: thread.updatedAt,
+      activeTurnId: thread.activeTurnId, lastActivityAt: thread.lastActivityAt };
+    let found = false;
+    this.workspaces = this.workspaces.map((workspace: WorkspaceSummary): WorkspaceSummary => {
+      const entries = workspace.visibilityThreads;
+      const complete = !!entries && entries.length === workspace.threadCount &&
+        new Set(entries.map((item: ThreadVisibilitySummary) => item.id)).size === workspace.threadCount;
+      const contained = !!entries?.some((item: ThreadVisibilitySummary) => item.id === thread.id);
+      if (workspace.cwd !== thread.cwd && !contained) return workspace;
+      if (workspace.cwd === thread.cwd) found = true;
+      if (!complete) {
+        return { cwd: workspace.cwd, threadCount: workspace.threadCount, activeCount: workspace.activeCount,
+          updatedAt: workspace.cwd === thread.cwd ? Math.max(workspace.updatedAt, thread.updatedAt) : workspace.updatedAt };
+      }
+      const next = (entries || []).filter((item: ThreadVisibilitySummary) => item.id !== thread.id);
+      if (workspace.cwd === thread.cwd) next.push(summary);
+      return { cwd: workspace.cwd, threadCount: next.length,
+        activeCount: next.filter((item: ThreadVisibilitySummary) => item.status === 'active' || !!item.activeTurnId).length,
+        updatedAt: workspace.cwd === thread.cwd ? Math.max(workspace.updatedAt, thread.updatedAt) : workspace.updatedAt,
+        visibilityThreads: next };
+    });
+    if (!found) {
+      // Only a catalog refresh can establish the complete membership of a new path.
+      this.workspaces = this.workspaces.concat([{ cwd: thread.cwd, threadCount: 1,
+        activeCount: thread.status === 'active' || !!thread.activeTurnId ? 1 : 0, updatedAt: thread.updatedAt }]);
+    }
+  }
+
   setMode(mode: string): void {
     this.mode = mode === 'all' ? 'all' : 'workspaces';
     this.workspace = null;
@@ -627,38 +1246,15 @@ export class AppStore {
   toggleWorkspacePin(cwd: string): void {
     this.workspacePins = this.workspacePins.includes(cwd)
       ? this.workspacePins.filter((path: string) => path !== cwd) : this.workspacePins.concat([cwd]);
-    this.workspaceBottom = this.workspaceBottom.filter((path: string) => path !== cwd);
-    this.saveWorkspaceOrder();
-  }
-  toggleWorkspaceBottom(cwd: string): void {
-    this.workspaceBottom = this.workspaceBottom.includes(cwd)
-      ? this.workspaceBottom.filter((path: string) => path !== cwd) : this.workspaceBottom.concat([cwd]);
-    this.workspacePins = this.workspacePins.filter((path: string) => path !== cwd);
-    this.saveWorkspaceOrder();
-  }
-  toggleWorkspaceBottomTree(cwd: string): void {
-    if (!cwd) return;
-    if (this.workspaceBottomTrees.includes(cwd)) {
-      this.workspaceBottomTrees = this.workspaceBottomTrees.filter((path: string) => path !== cwd);
-    } else {
-      this.workspaceBottomTrees = this.workspaceBottomTrees.concat([cwd]);
-      this.workspacePins = this.workspacePins.filter((path: string) => !isWorkspaceWithin(path, cwd));
-    }
     this.saveWorkspaceOrder();
   }
   private saveWorkspaceOrder(): void {
     const key = workspacePinsKey(this.activeServerId, this.activeTargetId);
-    const bottomKey = workspaceBottomKey(this.activeServerId, this.activeTargetId);
-    const bottomValue = JSON.stringify(this.workspaceBottom);
-    const bottomTreesKey = workspaceBottomTreesKey(this.activeServerId, this.activeTargetId);
-    const bottomTreesValue = JSON.stringify(this.workspaceBottomTrees);
     const value = JSON.stringify(this.workspacePins);
     const revision = this.authVersion;
     this.pinWriteTask = this.pinWriteTask.then(async () => {
       if (!this.browserPreferences) throw new Error('本地存储尚未准备好');
       await this.browserPreferences.put(key, value);
-      await this.browserPreferences.put(bottomKey, bottomValue);
-      await this.browserPreferences.put(bottomTreesKey, bottomTreesValue);
       await this.browserPreferences.flush();
     }).catch(() => {
       if (revision === this.authVersion) this.notice = '排序已在本次浏览中生效，但未能保存到设备。';
@@ -687,10 +1283,12 @@ export class AppStore {
     page.busy = true;
     this.workspacePages = this.workspacePages.filter((item: WorkspaceThreads) => item.cwd !== cwd).concat([page]);
     const revision = this.authVersion;
+    const nameRevision = this.threadNameRevision;
     try {
       const result = await api.threads('', cwd, more ? previous.cursor : undefined);
       if (revision !== this.authVersion || this.workspacePage(cwd) !== page) return;
-      page.threads = more ? previous.threads.concat(result.data.filter((item: ThreadSummary) => !previous.threads.some((old: ThreadSummary) => old.id === item.id))) : result.data;
+      const incoming = this.mergeThreadNames(result.data, page.threads, nameRevision);
+      page.threads = more ? page.threads.concat(incoming.filter((item: ThreadSummary) => !page.threads.some((old: ThreadSummary) => old.id === item.id))) : incoming;
       page.cursor = result.nextCursor || '';
     } catch (caught) {
       if (revision !== this.authVersion || this.workspacePage(cwd) !== page) return;
@@ -730,11 +1328,14 @@ export class AppStore {
     const api = this.api;
     if (!api || !this.boot?.connection.connected) { this.listBusy = false; return; }
     const version = ++this.listVersion;
+    const workspaceRevision = this.workspaceRevision;
+    const nameRevision = this.threadNameRevision;
+    this.visibilityNow = Date.now();
     this.listBusy = true;
     try {
       if (this.mode === 'workspaces' && this.workspace === null) {
         const result = await api.workspaces();
-        if (version === this.listVersion) {
+        if (version === this.listVersion && workspaceRevision === this.workspaceRevision) {
           this.workspaces = result.data;
           for (const cwd of this.expandedWorkspaces) void this.loadWorkspaceThreads(cwd);
         }
@@ -742,7 +1343,8 @@ export class AppStore {
         const cwd = this.mode === 'workspaces' && this.workspace !== null ? this.workspace : undefined;
         const result = await api.threads(this.search.trim().slice(0, 200), cwd, cursor);
         if (version !== this.listVersion) return;
-        this.threads = cursor ? [...this.threads, ...result.data.filter((item: ThreadSummary) => !this.threads.some((old: ThreadSummary) => old.id === item.id))] : result.data;
+        const incoming = this.mergeThreadNames(result.data, this.threads, nameRevision).filter((thread: ThreadSummary) => this.matches(thread));
+        this.threads = cursor ? [...this.threads, ...incoming.filter((item: ThreadSummary) => !this.threads.some((old: ThreadSummary) => old.id === item.id))] : incoming;
         this.nextThreads = result.nextCursor || '';
       }
     } catch (caught) { if (version === this.listVersion) await this.fail(caught as Error); }
@@ -752,25 +1354,61 @@ export class AppStore {
   async chooseThread(id: string): Promise<void> {
     const selection = ++this.selectionVersion;
     const revision = this.authVersion;
-    await this.flushDraft();
-    if (selection !== this.selectionVersion || revision !== this.authVersion) return;
+    const saving = this.flushDraft();
+    this.rememberSnapshot();
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
     this.selected = id;
-    this.snapshot = undefined;
-    this.syncing = false;
+    this.notificationBaselines.set(id, []);
+    this.snapshot = this.snapshotCache.get(this.snapshotScope(), id);
+    this.previewOnly = true;
+    this.draftLoading = true;
+    this.permissionOptions = undefined;
+    this.permissionOptionsLoading = false;
+    this.permissionOptionsScope = '';
+    this.permissionOptionsVersion++;
+    this.syncing = true;
     this.syncFailed = false;
     this.historyOnly = false;
     this.lastSyncedAt = 0;
     this.syncError = '';
     this.retryingWrite = false;
-    this.loading = true;
+    this.loading = !this.snapshot;
     this.screen = 'chat';
     this.error = '';
     this.notice = this.commandNotices.get(this.draftKey(id)) || '';
     this.outcomeUnknown = !!this.notice;
     this.draft = '';
+    this.settings = this.snapshot?.settings || {};
     this.attachments = this.attachmentDrafts.get(this.draftKey(id)) || [];
+    if (this.snapshot) {
+      this.clearVisibleThreadNotifications();
+      this.onTimelineChanged();
+      diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'preview', outcome: 'success', operation: 'snapshot', durationMs: 0 });
+    }
     try {
+      // Message reads must not wait for local draft I/O. Drafts still finish
+      // restoring before editing is enabled, so a late read cannot erase typing.
+      const restoring = (async (): Promise<void> => {
+        await saving;
+        if (this.selected === id && selection === this.selectionVersion && revision === this.authVersion) {
+          await this.restoreThreadDraft(id, revision, selection);
+        }
+      })();
+      const results = await Promise.allSettled([restoring, this.syncSnapshot()]);
+      if (this.selected !== id || selection !== this.selectionVersion || revision !== this.authVersion) return;
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason as Error;
+      }
+      this.settings = this.snapshot?.settings || {};
+    } catch (caught) { if (selection === this.selectionVersion && revision === this.authVersion) await this.fail(caught as Error); }
+    finally {
+      if (selection === this.selectionVersion && revision === this.authVersion) {
+        this.loading = !this.snapshot && !this.syncFailed && this.live && this.boot?.connection.connected === true;
+        this.draftLoading = false;
+      }
+    }
+  }
+  private async restoreThreadDraft(id: string, revision: number, selection: number): Promise<void> {
       let draft = await this.drafts?.get(this.draftKey(id), '');
       if (!draft && this.activeTargetId === 'local') {
         const legacyKey = `${this.api?.origin || ''}|${id}`;
@@ -783,22 +1421,79 @@ export class AppStore {
       }
       if (this.selected !== id || selection !== this.selectionVersion || revision !== this.authVersion) return;
       this.draft = typeof draft === 'string' ? draft : '';
-      await this.syncSnapshot();
-      const loaded = this.snapshot as ThreadSnapshot | undefined;
-      if (this.selected === id && selection === this.selectionVersion && revision === this.authVersion) this.settings = loaded?.settings || {};
-    } catch (caught) { if (selection === this.selectionVersion && revision === this.authVersion) await this.fail(caught as Error); }
-    finally { if (selection === this.selectionVersion && revision === this.authVersion) this.loading = false; }
   }
-  backToThreads(): void { this.screen = 'threads'; void this.refresh(); }
-  private async syncSnapshot(cursor?: string, retryWrite: boolean = false): Promise<void> {
+  private snapshotScope(): string { return JSON.stringify([this.activeServerId, this.activeTargetId, this.api?.origin || '']); }
+  private rememberSnapshot(): void {
+    if (this.snapshot && !this.previewOnly) this.snapshotCache.put(this.snapshotScope(), this.snapshot);
+  }
+  private confirmedSnapshot(incoming: ThreadSnapshot, preview?: ThreadSnapshot): ThreadSnapshot {
+    const previewCursor = preview?.eventCursor;
+    const finalCursor = incoming.eventCursor;
+    if (!preview || !previewCursor || !finalCursor || previewCursor.epoch !== finalCursor.epoch || previewCursor.seq <= finalCursor.seq) return incoming;
+    return { thread: preview.thread, items: preview.items, contextUser: preview.contextUser,
+      nextCursor: preview.nextCursor, settings: preview.settings, warning: preview.warning,
+      eventCursor: previewCursor, metadata: preview.metadata, readOnly: incoming.readOnly,
+      pendingRequests: incoming.readOnly ? [] : preview.pendingRequests };
+  }
+  backToThreads(): void { this.rememberSnapshot(); this.screen = 'threads'; void this.refresh(); }
+  private syncSnapshot(cursor?: string, retryWrite: boolean = false): Promise<void> {
+    if (retryWrite) this.syncGeneration++;
+    if (cursor || retryWrite) return this.readSnapshot(cursor, retryWrite);
+    const key = `${this.authVersion}:${this.selectionVersion}:${this.syncGeneration}:${this.selected}`;
+    if (this.snapshotTask && this.snapshotTaskKey === key) return this.snapshotTask;
+    const task = this.readSnapshot().finally(() => {
+      if (this.snapshotTask === task) { this.snapshotTask = undefined; this.snapshotTaskKey = ''; }
+    });
+    this.snapshotTask = task;
+    this.snapshotTaskKey = key;
+    return task;
+  }
+  private async readSnapshot(cursor?: string, retryWrite: boolean = false): Promise<void> {
     const id = this.selected;
     if (!id || !this.client) return;
     if (!cursor && this.retryingWrite && !retryWrite) return;
     const revision = this.authVersion;
     const selection = this.selectionVersion;
     const version = cursor ? this.snapshotVersion : ++this.snapshotVersion;
+    const syncGeneration = this.syncGeneration;
+    const client = this.client;
     const api = this.api!;
     const startedAt = Date.now();
+    const isCurrent = (): boolean => this.selected === id && revision === this.authVersion && selection === this.selectionVersion && syncGeneration === this.syncGeneration && client === this.client && (cursor !== undefined || version === this.snapshotVersion);
+    let finished = false;
+    let previewTimer: number = -1;
+    let historyRequest: Promise<ThreadSnapshot> | undefined = undefined;
+    let preview: ThreadSnapshot | undefined = undefined;
+    const history = (): Promise<ThreadSnapshot> => {
+      if (!historyRequest) historyRequest = api.snapshot(id);
+      return historyRequest;
+    };
+    // Slow attachment/resume must not hold the entire message screen hostage.
+    // This request only reads persisted history and never acquires a writer.
+    if (!cursor && !retryWrite && (!this.snapshot || this.previewOnly)) {
+      previewTimer = setTimeout(() => {
+        if (finished || !isCurrent()) return;
+        void history().then((value: ThreadSnapshot) => {
+          if (finished || !isCurrent() || value.thread.id !== id) return;
+          preview = value;
+          const displayed = this.tracker.reconcile(undefined, value);
+          displayed.pendingRequests = [];
+          displayed.metadata = undefined;
+          displayed.warning = undefined;
+          displayed.readOnly = true;
+          this.snapshot = displayed;
+          this.previewOnly = true;
+          this.loading = false;
+          this.clearVisibleThreadNotifications();
+          this.onTimelineChanged();
+          void this.cacheImages();
+          diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'preview', outcome: 'success', operation: 'snapshot', durationMs: Date.now() - startedAt });
+        }).catch((caught: Error) => {
+          if (!finished && isCurrent() && caught instanceof GatewayError && caught.status === 401) void this.expired();
+          // A speculative preview failure never replaces the authoritative result.
+        });
+      }, 400);
+    }
     if (!cursor) { this.syncing = true; this.syncFailed = false; }
     diagnosticLog.record({ at: startedAt, layer: 'sync', action: 'snapshot', outcome: 'start', operation: 'snapshot' });
     let incoming: ThreadSnapshot | undefined;
@@ -808,16 +1503,24 @@ export class AppStore {
         incoming = cursor ? await api.snapshot(id, cursor) : await this.subscribeSnapshot(id, revision, selection, retryWrite);
       } catch (caught) {
         if (cursor || retryWrite || !(caught instanceof LiveReadError)) throw caught as Error;
-        if (this.selected !== id || revision !== this.authVersion || selection !== this.selectionVersion || version !== this.snapshotVersion) return;
+        if (!isCurrent()) return;
         diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'fallback', outcome: 'readonly', operation: 'snapshot' });
-        incoming = await api.snapshot(id);
+        incoming = await history();
         historyOnly = true;
       }
       if (!incoming) return;
-      if (this.selected !== id || revision !== this.authVersion || selection !== this.selectionVersion) return;
-      if (!cursor && version !== this.snapshotVersion) return;
-      this.snapshot = this.tracker.reconcile(this.snapshot, incoming, cursor !== undefined);
+      if (!isCurrent()) return;
+      if (incoming.thread.id !== id) throw new Error('会话响应不匹配，请重新同步。');
+      incoming = this.confirmedSnapshot(incoming, preview);
+      const firstSnapshot = this.snapshot?.thread.id !== id;
+      const wasPreview = this.previewOnly;
+      this.snapshot = this.tracker.reconcile(wasPreview ? undefined : this.snapshot, incoming, cursor !== undefined);
+      if (wasPreview) this.settings = this.snapshot.settings || {};
+      if (!cursor) { this.previewOnly = false; this.loading = false; this.rememberSnapshot(); }
+      this.seedNotifications(incoming);
+      if (firstSnapshot || wasPreview) this.clearVisibleThreadNotifications();
       this.reconcileAsyncAnswers();
+      this.reconcileRequestSubmissions();
       if (!cursor) {
         this.historyOnly = historyOnly;
         this.lastSyncedAt = Date.now();
@@ -829,18 +1532,21 @@ export class AppStore {
       diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'snapshot', outcome: 'success', operation: 'snapshot', durationMs: Date.now() - startedAt });
       void this.cacheImages();
     } catch (caught) {
-      if (this.selected !== id || revision !== this.authVersion || selection !== this.selectionVersion || (!cursor && version !== this.snapshotVersion)) {
+      if (!isCurrent()) {
         diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'snapshot', outcome: 'stale', operation: 'snapshot' });
         return;
       }
       if (!cursor) {
+        this.discardNotificationBaseline(id);
         this.syncFailed = true;
         this.syncError = (caught as Error).message;
       }
       diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'snapshot', outcome: 'failure', operation: 'snapshot', durationMs: Date.now() - startedAt });
       throw caught as Error;
     } finally {
-      if (!cursor && this.selected === id && revision === this.authVersion && selection === this.selectionVersion && version === this.snapshotVersion) this.syncing = false;
+      finished = true;
+      clearTimeout(previewTimer);
+      if (!cursor && isCurrent()) this.syncing = false;
     }
   }
 
@@ -866,7 +1572,7 @@ export class AppStore {
     return undefined;
   }
   async tryResumeEditing(): Promise<void> {
-    if (!this.writerReadOnly || !this.live || !this.boot?.connection.connected || !this.client || this.retryingWrite) return;
+    if (this.previewOnly || !this.writerReadOnly || !this.live || !this.boot?.connection.connected || !this.client || this.retryingWrite) return;
     const revision = this.authVersion;
     const selection = this.selectionVersion;
     this.retryingWrite = true;
@@ -876,6 +1582,7 @@ export class AppStore {
     finally { if (revision === this.authVersion && selection === this.selectionVersion) this.retryingWrite = false; }
   }
   async loadOlder(): Promise<void> {
+    if (this.previewOnly) return;
     const cursor = this.snapshot?.nextCursor;
     if (!cursor || this.olderBusy) return;
     const revision = this.authVersion;
@@ -894,15 +1601,18 @@ export class AppStore {
   private draftKey(id: string): string { return `${this.activeServerId || this.api?.origin || ''}|${this.activeTargetId || 'local'}|${id}`; }
   private async flushDraft(): Promise<void> {
     clearTimeout(this.draftTimer);
+    if (this.draftLoading) return this.draftWriteTask;
     const id = this.selected;
-    if (!id || !this.drafts) return;
+    const drafts = this.drafts;
+    if (!id || !drafts) return this.draftWriteTask;
     const key = this.draftKey(id);
     const text = this.draft;
     const revision = this.authVersion;
-    try {
-      await this.drafts.put(key, text);
-      await this.drafts.flush();
-    } catch { if (revision === this.authVersion) this.notice = '草稿暂未保存到手机，请保持当前页面。'; }
+    this.draftWriteTask = this.draftWriteTask.then(async () => {
+      await drafts.put(key, text);
+      await drafts.flush();
+    }).catch(() => { if (revision === this.authVersion) this.notice = '草稿暂未保存到手机，请保持当前页面。'; });
+    await this.draftWriteTask;
   }
 
   setModel(value: string): void {
@@ -918,14 +1628,83 @@ export class AppStore {
     this.settings = { model: this.settings.model, effort: this.settings.effort, mode: value === 'plan' ? 'plan' : 'default' };
   }
 
+  async openNewThread(): Promise<void> {
+    this.screen = 'new';
+    if (this.newWorkspaceMode === 'existing') {
+      this.newProject = this.projects.find((project: Project) => project.path === this.workspace)?.id ||
+        this.newProject || this.projects[0]?.id || '';
+    }
+    await this.refreshNewProjects(true);
+  }
+
+  setNewWorkspaceMode(mode: string): void {
+    if (this.busy) return;
+    this.newWorkspaceMode = mode === 'manual' ? 'manual' : 'existing';
+  }
+
+  get newCwdError(): string {
+    const path = this.newCwd.trim();
+    if (!path) return '请输入当前目标机器上的绝对工作路径。';
+    if (path.length > 4096 || /[\u0000-\u001f\u007f]/.test(this.newCwd)) return '工作路径不能包含控制字符，且不得超过 4096 字。';
+    if (!path.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(path) && !/^\\\\[^\\/]+[\\/][^\\/]+/.test(path))
+      return '请输入绝对路径，例如 /path/to/workspace。';
+    return '';
+  }
+
+  get newWorkspaceValid(): boolean {
+    return this.newWorkspaceMode === 'manual' ? !this.newCwdError :
+      this.projects.some((project: Project) => project.id === this.newProject);
+  }
+
+  async refreshNewProjects(preferWorkspace: boolean = false): Promise<void> {
+    const api = this.api;
+    if (!api || this.screen !== 'new') return;
+    const revision = this.authVersion;
+    const version = ++this.newProjectsVersion;
+    this.newProjectsLoading = true;
+    this.newProjectsError = '';
+    try {
+      const boot = await api.bootstrap();
+      if (revision !== this.authVersion || version !== this.newProjectsVersion || api !== this.api || this.screen !== 'new') return;
+      if (!Array.isArray(boot.projects)) throw new Error('工作区列表格式无效');
+      if (this.boot) this.boot = { device: this.boot.device, capabilities: this.boot.capabilities,
+        connection: this.boot.connection, projects: boot.projects, projectsWarning: boot.projectsWarning };
+      if (this.newWorkspaceMode === 'manual') return;
+      const preferred = preferWorkspace ? boot.projects.find((project: Project) => project.path === this.workspace)?.id : '';
+      if (preferred) {
+        this.newProject = preferred;
+      } else if (this.newProject && !boot.projects.some((project: Project) => project.id === this.newProject)) {
+        this.newProject = '';
+        this.newProjectsError = '所选工作区已不可用，请重新选择。';
+      } else if (preferWorkspace && !this.newProject) {
+        this.newProject = boot.projects[0]?.id || '';
+      }
+    } catch (caught) {
+      if (revision === this.authVersion && version === this.newProjectsVersion && api === this.api && this.screen === 'new') {
+        this.newProjectsError = '工作区列表刷新失败，当前显示上次已加载的选项。请刷新后再选择。';
+        if (caught instanceof GatewayError && caught.status === 401) await this.fail(caught as Error);
+      }
+    } finally {
+      if (revision === this.authVersion && version === this.newProjectsVersion) this.newProjectsLoading = false;
+    }
+  }
+
   async createThread(projectId: string): Promise<void> {
-    if (!this.client || !this.ready || this.busy || this.creationOutcomeUnknown) return;
+    if (!this.client || !this.ready || this.busy || this.creationOutcomeUnknown ||
+      (this.newWorkspaceMode === 'existing' && this.newProjectsLoading)) return;
+    if (this.newWorkspaceMode === 'manual' && this.newCwdError) { this.error = this.newCwdError; return; }
+    if (this.newWorkspaceMode === 'existing' && !this.projects.some((project: Project) => project.id === projectId)) {
+      this.error = '所选工作区已不可用，请刷新工作区列表后重新选择。';
+      return;
+    }
     this.busy = true;
     this.notice = '';
     this.error = '';
     const revision = this.authVersion;
     try {
-      const command: CreateCommand = { projectId: projectId, model: this.newSettings.model, effort: this.newSettings.effort, mode: this.newSettings.mode };
+      const command: CreateCommand = this.newWorkspaceMode === 'manual' ?
+        { cwd: this.newCwd.trim(), model: this.newSettings.model, effort: this.newSettings.effort, mode: this.newSettings.mode } :
+        { projectId: projectId, model: this.newSettings.model, effort: this.newSettings.effort, mode: this.newSettings.mode };
       const incoming = JSON.parse(await this.client.command('thread.create', JSON.stringify(command))) as ThreadSnapshot;
       if (revision !== this.authVersion) return;
       await this.flushDraft();
@@ -933,6 +1712,7 @@ export class AppStore {
       if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
       this.selected = incoming.thread.id;
       this.snapshot = this.tracker.reconcile(undefined, incoming);
+      this.seedNotifications(incoming);
       this.lastSyncedAt = Date.now();
       this.historyOnly = false;
       this.syncFailed = false;
@@ -946,6 +1726,7 @@ export class AppStore {
       this.invalidateList();
       this.threads = [incoming.thread];
       this.screen = 'chat';
+      this.clearVisibleThreadNotifications();
     } catch (caught) {
       if (revision === this.authVersion) {
         if (caught instanceof LiveCommandError) this.creationOutcomeUnknown = true;
@@ -957,7 +1738,7 @@ export class AppStore {
 
   async send(): Promise<void> {
     const current = this.snapshot;
-    if (!current || this.readOnly || !this.client || !this.ready || this.sending || this.uploading || this.retryingWrite) return;
+    if (!current || this.readOnly || !this.client || !this.ready || this.busy || this.sending || this.uploading || this.retryingWrite || this.permissionChangeState) return;
     if (!this.draft.trim() && this.attachments.length === 0) return;
     const id = current.thread.id;
     const revision = this.authVersion;
@@ -991,7 +1772,6 @@ export class AppStore {
         this.attachments = this.attachments.filter((item: Attachment) => !params.imageIds.includes(item.id));
         await this.flushDraft();
         if (revision !== this.authVersion || this.selected !== id) return;
-        this.notice = active ? '已追加到当前任务' : '消息已发送';
         await this.syncSnapshot();
       } else {
         const saved = await this.drafts?.get(this.draftKey(id), '');
@@ -1044,22 +1824,55 @@ export class AppStore {
 
   async answerRequest(id: string, decision: string, answers: QuestionAnswer[]): Promise<void> {
     const client = this.client;
-    if (this.readOnly || !client || !this.ready || this.busy || this.retryingWrite) return;
+    const request = this.pendingRequests.find((entry: PendingRequest) => entry.id === id);
+    if (this.readOnly || !client || !this.ready || this.busy || this.sending || this.retryingWrite || !request || this.requestState(id)) return;
+    if (request.kind !== 'userInput' && !request.decisions?.includes(decision)) return;
     const revision = this.authVersion;
     const threadId = this.selected;
+    const submission: RequestSubmission = { threadKey: this.draftKey(threadId), requestId: id, status: 'sending' };
+    this.requestSubmissions = this.requestSubmissions.concat([submission]);
     this.busy = true;
     try {
       const values: Record<string, string[]> = {};
       answers.forEach((answer: QuestionAnswer) => { values[answer.id] = answer.answers; });
       const params: AnswerCommand = { requestId: id, decision: decision || undefined, answers: answers.length > 0 ? values : undefined };
       await client.command('request.respond', JSON.stringify(params));
+      submission.status = 'sent';
+      this.requestSubmissions = this.requestSubmissions.slice();
       if (revision === this.authVersion && this.selected === threadId) await this.syncSnapshot();
-    } catch (caught) { if (revision === this.authVersion) await this.commandFailure(threadId, caught as Error); }
+    } catch (caught) {
+      if (submission.status !== 'sent') {
+        if (caught instanceof LiveCommandError) submission.status = 'unknown';
+        else this.requestSubmissions = this.requestSubmissions.filter((entry: RequestSubmission) => entry !== submission);
+      }
+      this.requestSubmissions = this.requestSubmissions.slice();
+      if (revision === this.authVersion) await this.commandFailure(threadId, caught as Error);
+    }
     finally { if (revision === this.authVersion) this.busy = false; }
   }
 
+  requestState(id: string): string {
+    const key = this.draftKey(this.selected);
+    return this.requestSubmissions.find((entry: RequestSubmission) => entry.threadKey === key && entry.requestId === id)?.status ||
+      (this.pendingRequests.find((request: PendingRequest) => request.id === id)?.responding ? 'confirming' : '');
+  }
+
+  requestStateLabel(id: string): string {
+    const state = this.requestState(id);
+    return state === 'sending' ? '提交中' : state ? '待确认' : '待处理';
+  }
+
+  private reconcileRequestSubmissions(): void {
+    const current = this.snapshot;
+    if (!current || current.thread.id !== this.selected) return;
+    const key = this.draftKey(this.selected);
+    this.requestSubmissions = this.requestSubmissions.filter((entry: RequestSubmission) =>
+      entry.threadKey !== key || entry.status !== 'sent' ||
+      current.pendingRequests.some((request: PendingRequest) => request.id === entry.requestId));
+  }
+
   asyncQuestionRequests(item: ConversationItem): PendingRequest[] {
-    const questions = unansweredQuestions(item, this.snapshot?.items || []);
+    const questions = unansweredQuestions(item, this.snapshot?.items || [], this.ignoredQuestionIds);
     if (questions.length === 0) return [];
     return [{ id: item.id, threadId: this.selected, kind: 'userInput', title: '回答 Codex 的问题', detail: '', questions: questions }];
   }
@@ -1082,7 +1895,7 @@ export class AppStore {
       this.commandNotices.delete(key);
       if (this.notice === this.asyncAnswerNotice) {
         this.outcomeUnknown = false;
-        this.notice = '回答已确认';
+        this.notice = '';
       }
     }
   }
@@ -1100,14 +1913,14 @@ export class AppStore {
   async answerAsyncQuestions(itemId: string, answers: QuestionAnswer[]): Promise<void> {
     const current = this.snapshot;
     const client = this.client;
-    if (!current || this.readOnly || !client || !this.ready || this.busy || this.sending || this.uploading || this.retryingWrite) return;
+    if (!current || this.readOnly || !client || !this.ready || this.busy || this.sending || this.uploading || this.retryingWrite || this.permissionChangeState) return;
     const item = current.items.find((candidate: ConversationItem) => candidate.id === itemId);
     if (!item || !item.questions?.length || this.asyncAnswerState(item)) return;
     if (current.thread.status === 'active' && !current.thread.activeTurnId) {
       this.error = '当前任务状态尚未同步，请刷新后再提交回答。';
       return;
     }
-    const questions = unansweredQuestions(item, current.items);
+    const questions = unansweredQuestions(item, current.items, this.ignoredQuestionIds);
     let text: string;
     try { text = asyncAnswerText(questions, answers); }
     catch (caught) { await this.fail(caught as Error); return; }
@@ -1128,7 +1941,6 @@ export class AppStore {
       acknowledged = true;
       this.updateAsyncAnswer(entry, 'sent');
       if (revision !== this.authVersion || selection !== this.selectionVersion || this.selected !== id) return;
-      this.notice = '回答已发送，等待会话确认';
       await this.syncSnapshot();
     } catch (caught) {
       if (acknowledged) {
@@ -1255,7 +2067,7 @@ export class AppStore {
     try { await this.api?.logout(); }
     catch { warning = '已清除本机登录。网关暂不可达，请在电脑上核对客户端是否已撤销。'; }
     if (revision !== this.authVersion) return;
-    try { await this.forget(); this.notice = warning || '已退出登录。'; }
+    try { await this.forget(); this.notice = warning; }
     catch (caught) { this.error = (caught as Error).message; }
     finally { this.busy = false; }
   }
@@ -1265,6 +2077,7 @@ export class AppStore {
     catch (caught) { if (this.authVersion === expected) this.error = (caught as Error).message; }
   }
   private async forget(): Promise<void> {
+    this.snapshotCache.clear();
     this.switchVersion++;
     const origin = this.api?.origin;
     const cookie = this.api?.cookie;
@@ -1284,6 +2097,7 @@ export class AppStore {
   }
 
   private async leaveContext(): Promise<void> {
+    this.snapshotCache.clear();
     const draftSaved = this.flushDraft();
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
     this.authVersion++;
@@ -1305,11 +2119,24 @@ export class AppStore {
     diagnosticLog.clear();
     this.selected = '';
     this.snapshot = undefined;
+    this.previewOnly = false;
+    this.draftLoading = false;
+    this.snapshotTask = undefined;
+    this.snapshotTaskKey = '';
+    this.permissionOptions = undefined;
+    this.permissionOptionsLoading = false;
+    this.permissionOptionsScope = '';
+    this.permissionOptionsVersion++;
     this.threads = [];
+    this.threadVisibility = [];
+    this.threadNameUpdates = [];
+    this.notificationBaselines.clear();
+    this.threadNameRevision++;
+    this.questionDismissals = [];
+    this.showHidden = false;
     this.workspaces = [];
+    this.workspaceRevision++;
     this.workspacePins = [];
-    this.workspaceBottom = [];
-    this.workspaceBottomTrees = [];
     this.expandedWorkspaces = [];
     this.workspacePages = [];
     this.devices = [];
@@ -1324,8 +2151,19 @@ export class AppStore {
     this.activeServerId = '';
     this.activeTargetId = '';
     this.models = [];
+    this.rateLimits = undefined;
+    this.rateLimitsLoading = false;
+    this.quotaVersion++;
+    clearTimeout(this.quotaTimer);
+    clearTimeout(this.visibilityTimer);
     this.settings = {};
     this.newSettings = {};
+    this.newProject = '';
+    this.newWorkspaceMode = 'existing';
+    this.newCwd = '';
+    this.newProjectsLoading = false;
+    this.newProjectsError = '';
+    this.newProjectsVersion++;
     this.error = '';
     this.notice = '';
     this.listBusy = false;

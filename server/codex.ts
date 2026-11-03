@@ -1,6 +1,14 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { normalizeRateLimits } from './rate-limits.js';
+import { guardianActionDetail, guardianDeniedEvent } from './guardian.js';
+import { isMcpConfirmation, mcpConfirmationDetail } from './mcp-elicitation.js';
+import {
+  allowedPermissionProfiles,
+  normalizePermissions,
+  normalizeTokenUsage,
+} from './thread-metadata.js';
 import type {
   Capabilities,
   ConnectionState,
@@ -10,10 +18,13 @@ import type {
   InputQuestion,
   ModelOption,
   PendingRequest,
+  PermissionOptions,
   RequestAnswer,
+  RateLimitsSnapshot,
   SendInput,
   SessionSettings,
   ThreadSnapshot,
+  ThreadMetadata,
   ThreadSummary,
   WorkspaceSummary,
 } from '../shared/protocol.js';
@@ -44,6 +55,19 @@ export class CodexError extends Error {
     this.name = 'CodexError';
   }
 }
+export function normalizeThreadName(value: unknown): string {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (
+    !name ||
+    name.length > 200 ||
+    (typeof value === 'string' && /[\u0000-\u001f\u007f]/.test(value))
+  )
+    throw new CodexError(
+      'INVALID_THREAD_NAME',
+      '会话名称须为 1–200 个字符，且不能包含换行或控制字符',
+    );
+  return name;
+}
 interface Inflight {
   resolve: (value: any) => void;
   reject: (error: Error) => void;
@@ -72,6 +96,14 @@ interface LiveRuntime {
 interface ItemContext {
   user?: ConversationItem;
   retryAfter?: number;
+}
+interface PermissionChange {
+  profileId: string;
+  generation: string;
+  sent: boolean;
+  unknown: boolean;
+  confirmed: boolean;
+  confirm?: (metadata: ThreadMetadata) => void;
 }
 const record = (v: unknown): ObjectValue =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as ObjectValue) : {};
@@ -176,12 +208,18 @@ export class CodexAdapter extends EventEmitter {
   private sequence = 0;
   private inflight = new Map<string, Inflight>();
   private approvals = new Map<string, Approval>();
+  private settledGuardian = new Set<string>();
+  private guardianApprovalSupported: boolean | undefined;
   private watched = new Set<string>();
   private resumed = new Set<string>();
   private readOnly = new Set<string>();
   private resuming = new Map<string, Promise<ThreadSnapshot>>();
   private threads = new Map<string, ThreadSummary>();
   private settings = new Map<string, SessionSettings>();
+  private metadata = new Map<string, ThreadMetadata>();
+  private permissionRevisions = new Map<string, number>();
+  private permissionChanges = new Map<string, PermissionChange>();
+  private permissionUpdatesSupported: boolean | undefined;
   private activeFlags = new Map<string, string[]>();
   private items = new Map<string, ConversationItem>();
   private itemStartedAt = new Map<string, number>();
@@ -196,14 +234,24 @@ export class CodexAdapter extends EventEmitter {
   private terminalTurns = new Map<string, 'interrupted' | 'failed'>();
   private snapshotSequence = 0;
   private snapshotReads = new Set<number>();
+  private pendingSnapshots = new Map<string, Promise<ThreadSnapshot>>();
+  private snapshotEventRevision = 0;
   private revision = 0;
   private itemRevisions = new Map<string, number>();
   private threadRevisions = new Map<string, number>();
+  private threadNameRevisions = new Map<string, number>();
+  private renaming = new Set<string>();
   private reconnectTimer?: NodeJS.Timeout;
   private retry = 0;
   private modelCache?: { at: number; data: ModelOption[] };
+  private rateLimitCache?: { at: number; data: RateLimitsSnapshot };
+  private rateLimitRead?: Promise<RateLimitsSnapshot>;
+  private rateLimitRevision = 0;
+  private rateLimitObserved = false;
   private workspaceScan?: Promise<WorkspaceSummary[]>;
   private threadScan?: Promise<ThreadSummary[]>;
+  /** Catalog removals need protection only while a paginated scan is in flight. */
+  private threadScanRemovals?: Set<string>;
   private itemsListSupported: boolean | undefined;
   private _connection: ConnectionState = {
     connected: false,
@@ -221,6 +269,8 @@ export class CodexAdapter extends EventEmitter {
     return { ...this._capabilities };
   }
   private event(event: GatewayEvent): void {
+    // Even metadata and approval events can make a later read semantically newer.
+    this.snapshotEventRevision++;
     if (event.type === 'thread.changed') this.threadRevisions.set(event.thread.id, ++this.revision);
     if (event.type === 'item.updated') {
       event = { ...event, item: this.finishItem(event.threadId, event.item) };
@@ -234,6 +284,16 @@ export class CodexAdapter extends EventEmitter {
       this.itemRevisions.set(key, ++this.revision);
       const item = this.items.get(key);
       if (item) this.liveItems.set(key, { item: { ...item }, revision: this.revision });
+    }
+    if (
+      event.type === 'turn.completed' ||
+      event.type === 'request.pending' ||
+      (event.type === 'item.updated' && event.item.questions?.length)
+    ) {
+      const threadId = event.type === 'request.pending' ? event.request.threadId : event.threadId;
+      // Global broadcasts also contain child threads absent from thread/list. Do not
+      // infer parenthood from titles, input permissions, or manual-fork metadata.
+      event = { ...event, notificationEligible: this.threads.get(threadId)?.isSubagent === false };
     }
     this.emit('event', event);
   }
@@ -351,7 +411,11 @@ export class CodexAdapter extends EventEmitter {
     socket?.terminate();
     this.resumed.clear();
     this.resuming.clear();
+    this.pendingSnapshots.clear();
     this.modelCache = undefined;
+    this.rateLimitCache = undefined;
+    this.rateLimitRead = undefined;
+    this.rateLimitRevision++;
     this.itemsListSupported = undefined;
     // Live overlays belong to this socket generation. A reconnected subscriber
     // rebuilds them from fresh notifications and authoritative history.
@@ -363,6 +427,13 @@ export class CodexAdapter extends EventEmitter {
     this.contextReads.clear();
     this.itemRevisions.clear();
     this.threadRevisions.clear();
+    this.threadNameRevisions.clear();
+    for (const threadId of this.metadata.keys())
+      this.event({ type: 'thread.metadata.updated', threadId, metadata: {} });
+    this.metadata.clear();
+    this.permissionRevisions.clear();
+    this.permissionChanges.clear();
+    this.permissionUpdatesSupported = undefined;
     for (const pending of this.inflight.values()) {
       clearTimeout(pending.timer);
       pending.reject(
@@ -376,9 +447,21 @@ export class CodexAdapter extends EventEmitter {
     }
     this.inflight.clear();
     for (const { request } of this.approvals.values())
-      this.event({ type: 'request.resolved', requestId: request.id, threadId: request.threadId });
+      this.event({
+        type: 'request.resolved',
+        requestId: request.id,
+        threadId: request.threadId,
+        reason: 'expired',
+      });
     this.approvals.clear();
+    this.settledGuardian.clear();
+    this.guardianApprovalSupported = undefined;
     this._capabilities = { images: false, planMode: false, liveControl: false };
+    if (this.rateLimitObserved)
+      this.event({
+        type: 'rateLimits.updated',
+        rateLimits: { status: 'unavailable', buckets: [], message: '连接已断开，额度待刷新' },
+      });
     this.setConnection(false, message);
     this.event({ type: 'resync' });
     if (!this.stopped && !this.reconnectTimer) {
@@ -478,15 +561,27 @@ export class CodexAdapter extends EventEmitter {
       active = turns.find((t) => t.status === 'inProgress');
     const live = this.liveRuntime.get(id),
       nextStatus = live?.status ?? status(thread.status);
+    const recencyAt =
+        typeof thread.recencyAt === 'number' ? itemTimestamp(thread.recencyAt * 1000) : undefined,
+      lastActivityAt =
+        recencyAt === undefined
+          ? before?.lastActivityAt
+          : Math.max(before?.lastActivityAt ?? recencyAt, recencyAt);
     const summary: ThreadSummary = {
       id,
       title: str(thread.name) || str(thread.preview).slice(0, 100) || '新会话',
       preview: str(thread.preview),
       cwd: str(thread.cwd),
       updatedAt: Number(thread.updatedAt ?? 0) * 1000,
+      ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
       status: nextStatus,
       ...(str(thread.model) ? { model: str(thread.model) } : {}),
-      source: source(thread.source),
+      source: thread.source === undefined ? (before?.source ?? 'unknown') : source(thread.source),
+      isSubagent:
+        before?.isSubagent === true ||
+        !!str(thread.parentThreadId).trim() ||
+        thread.source === 'subAgent' ||
+        Object.prototype.hasOwnProperty.call(record(thread.source), 'subAgent'),
       ...(typeof thread.canAcceptDirectInput === 'boolean'
         ? { canAcceptDirectInput: thread.canAcceptDirectInput }
         : {}),
@@ -506,7 +601,11 @@ export class CodexAdapter extends EventEmitter {
     });
     return summary;
   }
-  private rememberSettings(id: string, raw: unknown): void {
+  private rememberSettings(
+    id: string,
+    raw: unknown,
+    readRevision = Number.POSITIVE_INFINITY,
+  ): void {
     const s = record(raw),
       mode = record(s.collaborationMode);
     this.settings.set(id, {
@@ -515,6 +614,36 @@ export class CodexAdapter extends EventEmitter {
       ...(str(s.reasoningEffort ?? s.effort) ? { effort: str(s.reasoningEffort ?? s.effort) } : {}),
       ...(mode.mode === 'plan' || mode.mode === 'default' ? { mode: mode.mode } : {}),
     });
+    if ((this.permissionRevisions.get(id) ?? 0) > readRevision) return;
+    if (
+      [
+        'approvalPolicy',
+        'approvalsReviewer',
+        'sandbox',
+        'sandboxPolicy',
+        'activePermissionProfile',
+      ].some((key) => key in s)
+    ) {
+      const previous = this.metadata.get(id) ?? {};
+      const permissions = normalizePermissions(s, Date.now());
+      const metadata: ThreadMetadata = {
+        ...(previous.tokenUsage ? { tokenUsage: previous.tokenUsage } : {}),
+        ...(permissions ? { permissions } : {}),
+      };
+      this.metadata.set(id, metadata);
+      this.permissionRevisions.set(id, ++this.revision);
+      this.event({ type: 'thread.metadata.updated', threadId: id, metadata });
+      const change = this.permissionChanges.get(id);
+      if (
+        change?.sent &&
+        change.generation === this.generation &&
+        permissions?.permissionProfile?.id === change.profileId
+      ) {
+        change.confirmed = true;
+        change.confirm?.(metadata);
+        if (change.unknown) this.permissionChanges.delete(id);
+      }
+    }
   }
   private async threadPage(
     options: { cursor?: string; search?: string; cwd?: string },
@@ -613,15 +742,30 @@ export class CodexAdapter extends EventEmitter {
         threadCount: 0,
         activeCount: 0,
         updatedAt: 0,
+        visibilityThreads: [],
       };
       workspace.threadCount++;
       if (thread.status === 'active') workspace.activeCount++;
       workspace.updatedAt = Math.max(workspace.updatedAt, thread.updatedAt);
+      workspace.visibilityThreads!.push({
+        id: thread.id,
+        status: thread.status,
+        updatedAt: thread.updatedAt,
+        ...(thread.activeTurnId ? { activeTurnId: thread.activeTurnId } : {}),
+        ...(thread.lastActivityAt !== undefined ? { lastActivityAt: thread.lastActivityAt } : {}),
+      });
       workspaces.set(thread.cwd, workspace);
     }
     return [...workspaces.values()].sort(
       (a, b) => b.updatedAt - a.updatedAt || (a.cwd < b.cwd ? -1 : a.cwd > b.cwd ? 1 : 0),
     );
+  }
+  /** The RPC runs on this adapter's backend; never inspect remote paths on the gateway host. */
+  async workspaceDirectory(path: string): Promise<boolean> {
+    const metadata = record(await this.rpc('fs/getMetadata', { path }));
+    if (typeof metadata.isDirectory !== 'boolean')
+      throw new CodexError('INVALID_WORKSPACE_METADATA', '无法确认工作区路径是否为目录');
+    return metadata.isDirectory;
   }
   private allThreads(): Promise<ThreadSummary[]> {
     this.threadScan ??= this.scanThreads().finally(() => {
@@ -633,37 +777,64 @@ export class CodexAdapter extends EventEmitter {
     const revision = this.revision;
     const threads = new Map<string, ObjectValue>();
     const cursors = new Set<string>();
+    const removals = (this.threadScanRemovals = new Set<string>());
     let cursor: string | undefined;
-    do {
-      // Retain thread/list's metadata repair so older sessions missing from the
-      // state index are included, without reading Codex's files ourselves.
-      const page = await this.threadPage({ cursor }, 200);
-      for (const raw of array(page.data)) {
-        const thread = record(raw),
-          id = str(thread.id),
-          before = threads.get(id);
-        if (!before || Number(thread.updatedAt ?? 0) >= Number(before.updatedAt ?? 0))
-          threads.set(id, thread);
+    try {
+      do {
+        // Retain thread/list's metadata repair so older sessions missing from the
+        // state index are included, without reading Codex's files ourselves.
+        const page = await this.threadPage({ cursor }, 200);
+        for (const raw of array(page.data)) {
+          const thread = record(raw),
+            id = str(thread.id),
+            before = threads.get(id);
+          if (!before || Number(thread.updatedAt ?? 0) >= Number(before.updatedAt ?? 0))
+            threads.set(id, thread);
+        }
+        cursor = typeof page.nextCursor === 'string' ? page.nextCursor : undefined;
+        if (cursor !== undefined) {
+          if (cursors.has(cursor))
+            throw new CodexError(
+              'INVALID_PAGINATION',
+              'Codex 会话列表返回重复分页游标，无法完整读取工作路径',
+            );
+          cursors.add(cursor);
+        }
+      } while (cursor !== undefined);
+      // A new or revived thread can move ahead of the first page while later
+      // pages are read. Include live membership as well as overlaying seen IDs.
+      const result = new Map<string, ThreadSummary>();
+      for (const [id, raw] of threads)
+        if (!removals.has(id)) result.set(id, this.remember(raw, revision));
+      for (const [id, thread] of this.threads)
+        if (!removals.has(id) && (this.threadRevisions.get(id) ?? 0) > revision)
+          result.set(id, thread);
+      return [...result.values()];
+    } finally {
+      // Discard stale reads or status notifications that arrived after removal.
+      for (const id of removals) {
+        this.threads.delete(id);
+        this.threadRevisions.delete(id);
+        this.threadNameRevisions.delete(id);
+        this.liveRuntime.delete(id);
       }
-      cursor = typeof page.nextCursor === 'string' ? page.nextCursor : undefined;
-      if (cursor !== undefined) {
-        if (cursors.has(cursor))
-          throw new CodexError(
-            'INVALID_PAGINATION',
-            'Codex 会话列表返回重复分页游标，无法完整读取工作路径',
-          );
-        cursors.add(cursor);
-      }
-    } while (cursor !== undefined);
-    // Apply notifications received during the scan before calculating counts.
-    return [...threads.values()].map((raw) => this.remember(raw, revision));
+      if (this.threadScanRemovals === removals) this.threadScanRemovals = undefined;
+    }
   }
   async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
+    const key = JSON.stringify([
+      this.generation,
+      this.revision,
+      this.snapshotEventRevision,
+      threadId,
+      cursor ?? null,
+    ]);
+    const existing = this.pendingSnapshots.get(key);
+    if (existing) return existing;
     const readId = ++this.snapshotSequence;
     this.snapshotReads.add(readId);
-    try {
-      return await this.readSnapshot(threadId, cursor);
-    } finally {
+    const pending = this.readSnapshot(threadId, cursor).finally(() => {
+      if (this.pendingSnapshots.get(key) === pending) this.pendingSnapshots.delete(key);
       this.snapshotReads.delete(readId);
       // Every read already in flight when history catches up may still return
       // stale data, regardless of request order. Keep its overlay until all
@@ -675,7 +846,9 @@ export class CodexAdapter extends EventEmitter {
       for (const [key, live] of this.liveRuntime)
         if (live.confirmedThrough !== undefined && live.confirmedThrough < oldest)
           this.liveRuntime.delete(key);
-    }
+    });
+    this.pendingSnapshots.set(key, pending);
+    return pending;
   }
   private async readSnapshot(
     threadId: string,
@@ -733,10 +906,14 @@ export class CodexAdapter extends EventEmitter {
     };
     const page = historyResult(pageResult),
       runtime = historyResult(runtimeResult);
-    const contextUser = await this.contextUser(threadId, page);
-    const olderLiveIds = cursor
-      ? new Set<string>()
-      : await this.findOlderLiveItems(threadId, page, revision, generation);
+    // Both lookups depend only on the history page. Keep their independent
+    // bounds and consistency guards without making one wait for the other.
+    const [contextUser, olderLiveIds] = await Promise.all([
+      this.contextUser(threadId, page),
+      cursor
+        ? Promise.resolve(new Set<string>())
+        : this.findOlderLiveItems(threadId, page, revision, generation),
+    ]);
     if (generation !== this.generation)
       throw new CodexError('DISCONNECTED', '读取会话时后端连接已变化，请重新同步');
     const latest = array(record(runtime).data).map(record)[0];
@@ -849,6 +1026,7 @@ export class CodexAdapter extends EventEmitter {
       nextCursor:
         typeof record(page).nextCursor === 'string' ? (record(page).nextCursor as string) : null,
       pendingRequests,
+      metadata: this.metadata.get(threadId) ?? {},
       settings: this.settings.get(threadId),
       ...(readOnly ? { readOnly: true } : {}),
       ...(!readOnly && waiting && !pendingRequests.length
@@ -1304,7 +1482,7 @@ export class CodexAdapter extends EventEmitter {
       }
       this.readOnly.delete(threadId);
       const thread = this.remember(r.thread, revision);
-      this.rememberSettings(threadId, r);
+      this.rememberSettings(threadId, r, revision);
       const active = array(record(r.initialTurnsPage).data)
         .map(record)
         .find((t) => t.status === 'inProgress');
@@ -1318,7 +1496,7 @@ export class CodexAdapter extends EventEmitter {
     this.resuming.set(threadId, pending);
     return pending;
   }
-  private async refreshTurn(threadId: string): Promise<void> {
+  private async refreshTurn(threadId: string): Promise<boolean> {
     const revision = this.revision;
     let r: ObjectValue;
     try {
@@ -1345,6 +1523,7 @@ export class CodexAdapter extends EventEmitter {
       else if (active && live?.status !== 'idle') thread.activeTurnId = str(active.id);
       else delete thread.activeTurnId;
     }
+    return !!active;
   }
   async createThread(
     input: CreateThreadInput,
@@ -1379,7 +1558,52 @@ export class CodexAdapter extends EventEmitter {
     }
     return this.snapshot(thread.id);
   }
+  async renameThread(
+    threadId: string,
+    value: unknown,
+    assertAuthorized?: () => void,
+  ): Promise<{ thread: ThreadSummary }> {
+    const name = normalizeThreadName(value);
+    if (this.renaming.has(threadId))
+      throw new CodexError('RENAME_PENDING', '该会话正在修改名称，请稍后重试');
+    this.renaming.add(threadId);
+    const generation = this.generation;
+    try {
+      const revision = this.revision;
+      const read = record(await this.rpc('thread/read', { threadId, includeTurns: false }));
+      if (str(record(read.thread).id) !== threadId)
+        throw new CodexError('INVALID_THREAD', '无法确认要修改名称的会话，请刷新后重试');
+      const thread = this.remember(read.thread, revision);
+      assertAuthorized?.();
+      if (generation !== this.generation || !this._connection.connected)
+        throw new CodexError('DISCONNECTED', '连接已变化，尚未修改会话名称');
+      const nameRevision = this.threadNameRevisions.get(threadId);
+      await this.rpc('thread/name/set', { threadId, name }, true);
+      // A later name notification is authoritative even if it preceded this
+      // acknowledgement. Status events must not suppress the confirmed name.
+      const current = this.threads.get(threadId) ?? thread;
+      const renamed = {
+        ...current,
+        title: this.threadNameRevisions.get(threadId) === nameRevision ? name : current.title,
+      };
+      if (generation === this.generation) {
+        this.threads.set(threadId, renamed);
+        this.event({ type: 'thread.changed', thread: { ...renamed } });
+      }
+      return { thread: renamed };
+    } catch (error) {
+      if (error instanceof CodexError && error.code === 'CODEX_-32601')
+        throw new CodexError(
+          'RENAME_UNAVAILABLE',
+          '当前后端不支持修改会话名称，请更新 Codex 后重试',
+        );
+      throw error;
+    } finally {
+      this.renaming.delete(threadId);
+    }
+  }
   async send(input: SendInput, assertAuthorized?: () => void): Promise<unknown> {
+    this.assertPermissionsSettled(input.threadId);
     this.assertWritable(input.threadId);
     if (!input.text.trim() && !input.imagePaths?.length)
       throw new CodexError('INVALID_INPUT', '请输入消息或选择图片');
@@ -1410,12 +1634,14 @@ export class CodexAdapter extends EventEmitter {
           );
       assertAuthorized?.();
       this.assertWritable(input.threadId);
+      this.assertPermissionsSettled(input.threadId);
       const result = record(await this.rpc('turn/steer', { ...params, expectedTurnId }, true));
       return { turnId: str(result.turnId, expectedTurnId) };
     }
     const overrides = await this.settingOverrides(input.threadId, input);
     assertAuthorized?.();
     this.assertWritable(input.threadId);
+    this.assertPermissionsSettled(input.threadId);
     const result = await this.rpc('turn/start', { ...params, ...overrides }, true);
     this.settings.set(input.threadId, {
       ...this.settings.get(input.threadId),
@@ -1430,6 +1656,222 @@ export class CodexAdapter extends EventEmitter {
     this.assertWritable(threadId);
     return this.rpc('turn/interrupt', { threadId, turnId }, true);
   }
+  async rateLimits(): Promise<RateLimitsSnapshot> {
+    this.rateLimitObserved = true;
+    if (!this._connection.connected)
+      return { status: 'unavailable', buckets: [], message: '连接已断开，额度待刷新' };
+    if (this.rateLimitCache && Date.now() - this.rateLimitCache.at < 30_000)
+      return this.rateLimitCache.data;
+    if (this.rateLimitRead) return this.rateLimitRead;
+    const generation = this.generation;
+    const pending = (async (): Promise<RateLimitsSnapshot> => {
+      try {
+        // Notifications are sparse. Read the complete bucket set instead of
+        // inventing missing metadata or overwriting other models' quotas.
+        let revision: number,
+          raw: unknown,
+          attempts = 0;
+        do {
+          revision = this.rateLimitRevision;
+          raw = await this.rpc('account/rateLimits/read', { excludeResetCreditDetails: false });
+        } while (revision !== this.rateLimitRevision && ++attempts < 2);
+        if (generation !== this.generation)
+          return { status: 'unavailable', buckets: [], message: '连接已变化，额度待刷新' };
+        if (revision !== this.rateLimitRevision) {
+          const data: RateLimitsSnapshot = {
+            status: 'unavailable',
+            buckets: [],
+            message: '额度正在更新，请稍后刷新',
+          };
+          this.event({ type: 'rateLimits.updated', rateLimits: data });
+          return data;
+        }
+        const data = normalizeRateLimits(raw, Date.now());
+        this.rateLimitCache = { at: Date.now(), data };
+        this.event({ type: 'rateLimits.updated', rateLimits: data });
+        return data;
+      } catch {
+        const data: RateLimitsSnapshot = {
+          status: 'unavailable',
+          buckets: [],
+          message: '当前后端暂未提供可用额度，请稍后刷新',
+        };
+        if (generation === this.generation) {
+          this.rateLimitCache = { at: Date.now(), data };
+          this.event({ type: 'rateLimits.updated', rateLimits: data });
+        }
+        return data;
+      }
+    })();
+    this.rateLimitRead = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.rateLimitRead === pending) this.rateLimitRead = undefined;
+    }
+  }
+
+  async permissionOptions(threadId: string): Promise<PermissionOptions> {
+    if (!this._connection.connected || this.permissionUpdatesSupported === false)
+      return {
+        status: 'unavailable',
+        profiles: [],
+        message: this._connection.connected
+          ? '当前后端不支持直接切换权限模式'
+          : '连接已断开，权限选项待刷新',
+      };
+    const generation = this.generation;
+    try {
+      const read = record(await this.rpc('thread/read', { threadId, includeTurns: false }));
+      const cwd = str(record(read.thread).cwd);
+      if (!cwd)
+        return {
+          status: 'unavailable',
+          profiles: [],
+          message: '无法确认当前会话工作目录，暂不能切换权限模式',
+        };
+      const requirements = await this.rpc('configRequirements/read', {});
+      const profiles: unknown[] = [];
+      const seen = new Set<string>();
+      let cursor: string | null = null;
+      do {
+        const page = record(await this.rpc('permissionProfile/list', { cursor, limit: 100, cwd }));
+        if (!Array.isArray(page.data))
+          throw new CodexError('PROTOCOL_ERROR', '权限模式列表格式无效');
+        profiles.push(...page.data);
+        if (page.nextCursor !== null && typeof page.nextCursor !== 'string')
+          throw new CodexError('PROTOCOL_ERROR', '权限模式分页信息无效');
+        cursor = page.nextCursor as string | null;
+        if (cursor && (seen.has(cursor) || seen.size >= 20))
+          throw new CodexError('PROTOCOL_ERROR', '权限模式分页不完整');
+        if (cursor) seen.add(cursor);
+      } while (cursor);
+      if (generation !== this.generation)
+        return { status: 'unavailable', profiles: [], message: '连接已变化，权限选项待刷新' };
+      return {
+        status: 'ready',
+        updatedAt: Date.now(),
+        profiles: allowedPermissionProfiles(profiles, requirements),
+      };
+    } catch {
+      return {
+        status: 'unavailable',
+        profiles: [],
+        message: '无法验证后端允许的权限模式，请在电脑端处理',
+      };
+    }
+  }
+
+  private assertPermissionsSettled(threadId: string): void {
+    if (this.permissionChanges.has(threadId))
+      throw new CodexError('PERMISSIONS_PENDING', '权限切换尚未确认，请先同步核对后再操作');
+  }
+
+  async updatePermissions(
+    threadId: string,
+    profileId: string,
+    assertAuthorized?: () => void,
+  ): Promise<{ metadata: ThreadMetadata }> {
+    this.assertWritable(threadId);
+    if (this.permissionChanges.has(threadId))
+      throw new CodexError(
+        'PERMISSIONS_PENDING',
+        '上次权限切换仍待后端确认，请同步后核对，系统不会重发',
+      );
+    const change: PermissionChange = {
+      profileId,
+      generation: this.generation,
+      sent: false,
+      unknown: false,
+      confirmed: false,
+    };
+    this.permissionChanges.set(threadId, change);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      if (!this.resumed.has(threadId)) await this.subscribe(threadId);
+      this.assertWritable(threadId);
+      const options = await this.permissionOptions(threadId);
+      if (options.status !== 'ready')
+        throw new CodexError('PERMISSIONS_UNAVAILABLE', options.message ?? '权限模式暂不可用');
+      if (!options.profiles.some((profile) => profile.id === profileId))
+        throw new CodexError(
+          'PERMISSION_PROFILE_NOT_ALLOWED',
+          '该权限模式不在当前后端允许的列表中，请刷新选项',
+        );
+      const revision = this.revision;
+      const read = record(await this.rpc('thread/read', { threadId, includeTurns: false }));
+      const thread = this.remember(read.thread, revision);
+      const persistedActive = await this.refreshTurn(threadId);
+      assertAuthorized?.();
+      this.assertWritable(threadId);
+      if (change.generation !== this.generation || !this._connection.connected)
+        throw new CodexError('DISCONNECTED', '连接已变化，尚未切换权限');
+      if (
+        thread.status !== 'idle' ||
+        persistedActive ||
+        thread.activeTurnId ||
+        this.liveRuntime.get(threadId)?.status === 'active'
+      )
+        throw new CodexError('TURN_ACTIVE', '请等待当前任务结束后切换权限模式');
+      if (thread.canAcceptDirectInput === false)
+        throw new CodexError(
+          'INPUT_UNAVAILABLE',
+          '此会话的执行器不支持手机直接修改，请在电脑端处理',
+        );
+      const confirmation = new Promise<ThreadMetadata>((resolve, reject) => {
+        change.confirm = resolve;
+        timer = setTimeout(
+          () =>
+            reject(
+              new CodexError(
+                'OUTCOME_UNKNOWN',
+                '权限切换已发送，后端尚未确认。请同步核对，系统不会重发。',
+              ),
+            ),
+          this.timeout,
+        );
+      });
+      change.sent = true;
+      const response = this.rpc(
+        'thread/settings/update',
+        { threadId, permissions: profileId },
+        true,
+      ).then((value: unknown) => {
+        const raw = record(value);
+        if (raw.threadSettings) this.rememberSettings(threadId, raw.threadSettings);
+      });
+      const [, metadata] = await Promise.all([response, confirmation]);
+      this.permissionUpdatesSupported = true;
+      this.permissionChanges.delete(threadId);
+      const current = this.metadata.get(threadId) ?? metadata;
+      if (current.permissions?.permissionProfile?.id !== profileId)
+        throw new CodexError('PERMISSIONS_CHANGED', '权限已在另一端变化，请同步后核对当前模式');
+      return { metadata: current };
+    } catch (error) {
+      if (
+        change.sent &&
+        !change.confirmed &&
+        error instanceof CodexError &&
+        error.code === 'OUTCOME_UNKNOWN' &&
+        change.generation === this.generation
+      )
+        change.unknown = true;
+      else if (this.permissionChanges.get(threadId) === change)
+        this.permissionChanges.delete(threadId);
+      if (error instanceof CodexError && error.code === 'CODEX_-32601') {
+        this.permissionUpdatesSupported = false;
+        throw new CodexError(
+          'PERMISSIONS_UNAVAILABLE',
+          '当前后端不支持直接切换权限模式，请在电脑端处理',
+        );
+      }
+      throw error;
+    } finally {
+      if (timer) clearTimeout(timer);
+      change.confirm = undefined;
+    }
+  }
+
   async models(): Promise<ModelOption[]> {
     if (this.modelCache && Date.now() - this.modelCache.at < 60_000) return this.modelCache.data;
     const models: ModelOption[] = [],
@@ -1568,6 +2010,20 @@ export class CodexAdapter extends EventEmitter {
           decisions: ['accept', 'decline'],
         };
         break;
+      case 'mcpServer/elicitation/request': {
+        const confirmation = isMcpConfirmation(params);
+        request = {
+          id,
+          threadId,
+          kind: confirmation ? 'elicitation' : 'unsupported',
+          title: confirmation ? '工具访问审批' : '请在电脑端处理',
+          detail: confirmation
+            ? `${mcpConfirmationDetail(params)}\n\n允许仅针对本次请求，不保存长期授权。`
+            : '此 MCP 请求包含手机尚不支持的表单、验证或外部授权流程，请在电脑端处理。',
+          decisions: confirmation ? ['accept', 'decline', 'cancel'] : [],
+        };
+        break;
+      }
       case 'item/tool/requestUserInput':
         request = {
           id,
@@ -1616,12 +2072,133 @@ export class CodexAdapter extends EventEmitter {
     // them for a successful explicit retry, but never expose read-only controls.
     if (!this.readOnly.has(threadId)) this.event({ type: 'request.pending', request });
   }
+  private guardianReview(params: ObjectValue): void {
+    const threadId = str(params.threadId),
+      turnId = str(params.turnId),
+      reviewId = str(params.reviewId),
+      review = record(params.review);
+    if (!threadId || !turnId || !reviewId) return;
+    const id = `${this.generation}:guardian:${JSON.stringify([threadId, reviewId])}`;
+    if (review.status !== 'denied') {
+      if (this.approvals.delete(id))
+        this.event({
+          type: 'request.resolved',
+          threadId,
+          requestId: id,
+          ...(review.status === 'approved' ? {} : { reason: 'expired' as const }),
+        });
+      return;
+    }
+    if (this.settledGuardian.has(id) || this.approvals.has(id)) return;
+    const event = guardianDeniedEvent(params);
+    const request: PendingRequest = {
+      id,
+      threadId,
+      kind: 'guardian',
+      title: '批准一次重试',
+      detail: [
+        guardianActionDetail(params.action),
+        str(review.rationale) && `自动审查拒绝理由：${review.rationale}`,
+        str(review.riskLevel) && `风险等级：${review.riskLevel}`,
+        event && this.guardianApprovalSupported !== false
+          ? '批准仅允许此动作重试一次，不会更改会话的批准策略。'
+          : '当前后端或动作类型暂不支持手机批准，请在电脑端处理。',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      decisions:
+        event && this.guardianApprovalSupported !== false ? ['accept', 'decline'] : ['decline'],
+    };
+    this.approvals.set(id, {
+      wireId: id,
+      generation: this.generation,
+      request,
+      params: { event },
+      method: 'thread/approveGuardianDeniedAction',
+      responding: false,
+    });
+    // Match the desktop's bounded recent-denial list. Old denials never grow
+    // unbounded or become an automatic replay queue.
+    const existing = [...this.approvals.values()].filter(
+      (entry) => entry.request.threadId === threadId && entry.request.kind === 'guardian',
+    );
+    for (const previous of existing.slice(0, Math.max(0, existing.length - 10))) {
+      this.approvals.delete(previous.request.id);
+      this.settledGuardian.add(previous.request.id);
+      this.event({
+        type: 'request.resolved',
+        threadId,
+        requestId: previous.request.id,
+        reason: 'expired',
+      });
+    }
+    if (!this.readOnly.has(threadId)) this.event({ type: 'request.pending', request });
+  }
+
+  private async respondGuardian(approval: Approval, answer: RequestAnswer): Promise<unknown> {
+    const { request, params } = approval;
+    if (!answer.decision || !request.decisions?.includes(answer.decision) || answer.answers)
+      throw new CodexError('INVALID_DECISION', '该审批不支持此操作');
+    if (answer.decision === 'decline') {
+      this.approvals.delete(request.id);
+      this.settledGuardian.add(request.id);
+      this.event({ type: 'request.resolved', threadId: request.threadId, requestId: request.id });
+      return { dismissed: true };
+    }
+    if (!params.event)
+      throw new CodexError('UNSUPPORTED_REQUEST', '当前动作类型暂不支持手机批准，请在电脑端处理');
+    approval.responding = true;
+    approval.request = { ...request, responding: true };
+    this.event({ type: 'request.pending', request: approval.request });
+    try {
+      await this.rpc(
+        'thread/approveGuardianDeniedAction',
+        {
+          threadId: request.threadId,
+          event: params.event,
+        },
+        true,
+      );
+      this.guardianApprovalSupported = true;
+      this.approvals.delete(request.id);
+      this.settledGuardian.add(request.id);
+      this.event({ type: 'request.resolved', threadId: request.threadId, requestId: request.id });
+      return { approved: true };
+    } catch (error) {
+      // Unknown outcomes stay locked. Reconnection expires the token; neither
+      // a refresh nor another phone may replay an uncertain approval.
+      if (
+        error instanceof CodexError &&
+        error.code !== 'OUTCOME_UNKNOWN' &&
+        approval.generation === this.generation &&
+        this.approvals.has(request.id)
+      ) {
+        approval.responding = false;
+        const unsupported = error.code === 'CODEX_-32601';
+        if (unsupported) this.guardianApprovalSupported = false;
+        approval.request = {
+          ...request,
+          ...(unsupported
+            ? {
+                decisions: ['decline'],
+                detail: `${request.detail}\n\n当前后端未实现批准重试，请在电脑端处理。`,
+              }
+            : {}),
+        };
+        this.event({ type: 'request.pending', request: approval.request });
+        if (unsupported)
+          throw new CodexError('UNSUPPORTED_REQUEST', '当前后端未实现批准重试，请在电脑端处理');
+      }
+      throw error;
+    }
+  }
   async respond(requestId: string, answer: RequestAnswer): Promise<unknown> {
     const approval = this.approvals.get(requestId);
     if (!approval || approval.generation !== this.generation || approval.responding)
       throw new CodexError('REQUEST_EXPIRED', '该请求已过期或已在另一端处理，请刷新会话');
     const { request, params } = approval;
     this.assertWritable(request.threadId);
+    if (request.kind === 'guardian') return this.respondGuardian(approval, answer);
     let result: ObjectValue;
     if (request.kind === 'userInput') {
       const answers: Record<string, { answers: string[] }> = {};
@@ -1645,7 +2222,15 @@ export class CodexAdapter extends EventEmitter {
     else {
       if (!answer.decision || !request.decisions?.includes(answer.decision))
         throw new CodexError('INVALID_DECISION', '该审批不支持此操作');
-      if (request.kind === 'permissions') {
+      if (request.kind === 'elicitation') {
+        if (answer.answers !== undefined || !isMcpConfirmation(params))
+          throw new CodexError('INVALID_ANSWER', '此请求仅支持本次确认，不能附带表单回答');
+        result = {
+          action: answer.decision,
+          content: answer.decision === 'accept' ? {} : null,
+          _meta: null,
+        };
+      } else if (request.kind === 'permissions') {
         const requested = record(params.permissions),
           permissions: ObjectValue = {};
         if (answer.decision === 'accept') {
@@ -1657,6 +2242,8 @@ export class CodexAdapter extends EventEmitter {
     }
     // Lock synchronously before send: two phones cannot answer one request twice.
     approval.responding = true;
+    approval.request = { ...request, responding: true };
+    this.event({ type: 'request.pending', request: approval.request });
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
         () =>
@@ -1808,7 +2395,35 @@ export class CodexAdapter extends EventEmitter {
       thread = this.threads.get(threadId),
       turnId = str(params.turnId);
     switch (method) {
+      case 'thread/tokenUsage/updated': {
+        if (!threadId) return;
+        const previous = this.metadata.get(threadId) ?? {};
+        const tokenUsage = normalizeTokenUsage(params.tokenUsage, params.turnId, Date.now());
+        const metadata: ThreadMetadata = {
+          ...(previous.permissions ? { permissions: previous.permissions } : {}),
+          ...(tokenUsage ? { tokenUsage } : {}),
+        };
+        this.metadata.set(threadId, metadata);
+        this.event({ type: 'thread.metadata.updated', threadId, metadata });
+        return;
+      }
+      case 'item/autoApprovalReview/started':
+      case 'item/autoApprovalReview/completed':
+        this.guardianReview(params);
+        return;
+      case 'account/rateLimits/updated':
+      case 'account/updated':
+        this.rateLimitRevision++;
+        this.rateLimitCache = undefined;
+        if (method === 'account/updated')
+          this.event({
+            type: 'rateLimits.updated',
+            rateLimits: { status: 'unavailable', buckets: [], message: '账户已变化，额度待刷新' },
+          });
+        if (this.rateLimitObserved) void this.rateLimits();
+        return;
       case 'thread/started':
+        this.threadScanRemovals?.delete(str(record(params.thread).id));
         this.event({ type: 'thread.changed', thread: this.remember(params.thread) });
         return;
       case 'thread/status/changed':
@@ -1834,6 +2449,7 @@ export class CodexAdapter extends EventEmitter {
         if (thread) {
           thread.title = str(params.threadName, thread.title);
           this.event({ type: 'thread.changed', thread: { ...thread } });
+          this.threadNameRevisions.set(threadId, this.revision);
         }
         return;
       case 'thread/settings/updated':
@@ -1852,6 +2468,7 @@ export class CodexAdapter extends EventEmitter {
           if (method === 'turn/started' || !thread.activeTurnId || thread.activeTurnId === turn.id)
             thread.status = method === 'turn/started' ? 'active' : 'idle';
           thread.updatedAt = Date.now();
+          thread.lastActivityAt = thread.updatedAt;
           if (method === 'turn/started') thread.activeTurnId = str(turn.id);
           else if (!thread.activeTurnId || thread.activeTurnId === turn.id)
             delete thread.activeTurnId;
@@ -1874,6 +2491,19 @@ export class CodexAdapter extends EventEmitter {
             }
           if (turn.status === 'failed' || turn.status === 'interrupted')
             this.event({ type: 'item.updated', threadId, item: this.turnOutcome(turn) });
+          if (
+            threadId &&
+            str(turn.id) &&
+            (turn.status === 'completed' ||
+              turn.status === 'failed' ||
+              turn.status === 'interrupted')
+          )
+            this.event({
+              type: 'turn.completed',
+              threadId,
+              turnId: str(turn.id),
+              status: turn.status,
+            });
           this.event({ type: 'resync', threadId });
         }
         return;
@@ -1959,7 +2589,23 @@ export class CodexAdapter extends EventEmitter {
       case 'thread/closed':
       case 'thread/deleted':
       case 'thread/archived':
+        if (method !== 'thread/closed') {
+          this.threadScanRemovals?.add(threadId);
+          this.threads.delete(threadId);
+          this.threadRevisions.delete(threadId);
+          this.threadNameRevisions.delete(threadId);
+          this.liveRuntime.delete(threadId);
+        }
         this.resumed.delete(threadId);
+        this.metadata.delete(threadId);
+        this.permissionRevisions.delete(threadId);
+        this.event({ type: 'thread.metadata.updated', threadId, metadata: {} });
+        for (const [id, approval] of this.approvals)
+          if (approval.request.threadId === threadId) {
+            this.approvals.delete(id);
+            if (approval.request.kind === 'guardian') this.settledGuardian.add(id);
+            this.event({ type: 'request.resolved', threadId, requestId: id, reason: 'expired' });
+          }
         this.event({ type: 'resync', threadId });
         return;
       case 'error':

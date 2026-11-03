@@ -1,24 +1,29 @@
 // Native representation of shared/protocol.ts. Keep the wire field names stable.
 export type ThreadStatus = 'notLoaded' | 'idle' | 'active' | 'systemError';
 
-export interface ThreadSummary {
+export interface ThreadVisibilitySummary {
   id: string;
-  title: string;
-  preview: string;
-  cwd: string;
   status: ThreadStatus;
   activeTurnId?: string;
   updatedAt: number;
+  /** Backend recency or observed turn activity in Unix milliseconds, when known. */
+  lastActivityAt?: number;
+}
+export interface ThreadSummary extends ThreadVisibilitySummary {
+  title: string;
+  preview: string;
+  cwd: string;
   model?: string;
   source?: string;
+  isSubagent?: boolean;
   canAcceptDirectInput?: boolean;
 }
-
 export interface WorkspaceSummary {
   cwd: string;
   threadCount: number;
   activeCount: number;
   updatedAt: number;
+  visibilityThreads?: ThreadVisibilitySummary[];
 }
 
 export interface SessionSettings {
@@ -56,11 +61,12 @@ export interface InputQuestion {
 export interface PendingRequest {
   id: string;
   threadId: string;
-  kind: 'command' | 'fileChange' | 'permissions' | 'userInput' | 'unsupported';
+  kind: 'command' | 'fileChange' | 'permissions' | 'guardian' | 'elicitation' | 'userInput' | 'unsupported';
   title: string;
   detail: string;
   questions?: InputQuestion[];
   decisions?: string[];
+  responding?: boolean;
 }
 
 export interface QuestionAnswer {
@@ -90,7 +96,71 @@ export interface ThreadSnapshot {
   warning?: string;
   readOnly?: boolean;
   eventCursor?: SnapshotCursor;
+  metadata?: ThreadMetadata;
 }
+
+export interface TokenUsageBreakdown {
+  totalTokens?: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
+  outputTokens?: number;
+  reasoningOutputTokens?: number;
+}
+
+export interface ThreadTokenUsage {
+  updatedAt: number;
+  turnId?: string;
+  total?: TokenUsageBreakdown;
+  last?: TokenUsageBreakdown;
+  contextWindow?: number;
+  contextUsedTokens?: number;
+  contextRemainingTokens?: number;
+}
+
+export interface GranularApprovalPolicy {
+  sandboxApproval?: boolean;
+  rules?: boolean;
+  skillApproval?: boolean;
+  requestPermissions?: boolean;
+  mcpElicitations?: boolean;
+}
+
+export interface PermissionProfile {
+  id: string;
+  extends?: string;
+}
+
+export interface ThreadPermissions {
+  updatedAt: number;
+  approvalPolicy?: 'untrusted' | 'on-request' | 'never' | 'on-failure' | 'granular';
+  granular?: GranularApprovalPolicy;
+  approvalsReviewer?: 'user' | 'auto_review' | 'guardian_subagent';
+  sandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access' | 'external-sandbox';
+  networkAccess?: boolean;
+  writableRoots?: string[];
+  permissionProfile?: PermissionProfile;
+}
+
+export interface ThreadMetadata {
+  tokenUsage?: ThreadTokenUsage;
+  permissions?: ThreadPermissions;
+}
+
+export interface PermissionProfileOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+export interface PermissionOptions {
+  status: 'ready' | 'unavailable';
+  updatedAt?: number;
+  profiles: PermissionProfileOption[];
+  message?: string;
+}
+
+export interface PermissionUpdateReply { metadata: ThreadMetadata }
 
 export interface ModelOption {
   id: string;
@@ -98,6 +168,35 @@ export interface ModelOption {
   efforts: string[];
   defaultEffort?: string;
   isDefault?: boolean;
+}
+
+export interface WeeklyRateLimit {
+  remainingPercent: number;
+  resetsAt?: number;
+}
+
+export interface RateLimitBucket {
+  id: string;
+  label: string;
+  model?: string;
+  weekly?: WeeklyRateLimit;
+}
+
+export interface RateLimitsSnapshot {
+  status: 'ready' | 'unavailable';
+  updatedAt?: number;
+  buckets: RateLimitBucket[];
+  resetCredits?: RateLimitResetCredits;
+  message?: string;
+}
+export interface RateLimitResetExpiration {
+  count: number;
+  // Unix milliseconds; null means no expiration, absent means unknown.
+  expiresAt?: number | null;
+}
+export interface RateLimitResetCredits {
+  availableCount: number;
+  expirations?: RateLimitResetExpiration[];
 }
 
 export interface Project {
@@ -137,6 +236,7 @@ export interface Capabilities {
 export interface Bootstrap {
   device: Device;
   projects: Project[];
+  projectsWarning?: string;
   connection: ConnectionState;
   capabilities: Capabilities;
 }
@@ -144,6 +244,7 @@ export interface Bootstrap {
 // ArkTS uses an explicit event shape instead of structural discriminated unions.
 // The receiver checks each variant's required fields before applying it.
 export interface GatewayEvent {
+  notificationEligible?: boolean;
   type: string;
   connection?: ConnectionState;
   thread?: ThreadSummary;
@@ -151,9 +252,13 @@ export interface GatewayEvent {
   item?: ConversationItem;
   itemId?: string;
   turnId?: string;
+  status?: 'completed' | 'failed' | 'interrupted';
   delta?: string;
   request?: PendingRequest;
   requestId?: string;
+  reason?: 'expired';
+  rateLimits?: RateLimitsSnapshot;
+  metadata?: ThreadMetadata;
 }
 
 export interface EventEnvelope {
