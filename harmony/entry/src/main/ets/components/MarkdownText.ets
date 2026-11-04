@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { MarkdownBlock, MarkdownCell, MarkdownRow, MarkdownRun, parseMarkdown, safeMarkdownUrl } from '../model/LightMarkdown';
-import { BORDER, GREEN, INK, MUTED, PAGE_BACKGROUND } from './Theme';
+import { BORDER, CARD_BACKGROUND, CODE_BACKGROUND, GREEN, HAIRLINE, INK, MUTED, RADIUS_CONTROL } from './Theme';
 
 @Component
 export struct MarkdownText {
@@ -43,15 +43,15 @@ export struct MarkdownText {
         if (entry.kind === 'code') {
           Column({ space: 4 }) {
             if (entry.marker) {
-              Text(entry.marker).fontSize(10).fontColor(MUTED).width('100%')
+              Text(entry.marker).fontSize(12).fontColor(MUTED).width('100%')
             }
             Scroll() {
               Text(entry.text || ' ')
                 .fontSize(13).lineHeight(20).fontFamily('monospace').fontColor(INK)
                 .copyOption(CopyOptions.LocalDevice)
             }.scrollable(ScrollDirection.Horizontal).width('100%').scrollBar(BarState.Auto)
-          }.width('100%').alignItems(HorizontalAlign.Start).padding(10)
-            .backgroundColor(PAGE_BACKGROUND).borderRadius(8).border({ width: 1, color: BORDER })
+          }.width('100%').alignItems(HorizontalAlign.Start).padding(12)
+            .backgroundColor(CODE_BACKGROUND).borderRadius(RADIUS_CONTROL)
         } else if (entry.kind === 'table') {
           Scroll() {
             Column() {
@@ -63,12 +63,12 @@ export struct MarkdownText {
                     }.width(160).padding(8).alignItems(HorizontalAlign.Start)
                   }, (cell: MarkdownCell, cellIndex: number) => `${cellIndex}`)
                 }.alignItems(VerticalAlign.Top).width(entry.rows[0].cells.length * 160)
-                  .backgroundColor(rowIndex === 0 ? PAGE_BACKGROUND : Color.Transparent)
-                  .border({ width: { bottom: 1 }, color: BORDER })
+                  .backgroundColor(rowIndex === 0 ? CODE_BACKGROUND : CARD_BACKGROUND)
+                  .border({ width: { bottom: 0.5 }, color: HAIRLINE })
               }, (row: MarkdownRow, rowIndex: number) => `${rowIndex}`)
             }
           }.scrollable(ScrollDirection.Horizontal).width('100%').scrollBar(BarState.Auto)
-            .border({ width: 1, color: BORDER }).borderRadius(6)
+            .backgroundColor(CARD_BACKGROUND).border({ width: 0.5, color: HAIRLINE }).borderRadius(10).clip(true)
         } else if (entry.kind === 'rule') {
           Divider().color(BORDER).margin({ top: 3, bottom: 3 })
         } else if (entry.kind === 'list') {

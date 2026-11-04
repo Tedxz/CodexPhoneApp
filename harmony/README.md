@@ -40,6 +40,8 @@ harmony/entry/build/default/outputs/default/entry-default-unsigned.hap
 
 建议在被 Git 忽略的本地副本中配置签名，保留其私有 `build-profile.json5`，仓库内的同名文件保持无签名。首次安装可通过 DevEco 的签名流程完成开发者登录，并为目标设备生成匹配的开发证书和 profile；不要将签名配置、证书或私钥复制回公开源码。
 
+签名配置应保存在持久目录，例如项目中已被 Git 忽略的 `signing/`，并限制为当前用户可读写。不要把唯一副本放在 `/tmp` 或 `/private/tmp`；这些临时目录不能作为长期存储。保留原证书、密钥、profile 及对应的加密密码配置，避免后续更新时重新生成签名身份。
+
 覆盖升级已有真机安装时，应复用原签名材料，并在安装前核对签名公钥及其对应的完整 `appId` 与旧版一致。即使 `bundleName`、UID 和首次安装时间保持不变，新签名仍可能改变 `appId`，导致应用无法读取原 Asset Store 中的 Server 连接与登录凭据。独立分发自己的应用时，可在本地工程中设置自己的包名并重新配置签名；这将成为独立安装，不能当作原应用的覆盖升级。
 
 可执行 `bash scripts/harmony-build.sh release` 构建 release 模式；发布分发还需相应签名与发布配置。本工程要求 HarmonyOS 7 / API 26，使用该版本的原生 WebSocket Origin 端口支持，不支持旧系统。
@@ -81,6 +83,8 @@ npm start
 网关协议见 [API 文档](../docs/API.md)，网页与原生应用共用同一后端。原生类型保留 `shared/protocol.ts` 的字段名，协议变更时须同步更新。
 
 ## 验证
+
+界面沿用绿色强调色，聊天正文与代码区优先保证可读性。API 26 的沉浸光感仅显式用于已有半模态面板、选择器与下拉菜单：面板使用 `ULTRA_THICK`，选择器使用 `REGULAR`，菜单使用 `THICK`，强度跟随系统设置。自定义顶栏和输入区使用轻量表面样式，没有增加底部导航、主题调节入口或持续光效动画。设计参考：[沉浸光感规范](https://developer.huawei.com/consumer/cn/doc/doccenter-ux-design/immersivelight-0000002612101053)。
 
 ```sh
 npm run check

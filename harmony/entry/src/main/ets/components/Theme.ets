@@ -1,11 +1,21 @@
-export const PAGE_BACKGROUND: string = '#F6F7F2';
+// Content stays opaque and quiet; system materials are reserved for transient controls.
+export const PAGE_BACKGROUND: string = '#F3F6F4';
 export const CARD_BACKGROUND: string = '#FFFFFF';
-export const INK: string = '#243A32';
-export const MUTED: string = '#738178';
-export const GREEN: string = '#315D4B';
-export const PALE_GREEN: string = '#E7EEE5';
-export const BORDER: string = '#E0E6DC';
+export const SURFACE_SUBTLE: string = '#EDF2EF';
+export const CODE_BACKGROUND: string = '#E9EFEB';
+export const INK: string = '#20382D';
+export const MUTED: string = '#586B61';
+export const GREEN: string = '#285C46';
+export const PALE_GREEN: string = '#E3EEE7';
+export const BORDER: string = '#D4DFD8';
+export const HAIRLINE: string = '#DCE5DF';
 export const ERROR: string = '#A34535';
+export const ERROR_BACKGROUND: string = '#F9EDE7';
+export const WARNING: string = '#70521B';
+export const WARNING_BACKGROUND: string = '#FFF3D6';
+export const RADIUS_CARD: number = 20;
+export const RADIUS_CONTROL: number = 14;
+export const RADIUS_FIELD: number = 24;
 
 export function workspaceName(path: string): string {
   if (!path) return '未指定工作路径';

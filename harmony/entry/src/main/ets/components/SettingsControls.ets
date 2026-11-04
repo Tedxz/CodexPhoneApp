@@ -1,5 +1,6 @@
+import { uiMaterial } from '@kit.ArkUI';
 import { ModelOption, SessionSettings } from '../model/Protocol';
-import { BORDER, CARD_BACKGROUND, GREEN, MUTED } from './Theme';
+import { GREEN, MUTED, RADIUS_CONTROL } from './Theme';
 
 @Component
 export struct SettingsControls {
@@ -10,6 +11,13 @@ export struct SettingsControls {
   onModel: (value: string) => void = () => {};
   onEffort: (value: string) => void = () => {};
   onMode: (value: string) => void = () => {};
+  private fieldMaterial: uiMaterial.Material = new uiMaterial.ImmersiveMaterial({
+    style: uiMaterial.ImmersiveStyle.REGULAR,
+    applyShadow: false
+  });
+  private menuMaterial: uiMaterial.Material = new uiMaterial.ImmersiveMaterial({
+    style: uiMaterial.ImmersiveStyle.THICK
+  });
 
   private modelOptions(): SelectOption[] {
     const result: SelectOption[] = [{ value: '沿用电脑设置' }];
@@ -39,50 +47,51 @@ export struct SettingsControls {
   }
 
   build() {
-    Column({ space: 8 }) {
-      Row({ space: 8 }) {
-        Text('模型').fontSize(11).fontColor(MUTED).width(36)
+    Column({ space: 10 }) {
+      Row({ space: 10 }) {
+        Text('模型').fontSize(12).fontColor(MUTED).width(36)
         Select(this.modelOptions())
           .selected(this.modelIndex())
           .value(this.modelLabel())
-          .font({ size: 13 })
+          .font({ size: 14 })
           .fontColor(GREEN)
-          .backgroundColor(CARD_BACKGROUND)
-          .borderRadius(10)
-          .height(44)
+          .systemMaterial(this.fieldMaterial)
+          .menuSystemMaterial(this.menuMaterial)
+          .borderRadius(RADIUS_CONTROL)
+          .height(48)
           .layoutWeight(1)
           .enabled(!this.disabled)
           .onSelect((index: number) => this.onModel(index > 0 ? this.models[index - 1].id : ''))
       }
-      Row({ space: 8 }) {
-        Text('推理').fontSize(11).fontColor(MUTED).width(36)
+      Row({ space: 10 }) {
+        Text('推理').fontSize(12).fontColor(MUTED).width(36)
         Select(this.effortOptions())
           .selected(this.settings.effort ? this.efforts().indexOf(this.settings.effort) + 1 : 0)
           .value(this.settings.effort || 'default')
-          .font({ size: 13 })
+          .font({ size: 14 })
           .fontColor(GREEN)
-          .backgroundColor(CARD_BACKGROUND)
-          .borderRadius(10)
-          .height(44)
+          .systemMaterial(this.fieldMaterial)
+          .menuSystemMaterial(this.menuMaterial)
+          .borderRadius(RADIUS_CONTROL)
+          .height(48)
           .layoutWeight(1)
           .enabled(!this.disabled)
           .onSelect((index: number) => this.onEffort(index > 0 ? this.efforts()[index - 1] : ''))
         Select([{ value: '执行' }, { value: 'Plan · 规划' }])
           .selected(this.settings.mode === 'plan' ? 1 : 0)
-          .value(this.settings.mode === 'plan' ? 'Plan · 规划' : '执行')
-          .font({ size: 13 })
+          .value(this.settings.mode === 'plan' ? 'Plan' : '执行')
+          .font({ size: 14 })
           .fontColor(GREEN)
-          .backgroundColor(CARD_BACKGROUND)
-          .borderRadius(10)
-          .height(44)
+          .systemMaterial(this.fieldMaterial)
+          .menuSystemMaterial(this.menuMaterial)
+          .borderRadius(RADIUS_CONTROL)
+          .height(48)
           .layoutWeight(1)
           .enabled(!this.disabled && this.planAvailable)
           .onSelect((index: number) => this.onMode(index === 1 ? 'plan' : 'default'))
       }
     }
     .width('100%')
-    .padding(10)
-    .border({ width: 1, color: BORDER })
-    .borderRadius(14)
+    .padding({ top: 4, bottom: 4 })
   }
 }
