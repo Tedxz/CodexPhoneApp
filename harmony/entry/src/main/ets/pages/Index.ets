@@ -25,6 +25,13 @@ interface TimelineAnchor {
   itemTop?: number;
 }
 
+interface ComposerAnchor {
+  x: number;
+  y: number;
+  right: number;
+  bottom: number;
+}
+
 @Entry
 @Component
 struct Index {
@@ -40,6 +47,13 @@ struct Index {
   private anchorTimer: number = -1;
   private timeline: Scroller = new Scroller();
   @State followLatest: boolean = true;
+  @State composerHeight: number = 0;
+  @State composerTailHeight: number = 0;
+  @State composerCollapsed: boolean = false;
+  @State composerAnchor: ComposerAnchor = { x: 0, y: 0, right: 24, bottom: 18 };
+  private composerArea: Area | undefined = undefined;
+  private sendButtonArea: Area | undefined = undefined;
+  private composerFocused: boolean = false;
   private timelineTimer: number = -1;
   private readingTimer: number = -1;
   private firstVisibleMessage: number = 0;
@@ -265,6 +279,7 @@ struct Index {
     this.expandedActivityGroups = [];
     this.expandedTools = [];
     this.lastTimelineRows = [];
+    this.composerCollapsed = false;
     clearTimeout(this.anchorTimer);
   }
 
@@ -357,7 +372,51 @@ struct Index {
     clearTimeout(this.anchorTimer);
     this.questionNavigation = false;
     this.followLatest = true;
+    this.setComposerCollapsed(false);
     this.timeline.scrollEdge(Edge.Bottom);
+  }
+
+  private setComposerCollapsed(collapsed: boolean): void {
+    if (this.composerCollapsed === collapsed) return;
+    // Keep the text editor mounted while the keyboard or an in-flight action needs it.
+    if (collapsed && (this.composerFocused || this.store.sending || this.store.uploading)) return;
+    this.getUIContext().animateTo({ duration: 220, curve: Curve.EaseInOut }, () => {
+      this.composerCollapsed = collapsed;
+    });
+  }
+
+  private updateComposerAnchor(): void {
+    const composer = this.composerArea;
+    const button = this.sendButtonArea;
+    if (this.composerCollapsed || !composer || !button) return;
+    // Area reports layout coordinates in vp, unaffected by the scale transition.
+    const left = Number(button.globalPosition.x) - Number(composer.globalPosition.x);
+    const top = Number(button.globalPosition.y) - Number(composer.globalPosition.y);
+    const x = left + Number(button.width) / 2;
+    const y = top + Number(button.height) / 2;
+    const right = Number(composer.width) - left - Number(button.width);
+    const bottom = Number(composer.height) - top - Number(button.height);
+    if (![x, y, right, bottom].every((value: number) => Number.isFinite(value) && value >= 0) ||
+      Number(button.width) <= 0 || Number(button.height) <= 0) return;
+    const previous = this.composerAnchor;
+    if (Math.abs(previous.x - x) < 0.5 && Math.abs(previous.y - y) < 0.5 &&
+      Math.abs(previous.right - right) < 0.5 && Math.abs(previous.bottom - bottom) < 0.5) return;
+    this.composerAnchor = { x, y, right, bottom };
+  }
+
+  private settleTimelineLayout(): void {
+    this.scheduleReadingContext();
+    // A resized keyboard or composer only follows the tail when the reader was already there.
+    if (!this.followLatest || this.questionNavigation || this.store.screen !== 'chat' || this.timelineTimer >= 0) return;
+    const scope = this.store.chatScope;
+    const generation = this.timelineGeneration;
+    this.timelineTimer = setTimeout(() => {
+      this.timelineTimer = -1;
+      if (scope === this.store.chatScope && generation === this.timelineGeneration &&
+        this.store.screen === 'chat' && this.followLatest && !this.questionNavigation) {
+        this.timeline.scrollEdge(Edge.Bottom);
+      }
+    }, 80);
   }
 
   private scheduleReadingContext(): void {
@@ -555,6 +614,7 @@ struct Index {
         Text('查看 ›').fontSize(12).fontColor(GREEN)
       }.width('100%')
     }.id('pending-async-questions').width('100%').height(44)
+      .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
       .padding({ left: 14, right: 14 }).backgroundColor(PALE_GREEN).borderRadius(12)
       .accessibilityText(`${this.store.pendingActionLabel}，查看待处理列表`)
       .onClick(() => {
@@ -1160,8 +1220,8 @@ struct Index {
           .height(44)
           .fontSize(14)
           .fontWeight(this.store.mode === 'all' ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(this.store.mode === 'all' ? INK : MUTED)
-          .backgroundColor(this.store.mode === 'all' ? CARD_BACKGROUND : Color.Transparent)
+          .fontColor(this.store.mode === 'all' ? CARD_BACKGROUND : GREEN)
+          .backgroundColor(this.store.mode === 'all' ? GREEN : Color.Transparent)
           .onClick(() => this.store.setMode('all'))
         Button('工作路径')
           .id('browse-workspaces')
@@ -1169,8 +1229,8 @@ struct Index {
           .height(44)
           .fontSize(14)
           .fontWeight(this.store.mode === 'workspaces' ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(this.store.mode === 'workspaces' ? INK : MUTED)
-          .backgroundColor(this.store.mode === 'workspaces' ? CARD_BACKGROUND : Color.Transparent)
+          .fontColor(this.store.mode === 'workspaces' ? CARD_BACKGROUND : GREEN)
+          .backgroundColor(this.store.mode === 'workspaces' ? GREEN : Color.Transparent)
           .onClick(() => this.store.setMode('workspaces'))
       }
       .padding(4)
@@ -1289,20 +1349,40 @@ struct Index {
     }
     .width('100%')
     .padding({ left: 24, right: 24, top: 12, bottom: 12 })
-    .backgroundColor(PAGE_BACKGROUND)
-    .border({ width: { top: 0.5 }, color: HAIRLINE })
+  }
+
+  @Builder
+  collapsedComposer() {
+    Row() {
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.composer_send')).width(21).height(21).accessibilityLevel('no')
+      }
+      .id('expand-message-composer')
+      .width(44).height(44).padding(0).backgroundColor(GREEN)
+      .shadow({ radius: 12, color: '#1420382D', offsetX: 0, offsetY: 3 })
+      .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
+      .accessibilityText('展开输入框')
+      .onClick(() => this.setComposerCollapsed(false))
+      .transition(TransitionEffect.OPACITY)
+    }.width('100%').justifyContent(FlexAlign.End)
+      // Keep the button at the same center while the input area folds into it.
+      .padding({ left: 16, right: this.composerAnchor.right, top: 6, bottom: this.composerAnchor.bottom })
+      .hitTestBehavior(HitTestMode.Transparent)
   }
 
   @Builder
   composer() {
     Column({ space: 10 }) {
       if (this.controlsOpen) {
-        SettingsControls({ models: this.store.models, settings: this.store.settings,
-          disabled: this.store.readOnly || !this.store.ready || this.store.sending || this.store.snapshot?.thread.status === 'active',
-          planAvailable: !!this.store.boot?.capabilities.planMode,
-          onModel: (value: string) => this.store.setModel(value),
-          onEffort: (value: string) => this.store.setEffort(value),
-          onMode: (value: string) => this.store.setSessionMode(value) })
+        Column() {
+          SettingsControls({ models: this.store.models, settings: this.store.settings,
+            disabled: this.store.readOnly || !this.store.ready || this.store.sending || this.store.snapshot?.thread.status === 'active',
+            planAvailable: !!this.store.boot?.capabilities.planMode,
+            onModel: (value: string) => this.store.setModel(value),
+            onEffort: (value: string) => this.store.setEffort(value),
+            onMode: (value: string) => this.store.setSessionMode(value) })
+        }.width('100%').padding(10).backgroundColor(CARD_BACKGROUND).borderRadius(RADIUS_CARD)
+          .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
       }
       if (this.store.attachments.length > 0) {
         Scroll() {
@@ -1318,7 +1398,9 @@ struct Index {
               }
             }, (attachment: Attachment) => attachment.id)
           }
-        }.scrollable(ScrollDirection.Horizontal).width('100%')
+        }.scrollable(ScrollDirection.Horizontal).width('100%').padding(8)
+          .backgroundColor(CARD_BACKGROUND).borderRadius(RADIUS_CONTROL)
+          .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
       }
       Column({ space: 0 }) {
         TextArea({ text: this.store.draft,
@@ -1331,6 +1413,8 @@ struct Index {
           .backgroundColor(Color.Transparent)
           .borderRadius(0)
           .enabled(!this.store.readOnly)
+          .onFocus(() => { this.composerFocused = true; })
+          .onBlur(() => { this.composerFocused = false; })
           .onChange((value: string) => this.store.setDraft(value))
         Row({ space: 4 }) {
           Button({ type: ButtonType.Normal }) {
@@ -1387,6 +1471,10 @@ struct Index {
             }
           }
           .id('send-message')
+          .onAreaChange((_oldArea: Area, area: Area) => {
+            this.sendButtonArea = area;
+            this.updateComposerAnchor();
+          })
           .padding(0).height(44).width(44).backgroundColor(GREEN)
           .enabled(!this.store.readOnly && this.store.ready && !this.store.busy && !this.store.sending && !this.store.uploading && !this.store.permissionChangeState &&
             this.store.snapshot?.thread.canAcceptDirectInput !== false &&
@@ -1395,22 +1483,32 @@ struct Index {
           .onClick(() => this.store.send())
         }
         .width('100%').padding({ left: 6, right: 8, bottom: 8 })
+        if (!this.store.readOnly && this.store.snapshot?.thread.canAcceptDirectInput === false) {
+          Text('此会话暂不接受远程输入，请在电脑处理。')
+            .fontSize(12).fontColor(MUTED).width('100%').padding({ left: 16, right: 16, bottom: 10 })
+        }
+        if (this.store.permissionChangeState) {
+          Text(this.store.permissionChangeState === 'sending' ? '正在更新权限，完成后可发送消息。' : '权限变更结果待确认，请打开用量与权限面板核对后再发送。')
+            .fontSize(12).lineHeight(18).fontColor(MUTED).width('100%').padding({ left: 16, right: 16, bottom: 10 })
+        }
       }
-      .width('100%').backgroundColor(CARD_BACKGROUND)
-      .border({ width: 0.5, color: HAIRLINE }).borderRadius(RADIUS_FIELD)
-      .shadow({ radius: 16, color: '#1020382D', offsetX: 0, offsetY: 3 })
-      if (!this.store.readOnly && this.store.snapshot?.thread.canAcceptDirectInput === false) {
-        Text('此会话暂不接受远程输入，请在电脑处理。')
-          .fontSize(12).fontColor(MUTED).width('100%')
-      }
-      if (this.store.permissionChangeState) {
-        Text(this.store.permissionChangeState === 'sending' ? '正在更新权限，完成后可发送消息。' : '权限变更结果待确认，请打开用量与权限面板核对后再发送。')
-          .fontSize(12).lineHeight(18).fontColor(MUTED).width('100%')
-      }
+      // Keep the material on the input card so the surrounding timeline stays clear.
+      .width('100%')
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN, { colorMode: ThemeColorMode.LIGHT })
+      .border({ width: 0.5, color: '#80FFFFFF' }).borderRadius(RADIUS_FIELD)
+      .shadow({ radius: 12, color: '#1420382D', offsetX: 0, offsetY: 3 })
+      .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
     }
     .width('100%')
     .padding({ left: 16, right: 16, top: 6, bottom: 10 })
-    .backgroundColor(PAGE_BACKGROUND)
+    .hitTestBehavior(HitTestMode.Transparent)
+    .onAreaChange((_oldArea: Area, area: Area) => {
+      this.composerArea = area;
+      this.updateComposerAnchor();
+    })
+    .transition(TransitionEffect.OPACITY.combine(TransitionEffect.scale({
+      x: 0.01, y: 0.01, centerX: this.composerAnchor.x || '100%', centerY: this.composerAnchor.y || '100%'
+    })))
   }
 
   @Builder
@@ -1505,13 +1603,13 @@ struct Index {
           .fontSize(12).lineHeight(18).fontColor(MUTED).width('100%')
       }.width('100%').padding({ left: 20, right: 20, top: 4, bottom: 10 }).backgroundColor(PALE_GREEN)
     }
-    if (this.store.loading && !this.store.snapshot) {
-      Column({ space: 12 }) {
-        LoadingProgress().width(36).height(36).color(GREEN)
-        Text('正在同步会话…').fontSize(14).fontColor(MUTED)
-      }.layoutWeight(1).width('100%').justifyContent(FlexAlign.Center)
-    } else {
-      Stack({ alignContent: Alignment.BottomEnd }) {
+    Stack({ alignContent: Alignment.BottomEnd }) {
+      if (this.store.loading && !this.store.snapshot) {
+        Column({ space: 12 }) {
+          LoadingProgress().width(36).height(36).color(GREEN)
+          Text('正在同步会话…').fontSize(14).fontColor(MUTED)
+        }.height('100%').width('100%').justifyContent(FlexAlign.Center)
+      } else {
         List({ space: 14, scroller: this.timeline }) {
           if (this.store.snapshot?.nextCursor) {
             ListItem() {
@@ -1555,19 +1653,26 @@ struct Index {
             Row({ space: 6 }) {
               Text(this.store.snapshot?.thread.status === 'active' ? '●' : '·').fontSize(10).fontColor(GREEN)
               Text(threadStatus(this.store.snapshot?.thread.status || 'idle')).fontSize(12).fontColor(MUTED)
-            }.width('100%').padding({ left: 12, right: 8 })
+            }.width('100%').padding({ left: 12, right: 8, bottom: this.composerTailHeight + 8 })
           }
         }
         .id('conversation-timeline')
         .height('100%')
         .width('100%')
-        .padding({ left: 16, right: 16, bottom: 10 })
+        // Only the final ListItem reserves room for the floating controls. The viewport stays full height.
+        .padding({ left: 16, right: 16 })
+        // Extend message painting under the system gesture bar, without moving the floating controls.
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+        .clipContent(ContentClipMode.SAFE_AREA)
         .scrollBar(BarState.Off)
-        .onDidScroll((_offset: number, state: ScrollState) => {
+        .onDidScroll((offset: number, state: ScrollState) => {
           if (state !== ScrollState.Idle) {
             clearTimeout(this.anchorTimer);
             this.questionNavigation = false;
             this.followLatest = this.timeline.isAtEnd();
+            if (this.followLatest) this.setComposerCollapsed(false);
+            // Fling also includes programmatic scrolling; only a direct drag can collapse the editor.
+            else if (state === ScrollState.Scroll && offset < -0.5) this.setComposerCollapsed(true);
           }
           this.updateReadingContext();
         })
@@ -1576,11 +1681,19 @@ struct Index {
           this.updateReadingContext();
         })
         .onScrollStop(() => {
-          if (!this.questionNavigation) this.followLatest = this.timeline.isAtEnd();
+          if (!this.questionNavigation) {
+            this.followLatest = this.timeline.isAtEnd();
+            if (this.followLatest) this.setComposerCollapsed(false);
+          }
           this.updateReadingContext();
         })
-        .onAreaChange(() => this.scheduleReadingContext())
-        .onReachEnd(() => { if (!this.questionNavigation) this.followLatest = true; })
+        .onAreaChange(() => this.settleTimelineLayout())
+        .onReachEnd(() => {
+          if (!this.questionNavigation) {
+            this.followLatest = true;
+            this.setComposerCollapsed(false);
+          }
+        })
         .onAppear(() => {
           this.syncActivityScope();
           this.lastTimelineRows = this.timelineRows();
@@ -1595,6 +1708,8 @@ struct Index {
           }, 80);
         })
         .onDisAppear(() => {
+          clearTimeout(this.timelineTimer);
+          this.timelineTimer = -1;
           this.timelineGeneration++;
           this.expandedActivityGroups = [];
           this.activityScope = '';
@@ -1608,6 +1723,8 @@ struct Index {
           this.quotaScope = '';
           clearTimeout(this.quotaNavigationTimer);
           this.questionNavigation = false;
+          this.composerCollapsed = false;
+          this.composerFocused = false;
           clearTimeout(this.questionJumpTimer);
           clearTimeout(this.readingTimer);
         })
@@ -1617,30 +1734,48 @@ struct Index {
             .justifyContent(FlexAlign.Start).hitTestBehavior(HitTestMode.Transparent)
         }
         if (!this.followLatest) {
-          Button({ type: ButtonType.Capsule }) {
-            Row({ space: 4 }) {
-              Image($r('app.media.composer_latest')).width(16).height(16).accessibilityLevel('no')
-              Text('最新消息').fontSize(12).fontColor(GREEN)
-            }
+          Button({ type: ButtonType.Circle }) {
+            Image($r('app.media.composer_latest')).width(20).height(20).accessibilityLevel('no')
           }
           .id('jump-to-latest')
-          .height(44).padding({ left: 16, right: 16 }).backgroundColor(CARD_BACKGROUND)
+          .width(44).height(44).padding(0).backgroundColor(CARD_BACKGROUND)
           .shadow({ radius: 12, color: '#1020382D', offsetX: 0, offsetY: 2 })
-          .border({ width: 0.5, color: HAIRLINE }).margin({ right: 20, bottom: 12 })
+          .border({ width: 0.5, color: HAIRLINE })
+          .margin({ right: this.composerAnchor.right + (this.composerCollapsed ? 56 : 0),
+            bottom: this.composerCollapsed ? this.composerAnchor.bottom : this.composerHeight + 12 })
+          .animation({ duration: 220, curve: Curve.EaseInOut })
           .accessibilityText('跳到最新消息')
           .onClick(() => this.jumpToLatest())
         }
-      }.layoutWeight(1).width('100%').clip(true)
-      .bindSheet(this.userOriginalOpen, this.userOriginal(), {
-        height: '70%', title: { title: '用户消息' }, systemMaterial: this.sheetMaterial,
-        onDisappear: () => { this.userOriginalOpen = false; }
-      })
-    }
-    if (this.store.pendingActionCount > 0) {
-      Column() { this.pendingQuestionBar() }
-        .width('100%').padding({ left: 16, right: 16, top: 4, bottom: 0 })
-    }
-    this.composer()
+      }
+      Column() {
+        if (this.store.pendingActionCount > 0) {
+          Column() { this.pendingQuestionBar() }
+            .width('100%').padding({ left: 16, right: 16, top: 4 })
+            .hitTestBehavior(HitTestMode.Transparent)
+        }
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          if (this.composerCollapsed) {
+            this.collapsedComposer()
+          } else {
+            this.composer()
+          }
+        }.width('100%').hitTestBehavior(HitTestMode.Transparent)
+      }.id('chat-composer-overlay').width('100%')
+        .hitTestBehavior(HitTestMode.Transparent)
+        .onAreaChange((_oldArea: Area, area: Area) => {
+          const height = Number(area.height);
+          if (!Number.isFinite(height) || height <= 0 || Math.abs(height - this.composerHeight) < 0.5) return;
+          this.composerHeight = height;
+          // Folding must not shorten the list and clamp the reading position back to the end.
+          if (!this.composerCollapsed) this.composerTailHeight = height;
+          this.settleTimelineLayout();
+        })
+    }.layoutWeight(1).width('100%').clip(false)
+    .bindSheet(this.userOriginalOpen, this.userOriginal(), {
+      height: '70%', title: { title: '用户消息' }, systemMaterial: this.sheetMaterial,
+      onDisappear: () => { this.userOriginalOpen = false; }
+    })
   }
 
   @Builder

@@ -41,7 +41,7 @@ export default class EntryAbility extends UIAbility {
     const mainWindow = this.mainWindow;
     if (!mainWindow) return;
     try {
-      // Index extends only its background into the safe area; controls keep their normal insets.
+      // Chat content can draw behind the gesture bar; controls keep their normal safe-area insets.
       await mainWindow.setWindowSystemBarProperties({
         statusBarColor: '#00000000',
         statusBarContentColor: INK,
