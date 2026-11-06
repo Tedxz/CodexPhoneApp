@@ -248,10 +248,10 @@ export class CodexAdapter extends EventEmitter {
   private rateLimitRead?: Promise<RateLimitsSnapshot>;
   private rateLimitRevision = 0;
   private rateLimitObserved = false;
-  private workspaceScan?: Promise<WorkspaceSummary[]>;
-  private threadScan?: Promise<ThreadSummary[]>;
+  private workspaceScans = new Map<boolean, Promise<WorkspaceSummary[]>>();
+  private threadScans = new Map<boolean, Promise<ThreadSummary[]>>();
   /** Catalog removals need protection only while a paginated scan is in flight. */
-  private threadScanRemovals?: Set<string>;
+  private threadScanRemovals = new Set<Set<string>>();
   private itemsListSupported: boolean | undefined;
   private _connection: ConnectionState = {
     connected: false,
@@ -552,7 +552,11 @@ export class CodexAdapter extends EventEmitter {
       else this.notification(msg.method, record(msg.params));
     }
   }
-  private remember(raw: unknown, readRevision = Number.POSITIVE_INFINITY): ThreadSummary {
+  private remember(
+    raw: unknown,
+    readRevision = Number.POSITIVE_INFINITY,
+    cache = true,
+  ): ThreadSummary {
     const thread = record(raw),
       id = str(thread.id),
       before = this.threads.get(id);
@@ -589,6 +593,8 @@ export class CodexAdapter extends EventEmitter {
         ? { activeTurnId: live?.turnId ?? (active ? str(active.id) : before!.activeTurnId) }
         : {}),
     };
+    // A late index preview must not replace metadata repaired by a complete read.
+    if (!cache) return summary;
     this.threads.set(id, summary);
     this.activeFlags.set(
       id,
@@ -646,7 +652,7 @@ export class CodexAdapter extends EventEmitter {
     }
   }
   private async threadPage(
-    options: { cursor?: string; search?: string; cwd?: string },
+    options: { cursor?: string; search?: string; cwd?: string; indexed?: boolean },
     limit = 40,
   ): Promise<ObjectValue> {
     return record(
@@ -656,6 +662,7 @@ export class CodexAdapter extends EventEmitter {
         sortDirection: 'desc',
         modelProviders: [],
         sourceKinds: ['cli', 'vscode', 'appServer', 'exec', 'unknown'],
+        ...(options.indexed === true ? { useStateDbOnly: true } : {}),
         ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
         ...(options.search ? { searchTerm: options.search } : {}),
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
@@ -663,7 +670,7 @@ export class CodexAdapter extends EventEmitter {
     );
   }
   async listThreads(
-    options: { cursor?: string; search?: string; cwd?: string } = {},
+    options: { cursor?: string; search?: string; cwd?: string; indexed?: boolean } = {},
   ): Promise<{ data: ThreadSummary[]; nextCursor: string | null }> {
     if (options.cwd === '') return this.listEmptyCwdThreads(options);
     if (options.cursor?.startsWith(emptyCwdCursorPrefix))
@@ -672,16 +679,21 @@ export class CodexAdapter extends EventEmitter {
     const r = await this.threadPage(options);
     return {
       data: array(r.data)
-        .map((t) => this.remember(t, revision))
+        .map((t) => this.remember(t, revision, options.indexed !== true))
         .filter((t) => options.cwd === undefined || t.cwd === options.cwd),
       nextCursor: typeof r.nextCursor === 'string' ? r.nextCursor : null,
     };
   }
-  private async listEmptyCwdThreads(options: { cursor?: string; search?: string }): Promise<{
+  private async listEmptyCwdThreads(options: {
+    cursor?: string;
+    search?: string;
+    indexed?: boolean;
+  }): Promise<{
     data: ThreadSummary[];
     nextCursor: string | null;
   }> {
     const search = options.search ?? '';
+    const indexed = options.indexed === true;
     let before: { id: string; updatedAt: number } | undefined;
     if (options.cursor) {
       try {
@@ -692,6 +704,7 @@ export class CodexAdapter extends EventEmitter {
         const value = record(JSON.parse(decoded));
         if (
           value.search !== search ||
+          (value.indexed === true) !== indexed ||
           typeof value.id !== 'string' ||
           !value.id ||
           typeof value.updatedAt !== 'number' ||
@@ -705,7 +718,7 @@ export class CodexAdapter extends EventEmitter {
     }
     // The shared server resolves cwd:'' to the user's home directory. Select
     // genuinely missing paths ourselves rather than exposing those home threads.
-    const threads = (await this.allThreads())
+    const threads = (await this.allThreads(indexed))
       .filter(
         (thread) =>
           thread.cwd === '' &&
@@ -723,20 +736,28 @@ export class CodexAdapter extends EventEmitter {
         threads.length > data.length && last
           ? emptyCwdCursorPrefix +
             Buffer.from(
-              JSON.stringify({ search, id: last.id, updatedAt: last.updatedAt }),
+              JSON.stringify({
+                search,
+                ...(indexed ? { indexed: true } : {}),
+                id: last.id,
+                updatedAt: last.updatedAt,
+              }),
             ).toString('base64url')
           : null,
     };
   }
-  listWorkspaces(): Promise<WorkspaceSummary[]> {
-    this.workspaceScan ??= this.scanWorkspaces().finally(() => {
-      this.workspaceScan = undefined;
+  listWorkspaces(indexed = false): Promise<WorkspaceSummary[]> {
+    const current = this.workspaceScans.get(indexed);
+    if (current) return current;
+    const scan = this.scanWorkspaces(indexed).finally(() => {
+      if (this.workspaceScans.get(indexed) === scan) this.workspaceScans.delete(indexed);
     });
-    return this.workspaceScan;
+    this.workspaceScans.set(indexed, scan);
+    return scan;
   }
-  private async scanWorkspaces(): Promise<WorkspaceSummary[]> {
+  private async scanWorkspaces(indexed: boolean): Promise<WorkspaceSummary[]> {
     const workspaces = new Map<string, WorkspaceSummary>();
-    for (const thread of await this.allThreads()) {
+    for (const thread of await this.allThreads(indexed)) {
       const workspace = workspaces.get(thread.cwd) ?? {
         cwd: thread.cwd,
         threadCount: 0,
@@ -767,23 +788,27 @@ export class CodexAdapter extends EventEmitter {
       throw new CodexError('INVALID_WORKSPACE_METADATA', '无法确认工作区路径是否为目录');
     return metadata.isDirectory;
   }
-  private allThreads(): Promise<ThreadSummary[]> {
-    this.threadScan ??= this.scanThreads().finally(() => {
-      this.threadScan = undefined;
+  private allThreads(indexed: boolean): Promise<ThreadSummary[]> {
+    const current = this.threadScans.get(indexed);
+    if (current) return current;
+    const scan = this.scanThreads(indexed).finally(() => {
+      if (this.threadScans.get(indexed) === scan) this.threadScans.delete(indexed);
     });
-    return this.threadScan;
+    this.threadScans.set(indexed, scan);
+    return scan;
   }
-  private async scanThreads(): Promise<ThreadSummary[]> {
+  private async scanThreads(indexed: boolean): Promise<ThreadSummary[]> {
     const revision = this.revision;
     const threads = new Map<string, ObjectValue>();
     const cursors = new Set<string>();
-    const removals = (this.threadScanRemovals = new Set<string>());
+    const removals = new Set<string>();
+    this.threadScanRemovals.add(removals);
     let cursor: string | undefined;
     try {
       do {
-        // Retain thread/list's metadata repair so older sessions missing from the
-        // state index are included, without reading Codex's files ourselves.
-        const page = await this.threadPage({ cursor }, 200);
+        // Only explicit previews skip metadata repair. The default still includes
+        // older sessions missing from the index, without reading Codex's files.
+        const page = await this.threadPage({ cursor, indexed }, 200);
         for (const raw of array(page.data)) {
           const thread = record(raw),
             id = str(thread.id),
@@ -805,7 +830,7 @@ export class CodexAdapter extends EventEmitter {
       // pages are read. Include live membership as well as overlaying seen IDs.
       const result = new Map<string, ThreadSummary>();
       for (const [id, raw] of threads)
-        if (!removals.has(id)) result.set(id, this.remember(raw, revision));
+        if (!removals.has(id)) result.set(id, this.remember(raw, revision, !indexed));
       for (const [id, thread] of this.threads)
         if (!removals.has(id) && (this.threadRevisions.get(id) ?? 0) > revision)
           result.set(id, thread);
@@ -818,7 +843,7 @@ export class CodexAdapter extends EventEmitter {
         this.threadNameRevisions.delete(id);
         this.liveRuntime.delete(id);
       }
-      if (this.threadScanRemovals === removals) this.threadScanRemovals = undefined;
+      this.threadScanRemovals.delete(removals);
     }
   }
   async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
@@ -2423,8 +2448,15 @@ export class CodexAdapter extends EventEmitter {
         if (this.rateLimitObserved) void this.rateLimits();
         return;
       case 'thread/started':
-        this.threadScanRemovals?.delete(str(record(params.thread).id));
+        for (const removals of this.threadScanRemovals)
+          removals.delete(str(record(params.thread).id));
         this.event({ type: 'thread.changed', thread: this.remember(params.thread) });
+        return;
+      case 'thread/unarchived':
+        // A pending scan must not purge a later complete read of the restored
+        // member. This notification contains only an ID, not a thread summary.
+        for (const removals of this.threadScanRemovals) removals.delete(threadId);
+        this.threadRevisions.set(threadId, ++this.revision);
         return;
       case 'thread/status/changed':
         this.activeFlags.set(
@@ -2590,7 +2622,7 @@ export class CodexAdapter extends EventEmitter {
       case 'thread/deleted':
       case 'thread/archived':
         if (method !== 'thread/closed') {
-          this.threadScanRemovals?.add(threadId);
+          for (const removals of this.threadScanRemovals) removals.add(threadId);
           this.threads.delete(threadId);
           this.threadRevisions.delete(threadId);
           this.threadNameRevisions.delete(threadId);

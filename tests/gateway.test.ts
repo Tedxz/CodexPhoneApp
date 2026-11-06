@@ -9,27 +9,36 @@ import { join } from 'node:path';
 import { createGateway } from '../server/gateway.js';
 import type { CodexAdapter } from '../server/codex.js';
 import type { Config } from '../server/config.js';
+import { TargetManager, type TargetRuntime } from '../server/targets.js';
+import { UploadStore } from '../server/uploads.js';
 import { WebSocket } from 'ws';
 import type { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ConversationItem } from '../shared/protocol.js';
+import type { ConnectionState, ConversationItem } from '../shared/protocol.js';
 
 class FakeCodex extends EventEmitter {
-  connection = { connected: true, message: 'Connected', sharedBackend: true };
+  connection: ConnectionState = { connected: true, message: 'Connected', sharedBackend: true };
   capabilities = { images: true, planMode: true, liveControl: true };
   calls = 0;
   subscriptions: { id: string; retryWrite: boolean }[] = [];
   readOnly = false;
   contextUser?: ConversationItem;
-  listOptions?: { cursor?: string; search?: string; cwd?: string };
+  listOptions?: { cursor?: string; search?: string; cwd?: string; indexed?: boolean };
+  workspaceModes: boolean[] = [];
   close() {}
-  async listThreads(options: { cursor?: string; search?: string; cwd?: string }) {
+  async listThreads(options: {
+    cursor?: string;
+    search?: string;
+    cwd?: string;
+    indexed?: boolean;
+  }) {
     this.calls++;
     this.listOptions = options;
     return { data: [], nextCursor: null };
   }
-  async listWorkspaces() {
+  async listWorkspaces(indexed = false) {
     this.calls++;
+    this.workspaceModes.push(indexed);
     return [{ cwd: '/project', threadCount: 41, activeCount: 2, updatedAt: 1000 }];
   }
   async models() {
@@ -55,7 +64,7 @@ class FakeCodex extends EventEmitter {
     return this.subscribe(id);
   }
 }
-async function fixture(extraOrigins: string[] = []) {
+async function fixture(extraOrigins: string[] = [], includeRemote = false) {
   const dir = mkdtempSync(join(tmpdir(), 'phone-gateway-'));
   const config: Config = {
     host: '127.0.0.1',
@@ -67,7 +76,37 @@ async function fixture(extraOrigins: string[] = []) {
     socketPath: '/unused',
   };
   const codex = new FakeCodex();
-  const gateway = createGateway(config, codex as unknown as CodexAdapter);
+  const manager = new TargetManager(config, codex as unknown as CodexAdapter);
+  const remote = includeRemote ? new FakeCodex() : undefined;
+  const remoteTarget: TargetRuntime | undefined = remote
+    ? {
+        id: 'remote',
+        name: 'Remote',
+        kind: 'ssh',
+        projects: [],
+        codex: remote as unknown as CodexAdapter,
+        uploads: new UploadStore(join(dir, 'remote')),
+        get connection() {
+          return remote.connection;
+        },
+        get capabilities() {
+          return remote.capabilities;
+        },
+        async prepareImages() {
+          return [];
+        },
+      }
+    : undefined;
+  const gateway = createGateway(
+    config,
+    remoteTarget
+      ? {
+          all: () => [...manager.all(), remoteTarget],
+          get: (id) => (id === remoteTarget.id ? remoteTarget : manager.get(id)),
+          close: () => manager.close(),
+        }
+      : manager,
+  );
   const request = async (
     path: string,
     options: {
@@ -123,6 +162,7 @@ async function fixture(extraOrigins: string[] = []) {
     dir,
     gateway,
     codex,
+    remote,
     request,
     async cleanup() {
       await gateway.close();
@@ -208,6 +248,201 @@ test('workspace catalog requires authentication and thread routes preserve exact
     assert.equal(f.codex.listOptions?.cwd, undefined);
     f.gateway.auth.revoke(paired.device.id);
     assert.equal((await f.request('/api/v1/workspaces', { cookie })).status, 401);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('indexed preview requires explicit query and preserves authentication, filters and target isolation', async () => {
+  const f = await fixture([], true);
+  const remote = f.remote!;
+  const prefixes = ['/api/v1', '/api/v1/targets/local', '/api/v1/targets/remote'];
+  try {
+    for (const prefix of prefixes)
+      for (const route of ['workspaces', 'threads'])
+        assert.equal((await f.request(`${prefix}/${route}?indexed=1`)).status, 401);
+    assert.equal(f.codex.calls, 0);
+    assert.equal(remote.calls, 0);
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+    const cookie = 'codex_phone=' + paired.token;
+    const options = { cwd: '/Users/test/同名 repo', search: '关键词', cursor: 'next/cursor+1' };
+    for (const prefix of prefixes) {
+      const selected = prefix.endsWith('/remote') ? remote : f.codex;
+      const other = selected === remote ? f.codex : remote;
+      const otherCalls = other.calls;
+      for (const indexed of [undefined, '', '0', 'true', '01', '1']) {
+        const query = new URLSearchParams(options);
+        if (indexed !== undefined) query.set('indexed', indexed);
+        assert.equal((await f.request(`${prefix}/threads?${query}`, { cookie })).status, 200);
+        assert.deepEqual(selected.listOptions, {
+          ...options,
+          ...(indexed === '1' ? { indexed: true } : {}),
+        });
+        assert.equal((await f.request(`${prefix}/workspaces?${query}`, { cookie })).status, 200);
+        assert.equal(selected.workspaceModes.at(-1), indexed === '1');
+      }
+      await f.request(`${prefix}/threads?cwd=&indexed=1`, { cookie });
+      assert.equal(selected.listOptions?.cwd, '');
+      assert.equal(selected.listOptions?.indexed, true);
+      assert.equal(other.calls, otherCalls);
+      const boot = await f.request(`${prefix}/bootstrap?indexed=1`, { cookie });
+      assert.equal(boot.status, 200);
+      assert.equal(selected.workspaceModes.at(-1), false);
+    }
+    const calls = [f.codex.calls, remote.calls];
+    for (const route of ['workspaces', 'threads']) {
+      const missing = await f.request(`/api/v1/targets/missing/${route}?indexed=1`, { cookie });
+      assert.equal(missing.status, 404);
+      assert.equal(missing.json().error.code, 'TARGET_NOT_FOUND');
+    }
+    remote.connection = { connected: false, message: 'Offline', sharedBackend: true };
+    for (const route of ['workspaces', 'threads'])
+      assert.equal(
+        (await f.request(`/api/v1/targets/remote/${route}?indexed=1`, { cookie })).status,
+        503,
+      );
+    assert.deepEqual([f.codex.calls, remote.calls], calls);
+    f.gateway.auth.revoke(paired.device.id);
+    for (const prefix of prefixes)
+      for (const route of ['workspaces', 'threads'])
+        assert.equal((await f.request(`${prefix}/${route}?indexed=1`, { cookie })).status, 401);
+    assert.deepEqual([f.codex.calls, remote.calls], calls);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('indexed preview errors remain failures while complete list requests succeed independently', async () => {
+  const f = await fixture();
+  const listWorkspaces = f.codex.listWorkspaces.bind(f.codex);
+  const listThreads = f.codex.listThreads.bind(f.codex);
+  f.codex.listWorkspaces = async (indexed = false) => {
+    if (indexed)
+      throw Object.assign(new Error('Index preview unsupported'), { code: 'CODEX_-32602' });
+    return listWorkspaces();
+  };
+  f.codex.listThreads = async (options) => {
+    if (options.indexed)
+      throw Object.assign(new Error('Index preview unsupported'), { code: 'CODEX_-32602' });
+    return listThreads(options);
+  };
+  try {
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+    const cookie = 'codex_phone=' + paired.token;
+    for (const route of ['workspaces', 'threads']) {
+      const [preview, full] = await Promise.all([
+        f.request(`/api/v1/${route}?indexed=1`, { cookie }),
+        f.request(`/api/v1/${route}`, { cookie }),
+      ]);
+      assert.equal(preview.status, 500);
+      assert.equal(preview.json().error.code, 'CODEX_-32602');
+      assert.equal('data' in preview.json(), false);
+      assert.equal(full.status, 200);
+      assert.ok(Array.isArray(full.json().data));
+    }
+    assert.deepEqual(f.codex.workspaceModes, [false]);
+    assert.equal(f.codex.listOptions?.indexed, undefined);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('lightweight bootstrap returns configured projects without waiting for a pending workspace scan', async () => {
+  const f = await fixture();
+  let scans = 0;
+  let releaseScan!: (value: Awaited<ReturnType<FakeCodex['listWorkspaces']>>) => void;
+  const scan = new Promise<Awaited<ReturnType<FakeCodex['listWorkspaces']>>>((resolve) => {
+    releaseScan = resolve;
+  });
+  f.codex.listWorkspaces = () => {
+    scans++;
+    return scan;
+  };
+  let deadline: NodeJS.Timeout | undefined;
+  let fullRequest: ReturnType<typeof f.request> | undefined;
+  try {
+    assert.equal((await f.request('/api/v1/bootstrap?projects=0')).status, 401);
+    assert.equal(scans, 0);
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+    const cookie = 'codex_phone=' + paired.token;
+    fullRequest = f.request('/api/v1/bootstrap', { cookie });
+    assert.equal(scans, 1);
+    const responses = await Promise.race([
+      Promise.all([
+        f.request('/api/v1/bootstrap?projects=0', { cookie }),
+        f.request('/api/v1/targets/local/bootstrap?projects=0', { cookie }),
+      ]),
+      new Promise<never>((_resolve, reject) => {
+        deadline = setTimeout(
+          () => reject(new Error('Lightweight bootstrap waited for discovery')),
+          1000,
+        );
+      }),
+    ]);
+    clearTimeout(deadline);
+    for (const response of responses) {
+      assert.equal(response.status, 200);
+      const boot = response.json();
+      assert.deepEqual(boot.projects, [{ id: 'repo', name: 'Repo', path: f.dir }]);
+      assert.equal('projectsWarning' in boot, false);
+      assert.equal(boot.device.id, paired.device.id);
+      assert.deepEqual(boot.connection, f.codex.connection);
+      assert.deepEqual(boot.capabilities, f.codex.capabilities);
+    }
+    assert.equal('target' in responses[0].json(), false);
+    assert.equal(responses[1].json().target.id, 'local');
+    assert.equal(scans, 1);
+    releaseScan([{ cwd: '/project', threadCount: 1, activeCount: 0, updatedAt: 1000 }]);
+    const full = await fullRequest;
+    assert.equal(full.status, 200);
+    assert.deepEqual(
+      full.json().projects.map((project: { path: string }) => project.path),
+      [f.dir, '/project'],
+    );
+    assert.equal('projectsWarning' in full.json(), false);
+    assert.equal(
+      (await f.request('/api/v1/targets/missing/bootstrap?projects=0', { cookie })).status,
+      404,
+    );
+    f.gateway.auth.revoke(paired.device.id);
+    assert.equal((await f.request('/api/v1/bootstrap?projects=0', { cookie })).status, 401);
+  } finally {
+    clearTimeout(deadline);
+    releaseScan([]);
+    await fullRequest;
+    await f.cleanup();
+  }
+});
+
+test('default bootstrap retains discovery failure and offline warnings while lightweight bootstrap skips discovery', async () => {
+  const f = await fixture();
+  let scans = 0;
+  f.codex.listWorkspaces = async () => {
+    scans++;
+    throw new Error('private-discovery-failure');
+  };
+  try {
+    const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+    const cookie = 'codex_phone=' + paired.token;
+    for (const path of ['/api/v1/bootstrap', '/api/v1/targets/local/bootstrap?projects=1']) {
+      const failed = await f.request(path, { cookie });
+      assert.equal(failed.status, 200);
+      assert.deepEqual(failed.json().projects, [{ id: 'repo', name: 'Repo', path: f.dir }]);
+      assert.match(failed.json().projectsWarning, /读取失败/);
+      assert.equal(failed.data.includes('private-discovery-failure'), false);
+    }
+    assert.equal(scans, 2);
+    f.codex.connection = { connected: false, message: 'Offline', sharedBackend: true };
+    const offline = await f.request('/api/v1/bootstrap', { cookie });
+    assert.equal(offline.status, 200);
+    assert.equal(offline.json().connection.connected, false);
+    assert.match(offline.json().projectsWarning, /离线/);
+    const lightweight = await f.request('/api/v1/targets/local/bootstrap?projects=0', { cookie });
+    assert.equal(lightweight.status, 200);
+    assert.equal(lightweight.json().connection.connected, false);
+    assert.deepEqual(lightweight.json().projects, offline.json().projects);
+    assert.equal('projectsWarning' in lightweight.json(), false);
+    assert.equal(scans, 2);
   } finally {
     await f.cleanup();
   }

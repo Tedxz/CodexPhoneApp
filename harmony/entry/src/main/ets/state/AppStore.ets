@@ -4,12 +4,13 @@ import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
-import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, ThreadSummary, ThreadVisibilitySummary, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
+import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, ThreadSummary, ThreadPage, WorkspacePage, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
 import { applyEvent, SnapshotTracker } from '../model/State';
 import { SnapshotCache } from '../model/SnapshotCache';
 import { asyncAnswerText, questionsAnswered, unansweredQuestions, QuestionDismissal, parseQuestionDismissals,
   questionDismissalsKey, setQuestionDismissed, isQuestionDismissed } from '../model/AsyncQuestions';
 import { parseWorkspacePins, workspacePinsKey } from '../model/Workspaces';
+import { WorkspaceVisibilityTracker } from '../model/WorkspaceVisibility';
 import { ThreadVisibilityOverride, parseThreadVisibility, setThreadVisibility, threadHiddenReason, threadVisibilityKey, visibleThreads,
   workspaceHasVisibleThreads } from '../model/ThreadVisibility';
 import { GatewayApi, GatewayError } from '../transport/GatewayApi';
@@ -170,7 +171,7 @@ export class AppStore {
   visibilityNow: number = Date.now();
   workspaces: WorkspaceSummary[] = [];
   workspacePins: string[] = [];
-  private workspaceRevision: number = 0;
+  private workspaceVisibility: WorkspaceVisibilityTracker = new WorkspaceVisibilityTracker();
   expandedWorkspaces: string[] = [];
   workspacePages: WorkspaceThreads[] = [];
   nextThreads: string = '';
@@ -238,6 +239,7 @@ export class AppStore {
   private draftWriteTask: Promise<void> = Promise.resolve();
   private refreshTask: Promise<void> | undefined = undefined;
   private refreshAgain: boolean = false;
+  private refreshListScope: string = '';
   private attachmentDrafts: Map<string, Attachment[]> = new Map();
   private commandNotices: Map<string, string> = new Map();
   private asyncAnswers: AsyncAnswerSubmission[] = [];
@@ -784,6 +786,7 @@ export class AppStore {
 
   dispose(): void {
     this.snapshotCache.clear();
+    this.workspaceVisibility.clear();
     void this.flushDraft();
     this.context?.eventHub.off('codex:foreground', this.foreground);
     this.context?.eventHub.off('codex:background', this.background);
@@ -944,7 +947,7 @@ export class AppStore {
       try { targets = (await api.targets()).data; }
       catch (caught) {
         if (!(caught instanceof GatewayError) || caught.status !== 404) throw caught as Error;
-        const boot = await api.bootstrap(5000);
+        const boot = await api.bootstrap(5000, false);
         targets = [{ id: 'local', name: '本机', kind: 'local', connection: boot.connection, capabilities: boot.capabilities }];
         legacy = true;
       }
@@ -1035,7 +1038,7 @@ export class AppStore {
     this.client?.close();
     this.api = api;
     const revision = this.authVersion;
-    const boot = await api.bootstrap();
+    const boot = await api.bootstrap(60000, false);
     if (revision !== this.authVersion) return;
     await this.identifyClient(api, boot, revision);
     if (revision !== this.authVersion) return;
@@ -1045,7 +1048,7 @@ export class AppStore {
     this.screen = 'threads';
     this.tracker.reset();
     this.connectLive(api, revision);
-    if (boot.connection.connected) await this.refresh();
+    if (boot.connection.connected) await this.refresh(boot);
   }
 
   private async identifyClient(api: GatewayApi, boot: Bootstrap, revision: number): Promise<void> {
@@ -1073,6 +1076,7 @@ export class AppStore {
   }
 
   private connectLive(api: GatewayApi, revision: number): void {
+    let initialResync = true;
     const handlers: LiveHandlers = {
       status: (connected: boolean) => {
         if (revision !== this.authVersion) return;
@@ -1081,23 +1085,42 @@ export class AppStore {
         if (this.screen === 'chat' && this.selected) this.syncing = connected;
       },
       event: (envelope: EventEnvelope) => { if (revision === this.authVersion) this.receive(envelope); },
-      resync: () => { if (revision === this.authVersion) { this.syncGeneration++; void this.refresh(); } },
+      resync: () => {
+        if (revision !== this.authVersion) return;
+        this.syncGeneration++;
+        const initial = initialResync;
+        initialResync = false;
+        // The first socket open can share the list already being loaded. A later
+        // reconnect or a chat resync must still queue its own recovery pass.
+        if (initial && this.sharingListRefresh()) return;
+        void this.refresh();
+      },
       unauthorized: () => { if (revision === this.authVersion) void this.expired(); }
     };
     this.client = new NativeLiveClient(api, handlers);
     this.client.connect();
   }
 
-  async refresh(): Promise<void> {
+  private listScope(): string {
+    return JSON.stringify([this.authVersion, this.mode, this.workspace, this.search.trim().slice(0, 200)]);
+  }
+
+  private sharingListRefresh(): boolean {
+    return this.screen === 'threads' && this.listBusy && !!this.refreshTask && this.refreshListScope === this.listScope();
+  }
+
+  async refresh(authenticatedBoot?: Bootstrap): Promise<void> {
     if (!this.api || this.screen === 'servers') { await this.refreshOverview(); return; }
     if (this.refreshTask) { this.refreshAgain = true; return this.refreshTask; }
     const revision = this.authVersion;
-    const task = this.refreshNow(revision);
+    this.refreshListScope = this.screen === 'threads' ? this.listScope() : '';
+    const task = this.refreshNow(revision, authenticatedBoot);
     this.refreshTask = task;
     try { await task; }
     finally {
       if (this.refreshTask === task) {
         this.refreshTask = undefined;
+        this.refreshListScope = '';
         if (this.refreshAgain && revision === this.authVersion) {
           this.refreshAgain = false;
           void this.refresh();
@@ -1106,7 +1129,7 @@ export class AppStore {
     }
   }
 
-  private async refreshNow(revision: number): Promise<void> {
+  private async refreshNow(revision: number, authenticatedBoot?: Bootstrap): Promise<void> {
     const api = this.api;
     if (!api) return;
     const selection = this.selectionVersion;
@@ -1120,11 +1143,19 @@ export class AppStore {
         await this.syncSnapshot();
         return;
       }
-      const boot = await api.bootstrap();
-      if (revision !== this.authVersion) return;
-      await this.identifyClient(api, boot, revision);
-      if (revision !== this.authVersion) return;
-      this.boot = boot;
+      let boot = authenticatedBoot;
+      if (!boot) {
+        boot = await api.bootstrap(60000, false);
+        if (revision !== this.authVersion) return;
+        await this.identifyClient(api, boot, revision);
+        if (revision !== this.authVersion) return;
+        // Lightweight bootstrap must not replace a full creation catalog,
+        // including one that completed while this request was in flight.
+        this.boot = { device: boot.device, capabilities: boot.capabilities, connection: boot.connection,
+          projects: this.boot?.projects || boot.projects,
+          projectsWarning: this.boot ? this.boot.projectsWarning : boot.projectsWarning };
+        boot = this.boot;
+      }
       void this.refreshRateLimits();
       if (!this.client) this.connectLive(api, revision);
       else this.client.connect();
@@ -1160,18 +1191,20 @@ export class AppStore {
       this.rateLimits = event.rateLimits;
     }
     if (event.type === 'connection' && event.connection && this.boot) {
-      if (this.boot.connection.connected !== event.connection.connected) this.syncGeneration++;
+      const wasConnected = this.boot.connection.connected;
+      if (wasConnected !== event.connection.connected) this.syncGeneration++;
       diagnosticLog.record({ at: Date.now(), layer: 'backend', action: 'status', outcome: event.connection.connected ? 'connected' : 'disconnected' });
       this.boot = { device: this.boot.device, projects: this.boot.projects, projectsWarning: this.boot.projectsWarning,
         capabilities: this.boot.capabilities, connection: event.connection };
       if (!event.connection.connected) { this.listVersion++; this.listBusy = false; }
-      else void this.refresh();
+      else if (!wasConnected || !this.sharingListRefresh()) void this.refresh();
     }
     if (event.type === 'thread.changed' && event.thread) {
       const thread = event.thread;
       this.rememberThreadName(thread.id, thread.title);
       this.visibilityNow = Date.now();
-      this.updateWorkspaceVisibility(thread);
+      this.workspaceVisibility.record(thread);
+      this.workspaces = this.workspaceVisibility.apply(this.workspaces);
       this.threads = [thread, ...this.threads.filter((item: ThreadSummary) => item.id !== thread.id)]
         .filter((item: ThreadSummary) => this.matches(item)).sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
       for (const page of this.workspacePages) {
@@ -1180,10 +1213,10 @@ export class AppStore {
           .sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
       }
       this.workspacePages = this.workspacePages.slice();
-      if (this.mode === 'workspaces' && this.workspace === null && this.workspaceTimer < 0) {
+      if (this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && this.workspaceTimer < 0) {
         this.workspaceTimer = setTimeout(() => {
           this.workspaceTimer = -1;
-          if (this.mode === 'workspaces' && this.workspace === null) void this.loadList();
+          if (this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && !this.listBusy) void this.loadList();
         }, 1500);
       }
     }
@@ -1207,41 +1240,13 @@ export class AppStore {
     return thread.title.toLowerCase().includes(this.search.trim().slice(0, 200).toLowerCase());
   }
 
-  private updateWorkspaceVisibility(thread: ThreadSummary): void {
-    this.workspaceRevision++;
-    const summary: ThreadVisibilitySummary = { id: thread.id, status: thread.status, updatedAt: thread.updatedAt,
-      activeTurnId: thread.activeTurnId, lastActivityAt: thread.lastActivityAt };
-    let found = false;
-    this.workspaces = this.workspaces.map((workspace: WorkspaceSummary): WorkspaceSummary => {
-      const entries = workspace.visibilityThreads;
-      const complete = !!entries && entries.length === workspace.threadCount &&
-        new Set(entries.map((item: ThreadVisibilitySummary) => item.id)).size === workspace.threadCount;
-      const contained = !!entries?.some((item: ThreadVisibilitySummary) => item.id === thread.id);
-      if (workspace.cwd !== thread.cwd && !contained) return workspace;
-      if (workspace.cwd === thread.cwd) found = true;
-      if (!complete) {
-        return { cwd: workspace.cwd, threadCount: workspace.threadCount, activeCount: workspace.activeCount,
-          updatedAt: workspace.cwd === thread.cwd ? Math.max(workspace.updatedAt, thread.updatedAt) : workspace.updatedAt };
-      }
-      const next = (entries || []).filter((item: ThreadVisibilitySummary) => item.id !== thread.id);
-      if (workspace.cwd === thread.cwd) next.push(summary);
-      return { cwd: workspace.cwd, threadCount: next.length,
-        activeCount: next.filter((item: ThreadVisibilitySummary) => item.status === 'active' || !!item.activeTurnId).length,
-        updatedAt: workspace.cwd === thread.cwd ? Math.max(workspace.updatedAt, thread.updatedAt) : workspace.updatedAt,
-        visibilityThreads: next };
-    });
-    if (!found) {
-      // Only a catalog refresh can establish the complete membership of a new path.
-      this.workspaces = this.workspaces.concat([{ cwd: thread.cwd, threadCount: 1,
-        activeCount: thread.status === 'active' || !!thread.activeTurnId ? 1 : 0, updatedAt: thread.updatedAt }]);
-    }
-  }
-
   setMode(mode: string): void {
-    this.mode = mode === 'all' ? 'all' : 'workspaces';
+    const nextMode = mode === 'all' ? 'all' : 'workspaces';
+    if (this.mode === nextMode && this.workspace === null) return;
+    this.mode = nextMode;
     this.workspace = null;
     this.search = '';
-    this.invalidateList();
+    this.invalidateList(false);
   }
   toggleWorkspacePin(cwd: string): void {
     this.workspacePins = this.workspacePins.includes(cwd)
@@ -1304,14 +1309,14 @@ export class AppStore {
     this.mode = 'workspaces';
     this.workspace = cwd;
     this.search = '';
-    this.invalidateList();
+    this.invalidateList(false);
   }
   setSearch(value: string): void {
     this.search = value;
     if (this.mode === 'workspaces' && this.workspace === null) return;
     this.invalidateList();
   }
-  private invalidateList(): void {
+  private invalidateList(debounce: boolean = true): void {
     this.listVersion++;
     this.threads = [];
     this.nextThreads = '';
@@ -1319,7 +1324,8 @@ export class AppStore {
     clearTimeout(this.searchTimer);
     if (!this.boot?.connection.connected) { this.listBusy = false; return; }
     this.listBusy = true;
-    this.searchTimer = setTimeout(() => { void this.loadList(); }, 250);
+    if (debounce) this.searchTimer = setTimeout(() => { void this.loadList(); }, 250);
+    else void this.loadList();
   }
   async loadMore(): Promise<void> {
     if (this.nextThreads && !this.listBusy) await this.loadList(this.nextThreads);
@@ -1327,28 +1333,68 @@ export class AppStore {
   private async loadList(cursor?: string): Promise<void> {
     const api = this.api;
     if (!api || !this.boot?.connection.connected) { this.listBusy = false; return; }
+    const startedAt = Date.now();
     const version = ++this.listVersion;
-    const workspaceRevision = this.workspaceRevision;
     const nameRevision = this.threadNameRevision;
+    const isCurrent = (): boolean => version === this.listVersion && api === this.api;
+    let complete = false;
+    const previewFailure = (caught: Error): void => {
+      if (isCurrent() && caught instanceof GatewayError && caught.status === 401) void this.expired();
+    };
     this.visibilityNow = Date.now();
     this.listBusy = true;
+    if (!cursor) this.nextThreads = '';
     try {
       if (this.mode === 'workspaces' && this.workspace === null) {
-        const result = await api.workspaces();
-        if (version === this.listVersion && workspaceRevision === this.workspaceRevision) {
-          this.workspaces = result.data;
+        const listing = api.workspaces();
+        if (!cursor) {
+          void api.workspaces(true).then((preview: WorkspacePage) => {
+            if (complete || !isCurrent() || preview.data.length === 0) return;
+            const merged = preview.data.concat(this.workspaces.filter((workspace: WorkspaceSummary) =>
+              !preview.data.some((item: WorkspaceSummary) => item.cwd === workspace.cwd)));
+            // An index is a preview, so it cannot confirm or expire live changes.
+            this.workspaces = this.workspaceVisibility.apply(merged);
+            diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'preview', outcome: 'success',
+              operation: 'workspaces', durationMs: Date.now() - startedAt });
+          }).catch(previewFailure);
+        }
+        const result = await listing;
+        complete = true;
+        if (isCurrent()) {
+          this.workspaces = this.workspaceVisibility.reconcile(result.data);
           for (const cwd of this.expandedWorkspaces) void this.loadWorkspaceThreads(cwd);
         }
       } else {
         const cwd = this.mode === 'workspaces' && this.workspace !== null ? this.workspace : undefined;
-        const result = await api.threads(this.search.trim().slice(0, 200), cwd, cursor);
-        if (version !== this.listVersion) return;
+        const search = this.search.trim().slice(0, 200);
+        const listing = api.threads(search, cwd, cursor);
+        if (!cursor) {
+          void api.threads(search, cwd, undefined, true).then((preview: ThreadPage) => {
+            if (complete || !isCurrent() || preview.data.length === 0) return;
+            const incoming = this.mergeThreadNames(preview.data, this.threads, nameRevision)
+              .filter((thread: ThreadSummary) => this.matches(thread));
+            if (incoming.length === 0) return;
+            const current = this.threads.filter((thread: ThreadSummary) => this.matches(thread));
+            this.threads = current.concat(incoming.filter((thread: ThreadSummary) =>
+              !current.some((item: ThreadSummary) => item.id === thread.id)));
+            diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'preview', outcome: 'success',
+              operation: 'threads', durationMs: Date.now() - startedAt });
+          }).catch(previewFailure);
+        }
+        const result = await listing;
+        complete = true;
+        if (!isCurrent()) return;
         const incoming = this.mergeThreadNames(result.data, this.threads, nameRevision).filter((thread: ThreadSummary) => this.matches(thread));
         this.threads = cursor ? [...this.threads, ...incoming.filter((item: ThreadSummary) => !this.threads.some((old: ThreadSummary) => old.id === item.id))] : incoming;
         this.nextThreads = result.nextCursor || '';
       }
-    } catch (caught) { if (version === this.listVersion) await this.fail(caught as Error); }
-    finally { if (version === this.listVersion) this.listBusy = false; }
+    } catch (caught) {
+      complete = true;
+      if (isCurrent()) await this.fail(caught as Error);
+    } finally {
+      complete = true;
+      if (isCurrent()) this.listBusy = false;
+    }
   }
 
   async chooseThread(id: string): Promise<void> {
@@ -2135,7 +2181,7 @@ export class AppStore {
     this.questionDismissals = [];
     this.showHidden = false;
     this.workspaces = [];
-    this.workspaceRevision++;
+    this.workspaceVisibility.clear();
     this.workspacePins = [];
     this.expandedWorkspaces = [];
     this.workspacePages = [];
@@ -2175,6 +2221,7 @@ export class AppStore {
     this.retryingWrite = false;
     this.refreshTask = undefined;
     this.refreshAgain = false;
+    this.refreshListScope = '';
     this.tracker.reset();
     clearTimeout(this.searchTimer);
     clearTimeout(this.workspaceTimer);

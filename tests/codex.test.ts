@@ -703,6 +703,84 @@ test('thread lists preserve exact native cwd filters alongside search and pagina
   assert.equal('cwd' in requests(f.socket, 'thread/list').at(-1)!.params, false);
 });
 
+test('thread index previews preserve filters and only explicitly enable state DB reads', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  const options = { cwd: '/project', search: 'task title', cursor: 'next/cursor+1' };
+  for (const indexed of [undefined, false, true]) {
+    const result = await f.adapter.listThreads({ ...options, indexed });
+    const params = requests(f.socket, 'thread/list').at(-1)!.params;
+    assert.deepEqual(params, {
+      limit: 40,
+      sortKey: 'updated_at',
+      sortDirection: 'desc',
+      modelProviders: [],
+      sourceKinds: ['cli', 'vscode', 'appServer', 'exec', 'unknown'],
+      ...(indexed === true ? { useStateDbOnly: true } : {}),
+      cwd: options.cwd,
+      searchTerm: options.search,
+      cursor: options.cursor,
+    });
+    assert.equal(result.data.length, 1);
+    assert.equal(result.nextCursor, 'next-threads');
+  }
+  assert.deepEqual((await f.adapter.listThreads({ indexed: true, cwd: '/project/..' })).data, []);
+});
+
+test('empty cwd index previews paginate only their own scan and cannot reuse full-scan cursors', async (t) => {
+  const rows = Array.from({ length: 41 }, (_, i) =>
+    baseThread({ id: `empty-${i}`, name: 'Match', cwd: '', updatedAt: 100 - i }),
+  );
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      assert.equal('cwd' in message.params, false);
+      assert.equal('searchTerm' in message.params, false);
+      assert.equal(message.params.limit, 200);
+      const indexed = message.params.useStateDbOnly === true;
+      socket.reply(message, {
+        data: message.params.cursor
+          ? [...rows.slice(20), ...(indexed ? [] : [baseThread({ id: 'repaired', cwd: '' })])]
+          : rows.slice(0, 20),
+        nextCursor: message.params.cursor ? null : 'next-page',
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const first = await f.adapter.listThreads({ cwd: '', search: 'match', indexed: true });
+  assert.equal(first.data.length, 40);
+  assert.ok(first.nextCursor);
+  const second = await f.adapter.listThreads({
+    cwd: '',
+    search: 'match',
+    indexed: true,
+    cursor: first.nextCursor,
+  });
+  assert.deepEqual(
+    [...first.data, ...second.data].map((thread) => thread.id),
+    rows.map((r) => r.id),
+  );
+  assert.equal(second.nextCursor, null);
+  assert.equal(requests(f.socket, 'thread/list').length, 4);
+  assert.ok(requests(f.socket, 'thread/list').every((request) => request.params.useStateDbOnly));
+  await assert.rejects(
+    f.adapter.listThreads({ cwd: '', search: 'match', cursor: first.nextCursor }),
+    { code: 'INVALID_CURSOR' },
+  );
+  const full = await f.adapter.listThreads({ cwd: '' });
+  assert.ok(full.nextCursor);
+  assert.equal(full.data[0].id, 'repaired');
+  await assert.rejects(f.adapter.listThreads({ cwd: '', indexed: true, cursor: full.nextCursor }), {
+    code: 'INVALID_CURSOR',
+  });
+  assert.ok(
+    requests(f.socket, 'thread/list')
+      .slice(4)
+      .every((request) => !('useStateDbOnly' in request.params)),
+  );
+});
+
 test('empty cwd browsing scans all pages instead of using native home normalization, with scoped search cursors', async (t) => {
   let addNewThread = false;
   const emptyThreads = Array.from({ length: 45 }, (_, i) =>
@@ -879,6 +957,292 @@ test('workspace scans traverse every page, deduplicate sessions, keep exact path
       ),
     );
   assert.equal(requests(f.socket, 'thread/list').length, 2);
+});
+
+test('workspace index previews and full scans paginate independently without caching either result', async (t) => {
+  const tails = new Map<boolean, Message>();
+  let releaseReady!: () => void;
+  const ready = new Promise<void>((resolve) => (releaseReady = resolve));
+  let holdTails = true;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      assert.equal(message.params.limit, 200);
+      assert.deepEqual(message.params.modelProviders, []);
+      assert.deepEqual(message.params.sourceKinds, [
+        'cli',
+        'vscode',
+        'appServer',
+        'exec',
+        'unknown',
+      ]);
+      assert.equal(message.params.sortKey, 'updated_at');
+      assert.equal(message.params.sortDirection, 'desc');
+      assert.equal('cwd' in message.params, false);
+      assert.equal('searchTerm' in message.params, false);
+      const indexed = message.params.useStateDbOnly === true;
+      if (!indexed) assert.equal('useStateDbOnly' in message.params, false);
+      if (!message.params.cursor) {
+        socket.reply(message, {
+          data: [baseThread({ id: 'shared', cwd: '/shared' })],
+          nextCursor: indexed ? 'index-tail' : 'full-tail',
+        });
+      } else {
+        assert.equal(message.params.cursor, indexed ? 'index-tail' : 'full-tail');
+        if (holdTails) {
+          tails.set(indexed, message);
+          if (tails.size === 2) releaseReady();
+        } else socket.reply(message, { data: [], nextCursor: null });
+      }
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const full = f.adapter.listWorkspaces();
+  const preview = f.adapter.listWorkspaces(true);
+  assert.notEqual(preview, full);
+  assert.equal(f.adapter.listWorkspaces(), full);
+  assert.equal(f.adapter.listWorkspaces(false), full);
+  assert.equal(f.adapter.listWorkspaces(true), preview);
+  const emptyPreview = f.adapter.listThreads({ cwd: '', indexed: true });
+  await ready;
+  let fullFinished = false;
+  void full.then(() => (fullFinished = true));
+  f.socket.reply(tails.get(true)!, {
+    data: [baseThread({ id: 'empty', cwd: '' })],
+    nextCursor: null,
+  });
+  assert.deepEqual((await preview).map((workspace) => workspace.cwd).sort(), ['', '/shared']);
+  assert.equal((await emptyPreview).data.length, 1);
+  assert.equal(fullFinished, false);
+  f.socket.reply(tails.get(false)!, {
+    data: [baseThread({ id: 'repaired', cwd: '/repaired' })],
+    nextCursor: null,
+  });
+  assert.deepEqual((await full).map((workspace) => workspace.cwd).sort(), ['/repaired', '/shared']);
+  assert.equal(requests(f.socket, 'thread/list').length, 4);
+  holdTails = false;
+  await Promise.all([f.adapter.listWorkspaces(), f.adapter.listWorkspaces(true)]);
+  assert.equal(requests(f.socket, 'thread/list').length, 8);
+});
+
+test('late index previews cannot overwrite complete metadata used by live events', async (t) => {
+  let previewRequest!: Message;
+  let previewReady!: () => void;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      if (message.params.useStateDbOnly === true) {
+        previewRequest = message;
+        previewReady();
+      } else
+        socket.reply(message, {
+          data: [baseThread({ cwd: '/repaired', name: 'Repaired title' })],
+          nextCursor: null,
+        });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  for (const workspaces of [false, true]) {
+    const ready = new Promise<void>((resolve) => (previewReady = resolve));
+    const preview = workspaces
+      ? f.adapter.listWorkspaces(true)
+      : f.adapter.listThreads({ indexed: true });
+    await ready;
+    if (workspaces) await f.adapter.listWorkspaces();
+    else await f.adapter.listThreads();
+    f.socket.reply(previewRequest, {
+      data: [baseThread({ cwd: '/stale-index', name: 'Stale title' })],
+      nextCursor: null,
+    });
+    await preview;
+    f.socket.push({
+      method: 'thread/status/changed',
+      params: { threadId: 'thread-1', status: { type: 'active' } },
+    });
+    const event = f.events.at(-1)!;
+    assert.equal(event.type, 'thread.changed');
+    if (event.type === 'thread.changed') {
+      assert.equal(event.thread.cwd, '/repaired');
+      assert.equal(event.thread.title, 'Repaired title');
+    }
+  }
+});
+
+for (const firstIndexed of [false, true])
+  test(`concurrent workspace scans isolate removals and restorations when ${firstIndexed ? 'indexed' : 'full'} finishes first`, async (t) => {
+    const rows = ['archived', 'deleted', 'closed', 'restarted', 'later-archived'].map((id) =>
+      baseThread({ id, cwd: `/${id}/old`, updatedAt: 100 }),
+    );
+    const tails = new Map<boolean, Message>();
+    let releaseReady!: () => void;
+    const ready = new Promise<void>((resolve) => (releaseReady = resolve));
+    const f = fixture(t, {
+      handler(message, socket) {
+        if (message.method !== 'thread/list') return false;
+        const indexed = message.params.useStateDbOnly === true;
+        if (message.params.limit === 40) socket.reply(message, { data: rows, nextCursor: null });
+        else if (!message.params.cursor)
+          socket.reply(message, { data: rows, nextCursor: indexed ? 'index-tail' : 'full-tail' });
+        else {
+          tails.set(indexed, message);
+          if (tails.size === 2) releaseReady();
+        }
+        return true;
+      },
+    });
+    await f.adapter.connect();
+    await f.adapter.listThreads();
+    const full = f.adapter.listWorkspaces();
+    const preview = f.adapter.listWorkspaces(true);
+    await ready;
+    for (const id of ['archived', 'restarted'])
+      f.socket.push({ method: 'thread/archived', params: { threadId: id } });
+    f.socket.push({ method: 'thread/deleted', params: { threadId: 'deleted' } });
+    f.socket.push({ method: 'thread/closed', params: { threadId: 'closed' } });
+    f.socket.push({
+      method: 'thread/started',
+      params: { thread: baseThread({ id: 'restarted', cwd: '/restarted/new', updatedAt: 200 }) },
+    });
+    f.socket.push({
+      method: 'turn/started',
+      params: { threadId: 'restarted', turn: { id: 'restarted-turn', items: [] } },
+    });
+    f.socket.reply(tails.get(firstIndexed)!, { data: rows, nextCursor: null });
+    const first = await (firstIndexed ? preview : full);
+    assert.deepEqual(first.map((workspace) => workspace.cwd).sort(), [
+      '/closed/old',
+      '/later-archived/old',
+      '/restarted/new',
+    ]);
+    // The other scan still needs its own removal guard after the first settles.
+    f.socket.push({ method: 'thread/archived', params: { threadId: 'later-archived' } });
+    for (const id of ['archived', 'deleted'])
+      f.socket.push({
+        method: 'thread/status/changed',
+        params: { threadId: id, status: { type: 'active' } },
+      });
+    f.socket.push({
+      method: 'thread/started',
+      params: { thread: baseThread({ id: 'archived', cwd: '/archived/restored', updatedAt: 300 }) },
+    });
+    f.socket.push({
+      method: 'turn/started',
+      params: { threadId: 'archived', turn: { id: 'restored-turn', items: [] } },
+    });
+    f.socket.reply(tails.get(!firstIndexed)!, { data: rows, nextCursor: null });
+    const second = await (firstIndexed ? full : preview);
+    assert.deepEqual(second.map((workspace) => workspace.cwd).sort(), [
+      '/archived/restored',
+      '/closed/old',
+      '/restarted/new',
+    ]);
+    for (const [id, cwd, turnId] of [
+      ['archived', '/archived/restored', 'restored-turn'],
+      ['restarted', '/restarted/new', 'restarted-turn'],
+    ]) {
+      const before = f.events.length;
+      f.socket.push({
+        method: 'thread/name/updated',
+        params: { threadId: id, threadName: 'Still restored' },
+      });
+      assert.equal(f.events.length, before + 1);
+      const changed = f.events.at(-1)!;
+      assert.equal(changed.type, 'thread.changed');
+      if (changed.type === 'thread.changed') {
+        assert.equal(changed.thread.cwd, cwd);
+        assert.equal(changed.thread.activeTurnId, turnId);
+      }
+    }
+  });
+
+for (const firstIndexed of [false, true])
+  test(`unarchive and a fresh full read survive the remaining ${firstIndexed ? 'full' : 'index'} scan cleanup`, async (t) => {
+    const tails = new Map<boolean, Message>();
+    let releaseReady!: () => void;
+    const ready = new Promise<void>((resolve) => (releaseReady = resolve));
+    let restored = false;
+    const f = fixture(t, {
+      handler(message, socket) {
+        if (message.method !== 'thread/list') return false;
+        if (message.params.limit === 40) {
+          socket.reply(message, {
+            data: [baseThread({ cwd: restored ? '/restored' : '/before-archive' })],
+            nextCursor: null,
+          });
+        } else if (!message.params.cursor)
+          socket.reply(message, {
+            data: [baseThread({ cwd: '/before-archive' })],
+            nextCursor: 'tail',
+          });
+        else {
+          tails.set(message.params.useStateDbOnly === true, message);
+          if (tails.size === 2) releaseReady();
+        }
+        return true;
+      },
+    });
+    await f.adapter.connect();
+    await f.adapter.listThreads();
+    const full = f.adapter.listWorkspaces();
+    const preview = f.adapter.listWorkspaces(true);
+    await ready;
+    f.socket.push({ method: 'thread/archived', params: { threadId: 'thread-1' } });
+    f.socket.reply(tails.get(firstIndexed)!, { data: [], nextCursor: null });
+    assert.deepEqual(await (firstIndexed ? preview : full), []);
+    f.socket.push({ method: 'thread/unarchived', params: { threadId: 'thread-1' } });
+    restored = true;
+    assert.equal((await f.adapter.listThreads()).data[0].cwd, '/restored');
+    f.socket.push({
+      method: 'turn/started',
+      params: { threadId: 'thread-1', turn: { id: 'restored-turn', items: [] } },
+    });
+    f.socket.reply(tails.get(!firstIndexed)!, {
+      data: [baseThread({ cwd: '/before-archive' })],
+      nextCursor: null,
+    });
+    const remaining = await (firstIndexed ? full : preview);
+    assert.equal(remaining.length, 1);
+    assert.equal(remaining[0].cwd, '/restored');
+    assert.equal(remaining[0].visibilityThreads![0].activeTurnId, 'restored-turn');
+    const before = f.events.length;
+    f.socket.push({
+      method: 'thread/status/changed',
+      params: { threadId: 'thread-1', status: { type: 'active' } },
+    });
+    assert.equal(f.events.length, before + 1);
+    const changed = f.events.at(-1)!;
+    assert.equal(changed.type, 'thread.changed');
+    if (changed.type === 'thread.changed') {
+      assert.equal(changed.thread.cwd, '/restored');
+      assert.equal(changed.thread.activeTurnId, 'restored-turn');
+    }
+  });
+
+test('unsupported index previews reject independently and remain retryable without falling back silently', async (t) => {
+  let unsupported = true;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      if (message.params.useStateDbOnly === true && unsupported)
+        socket.push({ id: message.id, error: { code: -32602, message: 'Unsupported parameter' } });
+      else socket.reply(message, { data: [baseThread()], nextCursor: null });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const results = await Promise.allSettled([
+    f.adapter.listWorkspaces(true),
+    f.adapter.listWorkspaces(),
+  ]);
+  assert.equal(results[0].status, 'rejected');
+  if (results[0].status === 'rejected') assert.equal(results[0].reason.code, 'CODEX_-32602');
+  assert.equal(results[1].status, 'fulfilled');
+  assert.equal(requests(f.socket, 'thread/list').length, 2);
+  unsupported = false;
+  assert.equal((await f.adapter.listWorkspaces(true)).length, 1);
+  assert.equal(requests(f.socket, 'thread/list').length, 3);
 });
 
 test('workspace scans merge live new and revived threads missing from later pages without restoring unrelated cached paths', async (t) => {

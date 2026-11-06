@@ -312,18 +312,20 @@ export function createGateway(
         if (path === '/api/v1/bootstrap' && method === 'GET') {
           let projects = creationProjects(target.projects, [], target.kind);
           let projectsWarning: string | undefined;
-          if (target.connection.connected) {
-            try {
-              projects = creationProjects(
-                target.projects,
-                await codex.listWorkspaces(),
-                target.kind,
-              );
-            } catch {
-              projectsWarning = '工作区列表读取失败，暂仅显示已配置工作区。请刷新后重试。';
+          if (url.searchParams.get('projects') !== '0') {
+            if (target.connection.connected) {
+              try {
+                projects = creationProjects(
+                  target.projects,
+                  await codex.listWorkspaces(),
+                  target.kind,
+                );
+              } catch {
+                projectsWarning = '工作区列表读取失败，暂仅显示已配置工作区。请刷新后重试。';
+              }
+            } else {
+              projectsWarning = '目标机器离线，暂仅显示已配置工作区；连接恢复后可刷新完整列表。';
             }
-          } else {
-            projectsWarning = '目标机器离线，暂仅显示已配置工作区；连接恢复后可刷新完整列表。';
           }
           deviceFor(req);
           return json(res, 200, {
@@ -338,7 +340,9 @@ export function createGateway(
         if (method === 'GET' && /^\/api\/v1\/(workspaces|models|threads(?:\/[^/]+)?)$/.test(path))
           requireBackend(target);
         if (path === '/api/v1/workspaces' && method === 'GET')
-          return json(res, 200, { data: await codex.listWorkspaces() });
+          return json(res, 200, {
+            data: await codex.listWorkspaces(url.searchParams.get('indexed') === '1'),
+          });
         if (path === '/api/v1/threads' && method === 'GET')
           return json(
             res,
@@ -347,6 +351,7 @@ export function createGateway(
               cursor: url.searchParams.get('cursor') || undefined,
               search: url.searchParams.get('search')?.slice(0, 200) || undefined,
               cwd: url.searchParams.get('cwd') ?? undefined,
+              ...(url.searchParams.get('indexed') === '1' ? { indexed: true } : {}),
             }),
           );
         const threadMatch = /^\/api\/v1\/threads\/([^/]+)$/.exec(path);

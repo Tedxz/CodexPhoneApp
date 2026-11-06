@@ -65,8 +65,8 @@ export class GatewayApi {
     return result.device;
   }
 
-  async bootstrap(timeoutMs: number = 60000): Promise<Bootstrap> {
-    return this.parse(await this.targetJson('/bootstrap', timeoutMs)) as Bootstrap;
+  async bootstrap(timeoutMs: number = 60000, includeProjects: boolean = true): Promise<Bootstrap> {
+    return this.parse(await this.targetJson(includeProjects ? '/bootstrap' : '/bootstrap?projects=0', timeoutMs)) as Bootstrap;
   }
 
   async targets(): Promise<TargetPage> {
@@ -82,15 +82,16 @@ export class GatewayApi {
     return result.device;
   }
 
-  async threads(search: string = '', cwd?: string, cursor?: string): Promise<ThreadPage> {
+  async threads(search: string = '', cwd?: string, cursor?: string, indexed: boolean = false): Promise<ThreadPage> {
     let path = `/threads?search=${encodeURIComponent(search)}`;
     if (cwd !== undefined) path += `&cwd=${encodeURIComponent(cwd)}`;
     if (cursor) path += `&cursor=${encodeURIComponent(cursor)}`;
+    if (indexed) path += '&indexed=1';
     return this.parse(await this.targetJson(path)) as ThreadPage;
   }
 
-  async workspaces(): Promise<WorkspacePage> {
-    return this.parse(await this.targetJson('/workspaces')) as WorkspacePage;
+  async workspaces(indexed: boolean = false): Promise<WorkspacePage> {
+    return this.parse(await this.targetJson(indexed ? '/workspaces?indexed=1' : '/workspaces')) as WorkspacePage;
   }
 
   async snapshot(id: string, cursor?: string): Promise<ThreadSnapshot> {

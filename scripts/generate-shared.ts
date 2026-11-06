@@ -9,6 +9,7 @@ const modules = [
   ['shared/diagnostics.ts', 'harmony/entry/src/main/ets/model/Diagnostics.ets'],
   ['shared/async-questions.ts', 'harmony/entry/src/main/ets/model/AsyncQuestions.ets'],
   ['shared/thread-visibility.ts', 'harmony/entry/src/main/ets/model/ThreadVisibility.ets'],
+  ['shared/workspace-visibility.ts', 'harmony/entry/src/main/ets/model/WorkspaceVisibility.ets'],
   ['shared/activity-groups.ts', 'harmony/entry/src/main/ets/model/ActivityGroups.ets'],
   ['shared/session-reminders.ts', 'harmony/entry/src/main/ets/model/SessionReminders.ets'],
   ['shared/reset-credits.ts', 'harmony/entry/src/main/ets/model/ResetCredits.ets'],

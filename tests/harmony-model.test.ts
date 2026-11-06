@@ -523,10 +523,11 @@ interface NativeApi {
   targets(): Promise<object>;
   pair(token: string, name: string, clientKey: string): Promise<{ id: string }>;
   identify(clientKey: string): Promise<Device>;
-  bootstrap(): Promise<object>;
+  bootstrap(timeoutMs?: number, includeProjects?: boolean): Promise<object>;
   rateLimits(): Promise<RateLimitsSnapshot>;
   permissionOptions(threadId: string): Promise<PermissionOptions>;
-  threads(search?: string, cwd?: string, cursor?: string): Promise<object>;
+  threads(search?: string, cwd?: string, cursor?: string, indexed?: boolean): Promise<object>;
+  workspaces(indexed?: boolean): Promise<object>;
   upload(bytes: ArrayBuffer, mime: string): Promise<object>;
   image(path: string): Promise<ArrayBuffer>;
 }
@@ -1301,11 +1302,16 @@ interface StorePreferences {
 interface StoreApi {
   origin: string;
   cookie: string;
-  bootstrap(): Promise<Bootstrap>;
+  bootstrap(timeoutMs?: number, includeProjects?: boolean): Promise<Bootstrap>;
   identify(clientKey: string): Promise<Device>;
   pair(token: string, name: string, clientKey: string): Promise<Device>;
-  threads(search: string, cwd?: string, cursor?: string): Promise<ThreadPageResult>;
-  workspaces(): Promise<{ data: WorkspaceSummary[] }>;
+  threads(
+    search: string,
+    cwd?: string,
+    cursor?: string,
+    indexed?: boolean,
+  ): Promise<ThreadPageResult>;
+  workspaces(indexed?: boolean): Promise<{ data: WorkspaceSummary[] }>;
   models(): Promise<{ data: object[] }>;
   rateLimits(): Promise<RateLimitsSnapshot>;
   permissionOptions(threadId: string): Promise<PermissionOptions>;
@@ -1393,6 +1399,8 @@ interface NativeAppStore {
   browserPreferences?: StorePreferences;
   search: string;
   searchTimer: number;
+  setMode(mode: string): void;
+  setSearch(value: string): void;
   draft: string;
   attachments: { id: string; url: string; name: string; localUri: string }[];
   settings: SessionSettings;
@@ -1456,6 +1464,7 @@ interface NativeAppStore {
   loadMore(): Promise<void>;
   sending: boolean;
   busy: boolean;
+  listBusy: boolean;
   olderBusy: boolean;
   uploading: boolean;
   devices: Device[];
@@ -1464,7 +1473,7 @@ interface NativeAppStore {
   deviceName: string;
   pair(): Promise<void>;
   loadList(cursor?: string): Promise<void>;
-  selectWorkspace(cwd: string): void;
+  selectWorkspace(cwd: string | null): void;
   chooseThread(id: string): Promise<void>;
   backToThreads(): void;
   setDraft(text: string): void;
@@ -1522,6 +1531,9 @@ function mockedStore() {
     ],
   ]);
   const calls = {
+    bootstrap: [] as { timeoutMs: number; includeProjects: boolean }[],
+    workspaceReads: [] as boolean[],
+    threadReads: [] as { search: string; cwd?: string; cursor?: string; indexed: boolean }[],
     identify: [] as { origin: string; cookie: string; key: string }[],
     pair: [] as { origin: string; cookie: string; key: string; token: string; name: string }[],
     cleared: [] as string[],
@@ -1551,7 +1563,12 @@ function mockedStore() {
         },
       ],
     }),
-    bootstrap: async (): Promise<Bootstrap> => connectedBootstrap(),
+    bootstrap: async (
+      _timeoutMs: number = 60000,
+      _includeProjects: boolean = true,
+    ): Promise<Bootstrap> => connectedBootstrap(),
+    workspaces: async (): Promise<{ data: WorkspaceSummary[] }> => ({ data: [] }),
+    indexedWorkspaces: async (): Promise<{ data: WorkspaceSummary[] }> => ({ data: [] }),
     rateLimits: async (): Promise<RateLimitsSnapshot> => ({ status: 'unavailable', buckets: [] }),
     permissionOptions: async (_threadId: string): Promise<PermissionOptions> => ({
       status: 'unavailable',
@@ -1566,6 +1583,10 @@ function mockedStore() {
       _cwd?: string,
       _cursor?: string,
     ): Promise<ThreadPageResult> => ({ data: [], nextCursor: null }),
+    indexedThreads: async (_search: string, _cwd?: string): Promise<ThreadPageResult> => ({
+      data: [],
+      nextCursor: null,
+    }),
     command: async (_method: string, params: string): Promise<string> => {
       const value = snapshot('confirmed', 4);
       const request = JSON.parse(params) as { threadId?: string };
@@ -1612,8 +1633,9 @@ function mockedStore() {
     async targets() {
       return responses.targets(this.origin);
     }
-    bootstrap() {
-      return responses.bootstrap();
+    bootstrap(timeoutMs: number = 60000, includeProjects: boolean = true) {
+      calls.bootstrap.push({ timeoutMs, includeProjects });
+      return responses.bootstrap(timeoutMs, includeProjects);
     }
     identify(key: string) {
       calls.identify.push({ origin: this.origin, cookie: this.cookie, key });
@@ -1625,11 +1647,15 @@ function mockedStore() {
       this.cookie = `codex_phone=${'c'.repeat(43)}`;
       return device;
     }
-    threads(search: string, cwd?: string, cursor?: string) {
-      return responses.threads(search, cwd, cursor);
+    threads(search: string, cwd?: string, cursor?: string, indexed: boolean = false) {
+      calls.threadReads.push({ search, cwd, cursor, indexed });
+      return indexed
+        ? responses.indexedThreads(search, cwd)
+        : responses.threads(search, cwd, cursor);
     }
-    async workspaces() {
-      return { data: [] };
+    async workspaces(indexed: boolean = false) {
+      calls.workspaceReads.push(indexed);
+      return indexed ? responses.indexedWorkspaces() : responses.workspaces();
     }
     async models() {
       return { data: [] };
@@ -1816,6 +1842,900 @@ function mockedStore() {
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('Harmony lightweight bootstrap preserves target scoping and keeps full project discovery as the default', async () => {
+  const mocked = mockedGateway();
+  const api = new mocked.GatewayApi('https://example.com', `codex_phone=${token}`, 'remote', false);
+  await api.bootstrap(5000, false);
+  await api.bootstrap();
+  assert.equal(
+    mocked.requests[0].url,
+    'https://example.com/api/v1/targets/remote/bootstrap?projects=0',
+  );
+  assert.equal(mocked.requests[0].options.readTimeout, 5000);
+  assert.equal(mocked.requests[1].url, 'https://example.com/api/v1/targets/remote/bootstrap');
+});
+
+test('Harmony indexed list URLs preserve target and filters while default and pagination reads remain complete', async () => {
+  const mocked = mockedGateway();
+  const api = new mocked.GatewayApi('https://example.com', `codex_phone=${token}`, 'remote', false);
+  await api.workspaces(true);
+  await api.workspaces();
+  await api.threads('query', '', undefined, true);
+  await api.threads('query', '', 'full-page');
+  assert.deepEqual(
+    mocked.requests.map((request) => request.url),
+    [
+      'https://example.com/api/v1/targets/remote/workspaces?indexed=1',
+      'https://example.com/api/v1/targets/remote/workspaces',
+      'https://example.com/api/v1/targets/remote/threads?search=query&cwd=&indexed=1',
+      'https://example.com/api/v1/targets/remote/threads?search=query&cwd=&cursor=full-page',
+    ],
+  );
+});
+
+test('Harmony indexed directories display before the full scan and cannot confirm away live changes', async () => {
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  const indexed = deferred<{ data: WorkspaceSummary[] }>();
+  const full = deferred<{ data: WorkspaceSummary[] }>();
+  responses.indexedWorkspaces = () => indexed.promise;
+  responses.workspaces = () => full.promise;
+  const active = {
+    ...snapshot('', 1).thread,
+    id: 'live',
+    status: 'active' as const,
+    activeTurnId: 'running',
+    updatedAt: Date.now(),
+  };
+  const workspace = {
+    cwd: '/repo',
+    threadCount: 1,
+    activeCount: 1,
+    updatedAt: active.updatedAt,
+    visibilityThreads: [active],
+  };
+  const loading = store.loadList();
+  let completed = false;
+  void loading.then(() => {
+    completed = true;
+  });
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'index',
+      seq: 1,
+      event: { type: 'thread.changed', thread: active },
+    });
+    indexed.resolve({
+      data: [workspace, { cwd: '/indexed', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+    });
+    await tick();
+    assert.equal(completed, false);
+    assert.equal(store.listBusy, true);
+    assert.deepEqual(
+      store.workspaces.map((item) => item.cwd),
+      ['/repo', '/indexed'],
+    );
+    assert.deepEqual(calls.workspaceReads, [false, true]);
+    full.resolve({
+      data: [
+        {
+          ...workspace,
+          activeCount: 0,
+          visibilityThreads: [{ ...active, status: 'idle', activeTurnId: undefined }],
+        },
+        { cwd: '/indexed', threadCount: 1, activeCount: 0, updatedAt: 1 },
+        { cwd: '/older-unindexed', threadCount: 1, activeCount: 0, updatedAt: 1 },
+      ],
+    });
+    await loading;
+    assert.equal(store.listBusy, false);
+    assert.ok(store.workspaces.some((item) => item.cwd === '/older-unindexed'));
+    assert.equal(store.workspaces.find((item) => item.cwd === '/repo')!.activeCount, 1);
+    assert.deepEqual(calls.workspaceReads, [false, true]);
+  } finally {
+    indexed.resolve({ data: [] });
+    full.resolve({ data: [] });
+    await loading;
+    store.dispose();
+  }
+});
+
+test('Harmony indexed thread previews never expose index cursors and only complete pages enable loading more', async () => {
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.mode = 'all';
+  store.nextThreads = 'previous-query-cursor';
+  const indexed = deferred<ThreadPageResult>();
+  const full = deferred<ThreadPageResult>();
+  const first = { ...snapshot('', 1).thread, id: 'indexed' };
+  const older = { ...first, id: 'older-unindexed' };
+  const last = { ...first, id: 'last-page' };
+  responses.indexedThreads = () => indexed.promise;
+  responses.threads = (_search, _cwd, cursor) =>
+    cursor ? Promise.resolve({ data: [last], nextCursor: null }) : full.promise;
+  const loading = store.loadList();
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'index',
+      seq: 1,
+      event: {
+        type: 'thread.changed',
+        thread: { ...first, status: 'active', activeTurnId: 'running' },
+      },
+    });
+    indexed.resolve({ data: [first], nextCursor: 'index-cursor' });
+    await tick();
+    assert.deepEqual(
+      store.threads.map((item) => item.id),
+      ['indexed'],
+    );
+    assert.equal(
+      store.threads[0].status,
+      'active',
+      'Index data cannot overwrite a current live row',
+    );
+    assert.equal(store.nextThreads, '');
+    assert.equal(store.listBusy, true);
+    await store.loadMore();
+    assert.equal(calls.threadReads.length, 2);
+    full.resolve({ data: [first, older], nextCursor: 'complete-cursor' });
+    await loading;
+    assert.deepEqual(
+      store.threads.map((item) => item.id),
+      ['indexed', 'older-unindexed'],
+    );
+    assert.equal(store.nextThreads, 'complete-cursor');
+    assert.equal(store.listBusy, false);
+    await store.loadMore();
+    assert.deepEqual(
+      store.threads.map((item) => item.id),
+      ['indexed', 'older-unindexed', 'last-page'],
+    );
+    assert.deepEqual(
+      calls.threadReads.map((call) => [call.cursor, call.indexed]),
+      [
+        [undefined, false],
+        [undefined, true],
+        ['complete-cursor', false],
+      ],
+    );
+  } finally {
+    indexed.resolve({ data: [], nextCursor: null });
+    full.resolve({ data: [], nextCursor: null });
+    await loading;
+    store.dispose();
+  }
+});
+
+test('Harmony settled complete list reads ignore later index data after either success or failure', async () => {
+  for (const directory of [true, false])
+    for (const failure of [false, true]) {
+      const { store, responses, activate } = mockedStore();
+      activate();
+      store.mode = directory ? 'workspaces' : 'all';
+      const indexedDirectories = deferred<{ data: WorkspaceSummary[] }>();
+      const fullDirectories = deferred<{ data: WorkspaceSummary[] }>();
+      const indexedThreads = deferred<ThreadPageResult>();
+      const fullThreads = deferred<ThreadPageResult>();
+      responses.indexedWorkspaces = () => indexedDirectories.promise;
+      responses.workspaces = () => fullDirectories.promise;
+      responses.indexedThreads = () => indexedThreads.promise;
+      responses.threads = () => fullThreads.promise;
+      const loading = store.loadList();
+      try {
+        if (directory) {
+          if (failure) fullDirectories.reject(new Error('complete scan failed'));
+          else
+            fullDirectories.resolve({
+              data: [{ cwd: '/complete', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+            });
+        } else {
+          if (failure) fullThreads.reject(new Error('complete scan failed'));
+          else
+            fullThreads.resolve({
+              data: [{ ...snapshot('', 1).thread, id: 'complete' }],
+              nextCursor: 'complete-cursor',
+            });
+        }
+        await loading;
+        indexedDirectories.resolve({
+          data: [{ cwd: '/late-index', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+        });
+        indexedThreads.resolve({
+          data: [{ ...snapshot('', 1).thread, id: 'late-index' }],
+          nextCursor: 'index-cursor',
+        });
+        await tick();
+        assert.equal(store.listBusy, false);
+        assert.deepEqual(
+          directory
+            ? store.workspaces.map((item) => item.cwd)
+            : store.threads.map((item) => item.id),
+          failure ? [] : [directory ? '/complete' : 'complete'],
+        );
+        assert.equal(store.error, failure ? 'complete scan failed' : '');
+        if (!directory) assert.equal(store.nextThreads, failure ? '' : 'complete-cursor');
+      } finally {
+        indexedDirectories.resolve({ data: [] });
+        fullDirectories.resolve({ data: [] });
+        indexedThreads.resolve({ data: [], nextCursor: null });
+        fullThreads.resolve({ data: [], nextCursor: null });
+        await loading;
+        store.dispose();
+      }
+    }
+});
+
+test('Harmony empty or unsupported indexes wait silently for the full directory and thread list', async () => {
+  for (const directory of [true, false])
+    for (const outcome of ['empty', 'unsupported', 'failed']) {
+      const { store, responses, gatewayError, activate } = mockedStore();
+      activate();
+      store.mode = directory ? 'workspaces' : 'all';
+      const fullDirectories = deferred<{ data: WorkspaceSummary[] }>();
+      const fullThreads = deferred<ThreadPageResult>();
+      responses.workspaces = () => fullDirectories.promise;
+      responses.threads = () => fullThreads.promise;
+      responses.indexedWorkspaces = async () => {
+        if (outcome !== 'empty') throw gatewayError(outcome === 'unsupported' ? 404 : 500);
+        return { data: [] };
+      };
+      responses.indexedThreads = async () => {
+        if (outcome !== 'empty') throw gatewayError(outcome === 'unsupported' ? 404 : 500);
+        return { data: [], nextCursor: null };
+      };
+      const loading = store.loadList();
+      try {
+        await tick();
+        assert.equal(store.listBusy, true);
+        assert.equal(store.error, '');
+        fullDirectories.resolve({
+          data: [{ cwd: '/complete', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+        });
+        fullThreads.resolve({
+          data: [{ ...snapshot('', 1).thread, id: 'complete' }],
+          nextCursor: null,
+        });
+        await loading;
+        assert.equal(store.listBusy, false);
+        assert.equal(
+          directory ? store.workspaces[0].cwd : store.threads[0].id,
+          directory ? '/complete' : 'complete',
+        );
+      } finally {
+        fullDirectories.resolve({ data: [] });
+        fullThreads.resolve({ data: [], nextCursor: null });
+        await loading;
+        store.dispose();
+      }
+    }
+});
+
+test('Harmony a failed complete scan retains an already displayed index and never restores an old cursor', async () => {
+  for (const directory of [true, false]) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    store.mode = directory ? 'workspaces' : 'all';
+    store.nextThreads = 'old-cursor';
+    const failure = deferred<never>();
+    responses.workspaces = () => failure.promise;
+    responses.threads = () => failure.promise;
+    responses.indexedWorkspaces = async () => ({
+      data: [{ cwd: '/index', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+    });
+    responses.indexedThreads = async () => ({
+      data: [{ ...snapshot('', 1).thread, id: 'index' }],
+      nextCursor: 'index-cursor',
+    });
+    const loading = store.loadList();
+    try {
+      await tick();
+      assert.equal(directory ? store.workspaces.length : store.threads.length, 1);
+      failure.reject(new Error('complete scan failed'));
+      await loading;
+      assert.equal(
+        directory ? store.workspaces[0].cwd : store.threads[0].id,
+        directory ? '/index' : 'index',
+      );
+      assert.equal(store.listBusy, false);
+      assert.equal(store.nextThreads, '');
+      assert.equal(store.error, 'complete scan failed');
+    } finally {
+      failure.reject(new Error('complete scan failed'));
+      await loading;
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony unauthorized index or complete directory responses expire the current login', async () => {
+  for (const unauthorizedIndex of [true, false]) {
+    const { store, responses, unauthorized, activate } = mockedStore();
+    activate();
+    const indexed = deferred<{ data: WorkspaceSummary[] }>();
+    const full = deferred<{ data: WorkspaceSummary[] }>();
+    responses.indexedWorkspaces = () => indexed.promise;
+    responses.workspaces = () => full.promise;
+    const loading = store.loadList();
+    try {
+      if (unauthorizedIndex) indexed.reject(unauthorized());
+      else {
+        indexed.resolve({
+          data: [{ cwd: '/index', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+        });
+        await tick();
+        full.reject(unauthorized());
+      }
+      await tick();
+      full.resolve({ data: [{ cwd: '/late-full', threadCount: 1, activeCount: 0, updatedAt: 1 }] });
+      await loading;
+      assert.equal(store.api, undefined);
+      assert.equal(store.boot, undefined);
+      assert.equal(store.screen, 'servers');
+      assert.deepEqual(store.workspaces, []);
+      assert.match(store.error, /登录已失效/);
+    } finally {
+      indexed.resolve({ data: [] });
+      full.resolve({ data: [] });
+      await loading;
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony late indexed searches cannot repopulate a query during debounce or overwrite its complete result', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.mode = 'all';
+  store.search = 'old';
+  const oldIndex = deferred<ThreadPageResult>();
+  const oldFull = deferred<ThreadPageResult>();
+  const newIndex = deferred<ThreadPageResult>();
+  const newFull = deferred<ThreadPageResult>();
+  responses.indexedThreads = (search) => (search === 'old' ? oldIndex.promise : newIndex.promise);
+  responses.threads = (search) => (search === 'old' ? oldFull.promise : newFull.promise);
+  const older = store.loadList();
+  try {
+    store.setSearch('new');
+    oldIndex.resolve({
+      data: [{ ...snapshot('', 1).thread, id: 'old', title: 'old query' }],
+      nextCursor: 'old-index',
+    });
+    await tick();
+    assert.equal(store.threads.length, 0);
+    context.mock.timers.tick(250);
+    newIndex.resolve({
+      data: [{ ...snapshot('', 1).thread, id: 'new-index', title: 'new query' }],
+      nextCursor: 'new-index',
+    });
+    await tick();
+    assert.equal(store.threads[0].id, 'new-index');
+    newFull.resolve({
+      data: [{ ...snapshot('', 1).thread, id: 'new-complete', title: 'new query' }],
+      nextCursor: 'new-full',
+    });
+    await tick();
+    oldFull.resolve({
+      data: [{ ...snapshot('', 1).thread, id: 'old', title: 'old query' }],
+      nextCursor: 'old-full',
+    });
+    await older;
+    assert.equal(store.threads[0].id, 'new-complete');
+    assert.equal(store.nextThreads, 'new-full');
+  } finally {
+    oldIndex.resolve({ data: [], nextCursor: null });
+    oldFull.resolve({ data: [], nextCursor: null });
+    newIndex.resolve({ data: [], nextCursor: null });
+    newFull.resolve({ data: [], nextCursor: null });
+    await older;
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony target entry shares authenticated bootstrap and a pending list with initial socket resync and connection frames', async () => {
+  const { store, responses, calls, context } = mockedStore();
+  const catalog = deferred<{ data: WorkspaceSummary[] }>();
+  let lists = 0;
+  responses.workspaces = () => {
+    lists++;
+    return catalog.promise;
+  };
+  let entering: Promise<void> | undefined;
+  try {
+    await store.initialize(context);
+    entering = store.chooseTarget('server-a', 'local');
+    await tick();
+    assert.equal(store.live, true);
+    assert.deepEqual(calls.bootstrap, [{ timeoutMs: 60000, includeProjects: false }]);
+    assert.equal(calls.identify.length, 1);
+    assert.equal(lists, 1);
+    store.receive({
+      type: 'event',
+      epoch: 'startup',
+      seq: 1,
+      event: { type: 'connection', connection: connectedBootstrap().connection },
+    });
+    await tick();
+    catalog.resolve({ data: [{ cwd: '/repo', threadCount: 1, activeCount: 0, updatedAt: 1 }] });
+    await entering;
+    await tick();
+    assert.equal(lists, 1, 'Initial socket open must not queue a duplicate directory scan');
+    assert.equal(calls.bootstrap.length, 1);
+    assert.equal(store.workspaces[0].cwd, '/repo');
+  } finally {
+    catalog.resolve({ data: [] });
+    await entering;
+    store.dispose();
+  }
+});
+
+test('Harmony legacy server probes use lightweight bootstrap with the short probe timeout', async () => {
+  const { store, responses, calls, context, gatewayError } = mockedStore();
+  responses.targets = async () => {
+    throw gatewayError(404);
+  };
+  try {
+    await store.initialize(context);
+    assert.deepEqual(calls.bootstrap, [{ timeoutMs: 5000, includeProjects: false }]);
+    assert.equal(store.servers[0].targets[0].id, 'local');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony returning to a live list reads lightweight metadata without waiting for project discovery or the chat body', async () => {
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 'thread';
+  const projects = [{ id: 'discovered', name: 'Discovered', path: '/discovered' }];
+  store.boot!.projects = projects;
+  const bootstrap = deferred<Bootstrap>();
+  responses.bootstrap = (_timeoutMs, includeProjects) =>
+    includeProjects ? bootstrap.promise : Promise.resolve(connectedBootstrap());
+  let lists = 0;
+  let snapshots = 0;
+  responses.workspaces = async () => {
+    lists++;
+    return { data: [{ cwd: '/fresh', threadCount: 1, activeCount: 0, updatedAt: 2 }] };
+  };
+  responses.command = async () => {
+    snapshots++;
+    return JSON.stringify(snapshot('', 1));
+  };
+  try {
+    store.backToThreads();
+    await tick();
+    assert.equal(lists, 1);
+    assert.deepEqual(calls.bootstrap, [{ timeoutMs: 60000, includeProjects: false }]);
+    assert.equal(snapshots, 0);
+    assert.equal(store.workspaces[0].cwd, '/fresh');
+    assert.deepEqual(store.boot!.projects, projects);
+  } finally {
+    bootstrap.resolve(connectedBootstrap());
+    store.dispose();
+  }
+});
+
+test('Harmony list resync refreshes newly negotiated capabilities instead of retaining the first connection metadata', async () => {
+  const { store, calls, activate } = mockedStore();
+  activate();
+  store.boot!.capabilities = { ...store.boot!.capabilities, planMode: false };
+  try {
+    store.receive({ type: 'event', epoch: 'capabilities', seq: 1, event: { type: 'resync' } });
+    await tick();
+    assert.deepEqual(calls.bootstrap, [{ timeoutMs: 60000, includeProjects: false }]);
+    assert.equal(store.boot!.capabilities.planMode, true);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony genuine backend resync and reconnection still queue fresh metadata while a directory read is pending', async () => {
+  for (const reconnect of [false, true]) {
+    const { store, responses, calls, activate } = mockedStore();
+    activate();
+    const first = deferred<{ data: WorkspaceSummary[] }>();
+    let lists = 0;
+    let bootstraps = 0;
+    responses.bootstrap = async () => ({
+      ...connectedBootstrap(),
+      capabilities: { ...connectedBootstrap().capabilities, planMode: ++bootstraps > 1 },
+    });
+    responses.workspaces = () => (++lists === 1 ? first.promise : Promise.resolve({ data: [] }));
+    const refreshing = store.refresh();
+    try {
+      await tick();
+      assert.equal(store.boot!.capabilities.planMode, false);
+      if (reconnect) {
+        store.receive({
+          type: 'event',
+          epoch: 'backend',
+          seq: 1,
+          event: {
+            type: 'connection',
+            connection: { ...connectedBootstrap().connection, connected: false },
+          },
+        });
+        store.receive({
+          type: 'event',
+          epoch: 'backend',
+          seq: 2,
+          event: { type: 'connection', connection: connectedBootstrap().connection },
+        });
+      } else {
+        store.receive({ type: 'event', epoch: 'backend', seq: 1, event: { type: 'resync' } });
+      }
+      assert.equal(calls.bootstrap.length, 1);
+      first.resolve({ data: [] });
+      await refreshing;
+      await tick();
+      assert.equal(calls.bootstrap.length, 2);
+      assert.equal(lists, 2);
+      assert.equal(store.boot!.capabilities.planMode, true);
+      assert.ok(calls.bootstrap.every((call) => !call.includeProjects));
+    } finally {
+      first.resolve({ data: [] });
+      await refreshing;
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony a late lightweight refresh preserves the newer full creation catalog and its warning', async () => {
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.live = false;
+  store.workspace = '/discovered';
+  const lightweight = deferred<Bootstrap>();
+  const full = {
+    ...connectedBootstrap(),
+    projects: [{ id: 'discovered', name: 'Discovered', path: '/discovered' }],
+    projectsWarning: '部分工作区暂不可用',
+  };
+  responses.bootstrap = (_timeoutMs, includeProjects) =>
+    includeProjects ? Promise.resolve(full) : lightweight.promise;
+  const refreshing = store.refresh();
+  try {
+    await tick();
+    await store.openNewThread();
+    assert.deepEqual(
+      calls.bootstrap.map((call) => call.includeProjects),
+      [false, true],
+    );
+    lightweight.resolve(connectedBootstrap());
+    await refreshing;
+    assert.deepEqual(store.boot!.projects, full.projects);
+    assert.equal(store.boot!.projectsWarning, full.projectsWarning);
+    assert.equal(store.newProject, 'discovered');
+  } finally {
+    lightweight.resolve(connectedBootstrap());
+    await refreshing;
+    store.dispose();
+  }
+});
+
+test('Harmony lightweight bootstrap cannot restore a target after the user leaves it', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.live = false;
+  const lightweight = deferred<Bootstrap>();
+  responses.bootstrap = () => lightweight.promise;
+  const refreshing = store.refresh();
+  try {
+    await store.showServers();
+    lightweight.resolve(connectedBootstrap());
+    await refreshing;
+    assert.equal(store.screen, 'servers');
+    assert.equal(store.boot, undefined);
+    assert.deepEqual(store.workspaces, []);
+    assert.deepEqual(store.models, []);
+  } finally {
+    lightweight.resolve(connectedBootstrap());
+    await refreshing;
+    store.dispose();
+  }
+});
+
+test('Harmony chat events and a directory timer queued before entering chat do not scan invisible lists', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  let lists = 0;
+  responses.workspaces = async () => {
+    lists++;
+    return { data: [] };
+  };
+  const changed = {
+    type: 'event' as const,
+    epoch: 'catalog',
+    seq: 1,
+    event: { type: 'thread.changed' as const, thread: snapshot('', 1).thread },
+  };
+  try {
+    store.receive(changed);
+    store.screen = 'chat';
+    context.mock.timers.tick(1500);
+    await tick();
+    store.receive({ ...changed, seq: 2 });
+    context.mock.timers.tick(1500);
+    await tick();
+    assert.equal(lists, 0);
+    store.backToThreads();
+    await tick();
+    assert.equal(lists, 1);
+  } finally {
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony continuous directory events cannot starve the first complete catalog or trigger replacement scans', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const reads: ReturnType<typeof deferred<{ data: WorkspaceSummary[] }>>[] = [];
+  responses.workspaces = () => {
+    const pending = deferred<{ data: WorkspaceSummary[] }>();
+    reads.push(pending);
+    return pending.promise;
+  };
+  const active = {
+    ...snapshot('', 1).thread,
+    id: 'live',
+    status: 'active' as const,
+    activeTurnId: 'running',
+    updatedAt: Date.now(),
+  };
+  const catalog: WorkspaceSummary[] = [
+    {
+      cwd: '/repo',
+      threadCount: 1,
+      activeCount: 0,
+      updatedAt: active.updatedAt,
+      visibilityThreads: [{ ...active, status: 'idle', activeTurnId: undefined }],
+    },
+    { cwd: '/other', threadCount: 1, activeCount: 0, updatedAt: active.updatedAt },
+  ];
+  try {
+    for (let read = 0; read < 3; read++) {
+      const loading = store.loadList();
+      for (let event = 0; event < 5; event++) {
+        store.receive({
+          type: 'event',
+          epoch: 'catalog',
+          seq: read * 5 + event + 1,
+          event: { type: 'thread.changed', thread: active },
+        });
+      }
+      context.mock.timers.tick(1500);
+      await tick();
+      assert.equal(
+        reads.length,
+        read + 1,
+        'In-flight directory timers must not compete with the current read',
+      );
+      reads[read].resolve({ data: catalog });
+      await loading;
+      await tick();
+      assert.equal(
+        reads.length,
+        read + 1,
+        'Live activity must not discard the catalog and force another scan',
+      );
+      assert.deepEqual(
+        store.workspaces.map((workspace) => workspace.cwd),
+        ['/repo', '/other'],
+      );
+      assert.equal(store.workspaces[0].activeCount, 1);
+      assert.equal(store.workspaces[0].threadCount, 1);
+      assert.equal(store.workspaces[0].visibilityThreads![0].activeTurnId, 'running');
+    }
+  } finally {
+    for (const read of reads) read.resolve({ data: [] });
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony older directory replies cannot replace the latest list or confirm its pending live overlay', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const older = deferred<{ data: WorkspaceSummary[] }>();
+  const active = {
+    ...snapshot('', 1).thread,
+    id: 'live',
+    status: 'active' as const,
+    activeTurnId: 'running',
+    updatedAt: Date.now(),
+  };
+  const stale: WorkspaceSummary = {
+    cwd: '/repo',
+    threadCount: 1,
+    activeCount: 0,
+    updatedAt: active.updatedAt,
+    visibilityThreads: [{ ...active, status: 'idle', activeTurnId: undefined }],
+  };
+  let reads = 0;
+  responses.workspaces = () =>
+    ++reads === 1
+      ? older.promise
+      : Promise.resolve({
+          data: [stale, { cwd: '/latest-list', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+        });
+  const first = store.loadList();
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'catalog',
+      seq: 1,
+      event: { type: 'thread.changed', thread: active },
+    });
+    await store.loadList();
+    older.resolve({ data: [{ ...stale, activeCount: 1, visibilityThreads: [active] }] });
+    await first;
+    assert.ok(store.workspaces.some((workspace) => workspace.cwd === '/latest-list'));
+    await store.loadList();
+    assert.equal(
+      store.workspaces.find((workspace) => workspace.cwd === '/repo')!.activeCount,
+      1,
+      'An obsolete response must not clear the overlay used by later catalogs',
+    );
+  } finally {
+    older.resolve({ data: [] });
+    await first;
+    store.dispose();
+  }
+});
+
+test('Harmony switching machines clears live directory overlays and rejects the previous catalog response', async () => {
+  const { store, responses, context } = mockedStore();
+  responses.targets = async () => ({
+    data: ['local', 'remote'].map((id) => ({
+      id,
+      name: id,
+      kind: id === 'local' ? ('local' as const) : ('ssh' as const),
+      connection: connectedBootstrap().connection,
+      capabilities: connectedBootstrap().capabilities,
+    })),
+  });
+  const previous = deferred<{ data: WorkspaceSummary[] }>();
+  const previousIndex = deferred<{ data: WorkspaceSummary[] }>();
+  let loading: Promise<void> | undefined;
+  try {
+    await store.initialize(context);
+    await store.chooseTarget('server-a', 'local');
+    const thread = {
+      ...snapshot('', 1).thread,
+      id: 'same-id',
+      cwd: '/local-only',
+      updatedAt: Date.now(),
+    };
+    store.receive({
+      type: 'event',
+      epoch: 'local',
+      seq: 1,
+      event: { type: 'thread.changed', thread },
+    });
+    store.api!.workspaces = (indexed) => (indexed ? previousIndex.promise : previous.promise);
+    loading = store.loadList();
+    await store.chooseTarget('server-a', 'remote');
+    assert.deepEqual(store.workspaces, []);
+    previousIndex.resolve({
+      data: [{ cwd: '/late-index', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+    });
+    await tick();
+    assert.deepEqual(store.workspaces, []);
+    previous.resolve({
+      data: [{ cwd: '/late-local', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+    });
+    await loading;
+    assert.deepEqual(store.workspaces, []);
+    store.receive({
+      type: 'event',
+      epoch: 'remote',
+      seq: 1,
+      event: { type: 'thread.changed', thread: { ...thread, cwd: '/remote-only' } },
+    });
+    await store.loadList();
+    assert.deepEqual(
+      store.workspaces.map((workspace: WorkspaceSummary) => workspace.cwd),
+      ['/remote-only'],
+    );
+  } finally {
+    previousIndex.resolve({ data: [] });
+    previous.resolve({ data: [] });
+    await loading;
+    store.dispose();
+  }
+});
+
+test('Harmony an unconfirmed deleted path expires only when a later successful directory read completes', async (context) => {
+  context.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'catalog',
+      seq: 1,
+      event: {
+        type: 'thread.changed',
+        thread: { ...snapshot('', 1).thread, cwd: '/deleted', updatedAt: 1000 },
+      },
+    });
+    await store.loadList();
+    assert.equal(store.workspaces[0].cwd, '/deleted');
+    context.mock.timers.tick(30000);
+    responses.workspaces = async () => {
+      throw new Error('offline');
+    };
+    await store.loadList();
+    assert.equal(
+      store.workspaces[0].cwd,
+      '/deleted',
+      'A failed read must retain the displayed directory',
+    );
+    responses.workspaces = async () => ({ data: [] });
+    await store.loadList();
+    assert.deepEqual(store.workspaces, []);
+  } finally {
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony list navigation loads immediately while search debounces and late search results stay isolated', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const searches: Array<[string, string | undefined]> = [];
+  const oldSearch = deferred<ThreadPageResult>();
+  responses.threads = (search, cwd) => {
+    searches.push([search, cwd]);
+    return search
+      ? oldSearch.promise
+      : Promise.resolve({
+          data: [{ ...snapshot('', 1).thread, id: cwd || 'all', cwd: cwd || '/repo' }],
+          nextCursor: null,
+        });
+  };
+  try {
+    store.setMode('all');
+    assert.deepEqual(searches, [['', undefined]]);
+    await tick();
+    store.setMode('all');
+    assert.equal(searches.length, 1);
+    store.setSearch('discarded');
+    context.mock.timers.tick(249);
+    assert.equal(searches.length, 1);
+    store.setSearch('latest');
+    store.setMode('all');
+    assert.equal(store.search, 'latest', 'Clicking the selected mode must preserve the search');
+    context.mock.timers.tick(250);
+    assert.deepEqual(searches[1], ['latest', undefined]);
+    store.selectWorkspace('/next');
+    assert.deepEqual(searches[2], ['', '/next']);
+    await tick();
+    oldSearch.resolve({
+      data: [{ ...snapshot('', 1).thread, id: 'old-result', title: 'latest' }],
+      nextCursor: 'old-page',
+    });
+    await tick();
+    assert.equal(store.threads[0].id, '/next');
+    assert.equal(store.nextThreads, '');
+    assert.equal(store.workspace, '/next');
+  } finally {
+    oldSearch.resolve({ data: [], nextCursor: null });
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
 
 test('Harmony weekly quota selects only matching or account-wide buckets and marks stale/offline/reset values unknown', () => {
   const quota = nativeModule<{
@@ -2665,7 +3585,13 @@ test('Harmony new and revived thread notifications reveal a workspace and a dela
   };
   store.workspaces = [initial];
   const catalog = deferred<{ data: WorkspaceSummary[] }>();
-  store.api!.workspaces = () => catalog.promise;
+  const other: WorkspaceSummary = {
+    cwd: '/other',
+    threadCount: 1,
+    activeCount: 0,
+    updatedAt: Date.now(),
+  };
+  store.api!.workspaces = (indexed) => (indexed ? Promise.resolve({ data: [] }) : catalog.promise);
   try {
     assert.deepEqual([...store.displayedWorkspaces], []);
     const loading = store.loadList();
@@ -2686,9 +3612,21 @@ test('Harmony new and revived thread notifications reveal a workspace and a dela
       ['/old'],
     );
     assert.equal(store.workspaces[0].visibilityThreads?.[0].status, 'active');
-    catalog.resolve({ data: [initial] });
+    catalog.resolve({ data: [initial, other] });
     await loading;
+    assert.deepEqual(
+      store.workspaces.map((workspace) => workspace.cwd),
+      ['/old', '/other'],
+      'The first catalog must display unrelated directories even when one thread changed',
+    );
     assert.equal(store.workspaces[0].visibilityThreads?.[0].status, 'active');
+    store.threadVisibility = [{ id: old.id, mode: 'hidden' }];
+    assert.deepEqual(
+      store.displayedWorkspaces.map((workspace) => workspace.cwd),
+      ['/other'],
+      'Manual hiding must remain authoritative over a merged active status',
+    );
+    store.threadVisibility = [];
     const added: ThreadSummary = { ...revived, id: 'added' };
     store.receive({
       type: 'event',
@@ -2707,6 +3645,17 @@ test('Harmony new and revived thread notifications reveal a workspace and a dela
     });
     assert.equal(store.workspaces.find((workspace) => workspace.cwd === '/old')?.threadCount, 1);
     assert.ok(store.displayedWorkspaces.some((workspace) => workspace.cwd === '/new-workspace'));
+    await store.loadList();
+    assert.equal(store.workspaces.find((workspace) => workspace.cwd === '/old')?.threadCount, 1);
+    assert.equal(store.workspaces.find((workspace) => workspace.cwd === '/old')?.activeCount, 1);
+    const newPath = store.workspaces.find((workspace) => workspace.cwd === '/new-workspace');
+    assert.ok(newPath);
+    assert.equal(
+      newPath.visibilityThreads,
+      undefined,
+      'A newly discovered path must not claim complete membership',
+    );
+    assert.ok(store.workspaces.some((workspace) => workspace.cwd === '/other'));
   } finally {
     catalog.resolve({ data: [] });
     store.dispose();
@@ -3301,7 +4250,8 @@ test('Harmony chat refresh bypasses stalled catalogs and keeps command notices w
   let lists = 0;
   let models = 0;
   const commands: string[] = [];
-  store.api!.workspaces = () => {
+  store.api!.workspaces = (indexed) => {
+    if (indexed) return Promise.resolve({ data: [] });
     lists++;
     return catalog.promise;
   };
@@ -3349,7 +4299,7 @@ test('Harmony restores its live connection before a slow directory request compl
   store.client = undefined;
   store.live = false;
   const catalog = deferred<{ data: WorkspaceSummary[] }>();
-  store.api!.workspaces = () => catalog.promise;
+  store.api!.workspaces = (indexed) => (indexed ? Promise.resolve({ data: [] }) : catalog.promise);
   const refreshing = store.refresh();
   try {
     await tick();
@@ -3381,7 +4331,8 @@ test('Harmony returns to fresh catalogs even when the previous chat can no longe
     subscriptions++;
     throw new Error('thread no longer exists');
   };
-  store.api!.workspaces = async () => {
+  store.api!.workspaces = async (indexed) => {
+    if (indexed) return { data: [] };
     lists++;
     return { data: [] };
   };
