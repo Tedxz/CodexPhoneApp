@@ -66,6 +66,8 @@ export class NativeLiveClient {
   private retry: number = -1;
   private attempts: number = 0;
   private generation: number = 0;
+  private authProbe: Promise<void> | undefined = undefined;
+  private authProbeGeneration: number = -1;
   private pending: Map<string, PendingCommand> = new Map();
   private cursor: EventCursor = new EventCursor();
 
@@ -86,6 +88,8 @@ export class NativeLiveClient {
       if (this.stopped || this.ws !== socket) return;
       diagnosticLog.record({ at: Date.now(), layer: 'websocket', action: 'open', outcome: 'success', durationMs: Date.now() - connectedAt });
       this.open = true;
+      this.authProbe = undefined;
+      this.authProbeGeneration = -1;
       this.attempts = 0;
       this.handlers.status(true);
       this.handlers.resync();
@@ -157,6 +161,8 @@ export class NativeLiveClient {
   close(): void {
     this.stopped = true;
     this.generation++;
+    this.authProbe = undefined;
+    this.authProbeGeneration = -1;
     clearTimeout(this.retry);
     this.rejectPending('连接已关闭。');
     const socket = this.ws;
@@ -197,7 +203,6 @@ export class NativeLiveClient {
 
   private disconnected(socket: webSocket.WebSocket, code: number): void {
     if (this.stopped || this.ws !== socket) return;
-    const generation = this.generation;
     diagnosticLog.record({ at: Date.now(), layer: 'websocket', action: 'close', outcome: 'disconnected', closeCode: code });
     this.ws = undefined;
     this.open = false;
@@ -211,13 +216,25 @@ export class NativeLiveClient {
     }
     // Failed upgrades can conceal HTTP 401; an authenticated probe avoids an
     // endless reconnect loop after a device is revoked or its cookie expires.
-    this.api.bootstrap().catch((error: Error) => {
-      if (this.stopped || generation !== this.generation || !(error instanceof GatewayError) || error.status !== 401) return;
-      this.close();
-      this.handlers.unauthorized();
-    });
+    this.probeAuthorization();
     diagnosticLog.record({ at: Date.now(), layer: 'websocket', action: 'retry', outcome: 'pending', attempt: this.attempts + 1 });
     this.retry = setTimeout(() => this.connect(), Math.min(1000 * Math.pow(2, this.attempts++), 15000));
+  }
+
+  private probeAuthorization(): void {
+    this.authProbeGeneration = this.generation;
+    if (this.authProbe) return;
+    // A failed upgrade needs only authentication, not a full workspace scan.
+    // Repeated failures share the pending probe; a reopened socket supersedes it.
+    const probe = this.api.bootstrap(5000, false).then(() => {}).catch((error: Error) => {
+      if (this.authProbe !== probe || this.stopped || this.open || this.authProbeGeneration !== this.generation ||
+        !(error instanceof GatewayError) || error.status !== 401) return;
+      this.close();
+      this.handlers.unauthorized();
+    }).finally(() => {
+      if (this.authProbe === probe) this.authProbe = undefined;
+    });
+    this.authProbe = probe;
   }
 
   private rejectPending(message: string, disconnected: boolean = false): void {

@@ -110,6 +110,30 @@ export function applyEvent(snapshot: ThreadSnapshot | undefined, event: GatewayE
   return snapshot;
 }
 
+/** Coalesce text-only updates while retaining the original envelopes for snapshot replay. */
+export function applyDeltaBatch(snapshot: ThreadSnapshot | undefined, envelopes: EventEnvelope[]): ThreadSnapshot | undefined {
+  if (!snapshot) return snapshot;
+  const previous = new Map<string, ConversationItem>();
+  snapshot.items.forEach((item: ConversationItem) => previous.set(item.id, item));
+  const changed = new Map<string, ConversationItem>();
+  const cursor = snapshot.eventCursor;
+  for (const envelope of envelopes) {
+    const event = envelope.event;
+    if (event.type !== 'item.delta' || event.threadId !== snapshot.thread.id ||
+      !event.itemId || !event.turnId || typeof event.delta !== 'string' ||
+      (cursor && cursor.epoch === envelope.epoch && envelope.seq <= cursor.seq)) continue;
+    const before = changed.get(event.itemId) || previous.get(event.itemId);
+    const item: ConversationItem = before ? copyItem(before, before.text + event.delta, before.status) : {
+      id: event.itemId, turnId: event.turnId, type: 'agentMessage', role: 'assistant', text: event.delta
+    };
+    changed.set(item.id, item);
+  }
+  if (changed.size === 0) return snapshot;
+  const result = copySnapshot(snapshot);
+  result.items = mergeItems(snapshot.items, Array.from(changed.values()));
+  return result;
+}
+
 // Snapshot replies can arrive behind live deltas. Reapply only events newer
 // than that reply's cursor, without appending deltas twice to older pages.
 export class SnapshotTracker {

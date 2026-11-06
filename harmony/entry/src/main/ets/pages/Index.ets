@@ -3,11 +3,13 @@ import { KeyboardAvoidMode, uiMaterial } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { WorkspaceSection, workspacePathLabel, workspaceSections } from '../model/Workspaces';
 import { AppStore, PendingAsyncQuestion, ServerEntry } from '../state/AppStore';
-import { Attachment, ConversationItem, Device, InputQuestion, ModelOption, PendingRequest, PermissionProfileOption, Project, QuestionAnswer, ThreadSummary,
+import { Attachment, ConversationItem, Device, ModelOption, PendingRequest, PermissionProfileOption, Project, QuestionAnswer, ThreadSummary,
   WorkspaceSummary } from '../model/Protocol';
 import { ServerCard } from '../components/ServerCard';
 import { MessageCard } from '../components/MessageCard';
-import { ActivityRow, activityRows, activitySummary } from '../model/ActivityGroups';
+import { TimelineRow } from '../components/TimelineRow';
+import { ActivityRow, activityRows } from '../model/ActivityGroups';
+import { TimelineRowModel, TimelineRows } from '../model/TimelineRows';
 import { activityAnchorTop, activityRowForItem, activityRowRenderKey, messageIndexForActivityRow, messageTime, pendingRequestRow, readingUser,
   restoredActivityRow, userSummary } from '../model/Timeline';
 import { approvalOptions, UsageDetailRow, UsageDetailSection } from '../model/SessionUsage';
@@ -44,6 +46,10 @@ struct Index {
   @State expandedActivityGroups: string[] = [];
   private activityScope: string = '';
   private lastTimelineRows: ActivityRow[] = [];
+  private timelineItems: ConversationItem[] | undefined = undefined;
+  private cachedTimelineRows: ActivityRow[] = [];
+  private timelineModels: TimelineRows = new TimelineRows();
+  @State timelineRowModels: TimelineRowModel[] = [];
   private anchorTimer: number = -1;
   private timeline: Scroller = new Scroller();
   @State followLatest: boolean = true;
@@ -89,6 +95,7 @@ struct Index {
       const anchor = !this.followLatest && !this.store.loading && !this.store.olderBusy ?
         this.captureTimelineAnchor(this.lastTimelineRows) : undefined;
       this.lastTimelineRows = this.timelineRows();
+      this.syncTimelineModels();
       this.scheduleReadingContext();
       if (this.store.screen !== 'chat' || this.store.loading || this.store.olderBusy) return;
       if (!this.followLatest) {
@@ -111,6 +118,7 @@ struct Index {
     clearTimeout(this.quotaNavigationTimer);
     clearTimeout(this.anchorTimer);
     this.timelineTimer = -1;
+    this.readingTimer = -1;
     this.store.onTimelineChanged = () => {};
     this.store.dispose();
   }
@@ -267,10 +275,21 @@ struct Index {
   private toggleTool(id: string): void {
     this.expandedTools = this.expandedTools.includes(id) ? this.expandedTools.filter((value: string) => value !== id) :
       this.expandedTools.concat([id]);
+    this.syncTimelineModels();
   }
 
   private timelineRows(): ActivityRow[] {
-    return activityRows(this.store.snapshot?.items || []);
+    const items = this.store.snapshot?.items;
+    if (items !== this.timelineItems) {
+      this.timelineItems = items;
+      this.cachedTimelineRows = activityRows(items || []);
+    }
+    return this.cachedTimelineRows;
+  }
+
+  private syncTimelineModels(): void {
+    const models = this.timelineModels.update(this.timelineRows(), this.expandedActivityGroups, this.expandedTools);
+    if (this.timelineRowModels !== models) this.timelineRowModels = models;
   }
 
   private syncActivityScope(): void {
@@ -279,19 +298,14 @@ struct Index {
     this.expandedActivityGroups = [];
     this.expandedTools = [];
     this.lastTimelineRows = [];
+    this.timelineModels.clear();
+    this.timelineRowModels = [];
     this.composerCollapsed = false;
     clearTimeout(this.anchorTimer);
   }
 
   private activityExpanded(id: string): boolean {
     return this.activityScope === this.store.chatScope && this.expandedActivityGroups.includes(id);
-  }
-
-  private activityStatus(items: ConversationItem[]): string {
-    const running = items.filter((item: ConversationItem) => item.status === 'inProgress').length;
-    const abnormal = items.filter((item: ConversationItem) => item.type === 'error' || item.status === 'failed' ||
-      item.status === 'declined' || item.status === 'interrupted').length;
-    return [running ? `${running} 运行中` : '', abnormal ? `${abnormal} 异常` : ''].filter((value: string) => !!value).join(' · ');
   }
 
   private toggleActivity(id: string): void {
@@ -303,6 +317,7 @@ struct Index {
     this.timelineTimer = -1;
     this.expandedActivityGroups = this.expandedActivityGroups.includes(id) ?
       this.expandedActivityGroups.filter((value: string) => value !== id) : this.expandedActivityGroups.concat([id]);
+    this.syncTimelineModels();
     if (anchor) this.restoreTimelineAnchor(anchor);
     this.scheduleReadingContext();
   }
@@ -420,11 +435,11 @@ struct Index {
   }
 
   private scheduleReadingContext(): void {
-    clearTimeout(this.readingTimer);
+    if (this.readingTimer >= 0) return;
     this.readingTimer = setTimeout(() => {
       this.readingTimer = -1;
       this.updateReadingContext();
-    }, 80);
+    }, 16);
   }
 
   private updateReadingContext(): void {
@@ -437,7 +452,7 @@ struct Index {
       const index = messageIndexForActivityRow(this.timelineRows(),
         this.firstVisibleMessage - (this.store.snapshot.nextCursor ? 1 : 0), this.store.snapshot.items.length);
       const next = readingUser(this.store.snapshot.items, index, rect.y, this.store.snapshot.contextUser);
-      if (JSON.stringify(next) !== JSON.stringify(this.pinnedUser)) this.pinnedUser = next;
+      if (next !== this.pinnedUser) this.pinnedUser = next;
     } catch {
       // A new thread can replace the list before its first layout pass.
       this.pinnedUser = undefined;
@@ -538,6 +553,7 @@ struct Index {
     await this.store.loadOlder();
     if (scope !== this.store.chatScope || generation !== this.timelineGeneration || this.store.screen !== 'chat') return;
     this.lastTimelineRows = this.timelineRows();
+    this.syncTimelineModels();
     if (anchor) this.restoreTimelineAnchor(anchor);
   }
 
@@ -1512,77 +1528,6 @@ struct Index {
   }
 
   @Builder
-  timelineItem(item: ConversationItem) {
-    Column({ space: 10 }) {
-      MessageCard({ item: item, imageSource: (path: string): string => this.store.imageUrl(path),
-        expanded: this.expandedTools.includes(item.id), onToggle: (id: string) => this.toggleTool(id) })
-      if (item.questions?.length) {
-        if (this.store.asyncAnswerState(item) === 'answered') {
-          Text('已回答').fontSize(13).fontColor(GREEN).width('100%').padding(12)
-        } else {
-          ForEach(this.store.asyncQuestionRequests(item), (request: PendingRequest) => {
-            RequestCard({ request: request,
-              connected: this.store.ready && !this.store.readOnly && !this.store.asyncAnswerState(item) && !this.store.permissionChangeState,
-              busy: this.store.busy || this.store.sending || this.store.retryingWrite,
-              dismissible: true, dismissalDisabled: !!this.store.asyncAnswerState(item),
-              onDismissQuestion: (questionId: string) => this.store.setAsyncQuestionIgnored(item.id, questionId, true),
-              onAnswer: (id: string, _decision: string, answers: QuestionAnswer[]) => {
-                this.store.answerAsyncQuestions(id, answers);
-              } })
-          }, (request: PendingRequest) => request.id)
-          ForEach(this.store.ignoredAsyncQuestions(item), (question: InputQuestion) => {
-            Row({ space: 10 }) {
-              Column({ space: 4 }) {
-                Text('已忽略').fontSize(12).fontColor(MUTED)
-                Text(question.question).fontSize(13).lineHeight(20).fontColor(MUTED).width('100%')
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              Button('恢复').id(`restore-question:${item.id}:${question.id}`)
-                .height(36).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
-                .enabled(this.store.canIgnoreAsyncQuestion(item.id, question.id))
-                .onClick(() => this.store.setAsyncQuestionIgnored(item.id, question.id, false))
-            }.width('100%').padding(12)
-          }, (question: InputQuestion) => question.id)
-          if (this.store.asyncAnswerState(item) === 'sent') {
-            Text('回答已发送，等待会话确认；请勿重复提交。')
-              .fontSize(13).fontColor(GREEN).width('100%').padding(12)
-          } else if (this.store.asyncAnswerState(item) === 'unknown') {
-            Text('回答结果待确认。请先同步并核对会话，再点击上方“我已核对”。')
-              .fontSize(13).lineHeight(20).fontColor(MUTED).width('100%').padding(12)
-          }
-        }
-      }
-    }.id(`timeline-item:${item.id}`).width('100%')
-  }
-
-  @Builder
-  activityGroup(row: ActivityRow) {
-    Column({ space: 6 }) {
-      Button({ type: ButtonType.Normal }) {
-        Row({ space: 7 }) {
-          Image($r('app.media.activity_chevron')).width(12).height(12).flexShrink(0)
-            .rotate({ angle: this.activityExpanded(row.id) ? 90 : 0 }).accessibilityLevel('no')
-          Text(activitySummary(row.items, false)).fontSize(12).lineHeight(18).fontColor(MUTED)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          if (this.activityStatus(row.items)) {
-            Text(this.activityStatus(row.items)).fontSize(10).lineHeight(18)
-              .fontColor(this.activityStatus(row.items).includes('异常') ? ERROR : GREEN).maxLines(1)
-          }
-          Text(this.activityExpanded(row.id) ? '收起' : '展开').fontSize(12).lineHeight(18).fontColor(GREEN)
-        }.width('100%').alignItems(VerticalAlign.Center)
-      }.id(`activity-group:${row.id}`).width('100%').height(32)
-        .padding({ left: 12, right: 12, top: 0, bottom: 0 })
-        .backgroundColor(Color.Transparent)
-        .accessibilityText(`${activitySummary(row.items)}，点击${this.activityExpanded(row.id) ? '收起' : '展开'}`)
-        .onClick(() => this.toggleActivity(row.id))
-      if (this.activityExpanded(row.id)) {
-        ForEach(row.items, (item: ConversationItem) => {
-          this.timelineItem(item)
-        }, (item: ConversationItem) => `${JSON.stringify(item)}:${item.images?.length ? this.store.imageVersion : 0}`)
-      }
-    }.width('100%')
-  }
-
-  @Builder
   chatPage() {
     this.pageHeader(this.store.snapshot?.thread.title || '正在打开会话…', this.store.snapshot?.thread.cwd || '')
     SyncStatusBar({ scope: this.store.chatScope, phase: this.store.syncView.phase,
@@ -1618,15 +1563,13 @@ struct Index {
                 .enabled(!this.store.olderBusy && !this.store.previewOnly).onClick(() => this.loadEarlierMessages())
             }
           }
-          ForEach(this.timelineRows(), (row: ActivityRow) => {
+          ForEach(this.timelineRowModels, (model: TimelineRowModel) => {
             ListItem() {
-              if (row.kind === 'activity') {
-                this.activityGroup(row)
-              } else {
-                this.timelineItem(row.items[0])
-              }
+              TimelineRow({ model: model, store: this.store,
+                onToggleTool: (id: string) => this.toggleTool(id),
+                onToggleActivity: (id: string) => this.toggleActivity(id) })
             }
-          }, (row: ActivityRow) => activityRowRenderKey(row, this.store.imageVersion))
+          }, (model: TimelineRowModel) => activityRowRenderKey(model.row, this.store.imageVersion, this.store.chatScope))
           if (!this.store.snapshot?.items.length) {
             ListItem() {
               Column({ space: 10 }) {
@@ -1674,18 +1617,18 @@ struct Index {
             // Fling also includes programmatic scrolling; only a direct drag can collapse the editor.
             else if (state === ScrollState.Scroll && offset < -0.5) this.setComposerCollapsed(true);
           }
-          this.updateReadingContext();
+          this.scheduleReadingContext();
         })
         .onScrollIndex((start: number) => {
           this.firstVisibleMessage = start;
-          this.updateReadingContext();
+          this.scheduleReadingContext();
         })
         .onScrollStop(() => {
           if (!this.questionNavigation) {
             this.followLatest = this.timeline.isAtEnd();
             if (this.followLatest) this.setComposerCollapsed(false);
           }
-          this.updateReadingContext();
+          this.scheduleReadingContext();
         })
         .onAreaChange(() => this.settleTimelineLayout())
         .onReachEnd(() => {
@@ -1697,6 +1640,7 @@ struct Index {
         .onAppear(() => {
           this.syncActivityScope();
           this.lastTimelineRows = this.timelineRows();
+          this.syncTimelineModels();
           this.timelineGeneration++;
           this.pinnedUser = undefined;
           this.firstVisibleMessage = 0;
@@ -1714,6 +1658,12 @@ struct Index {
           this.expandedActivityGroups = [];
           this.activityScope = '';
           this.lastTimelineRows = [];
+          this.timelineModels.clear();
+          this.timelineRowModels = [];
+          this.timelineItems = undefined;
+          this.cachedTimelineRows = [];
+          clearTimeout(this.readingTimer);
+          this.readingTimer = -1;
           clearTimeout(this.anchorTimer);
           this.pinnedUser = undefined;
           this.userOriginalOpen = false;

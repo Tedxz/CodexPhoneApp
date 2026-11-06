@@ -21,9 +21,9 @@ export function restoredActivityRow(rows: ActivityRow[], rowId: string, itemId: 
   return exact >= 0 ? exact : activityRowForItem(rows, itemId);
 }
 
-export function activityRowRenderKey(row: ActivityRow, imageVersion: number): string {
+export function activityRowRenderKey(row: ActivityRow, imageVersion: number, scope: string = ''): string {
   const hasImages = row.items.some((item: ConversationItem) => !!item.images?.length);
-  return `${row.id}:${row.kind}:${JSON.stringify(row.items)}:${hasImages ? imageVersion : 0}`;
+  return JSON.stringify([scope, row.id, row.kind, hasImages ? imageVersion : 0]);
 }
 
 export function activityAnchorTop(row: ActivityRow, previousRowId: string, top: number, expanded: boolean): number {

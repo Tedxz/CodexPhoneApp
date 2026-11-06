@@ -2037,6 +2037,196 @@ test('simultaneous snapshots share backend reads only while the same generation 
   assert.equal(requests(f.socket, 'thread/items/list').length, 2, 'completed reads are not cached');
 });
 
+test('unrelated conversation and account events preserve an in-flight snapshot but own changes do not', async (t) => {
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      held.push({ message, socket });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const first = f.adapter.snapshot('thread-1');
+  await delay(0);
+  f.socket.push({
+    method: 'item/started',
+    params: {
+      threadId: 'other',
+      turnId: 'turn-other',
+      item: { id: 'other-item', type: 'agentMessage', text: '' },
+    },
+  });
+  f.socket.push({
+    method: 'item/agentMessage/delta',
+    params: { threadId: 'other', turnId: 'turn-other', itemId: 'other-item', delta: 'new' },
+  });
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'other', tokenUsage: { total: { totalTokens: 10 } } },
+  });
+  f.socket.push({ method: 'account/updated', params: {} });
+  const same = f.adapter.snapshot('thread-1');
+  await delay(0);
+  assert.equal(held.length, 1);
+  f.socket.push({
+    method: 'thread/settings/updated',
+    params: {
+      threadId: 'thread-1',
+      threadSettings: { model: 'gpt-test', reasoningEffort: 'high' },
+    },
+  });
+  const changed = f.adapter.snapshot('thread-1');
+  await delay(0);
+  assert.equal(held.length, 2, 'same-conversation settings still invalidate earlier reads');
+  (f.adapter as unknown as { event(event: GatewayEvent): void }).event({ type: 'resync' });
+  const global = f.adapter.snapshot('thread-1');
+  await delay(0);
+  assert.equal(held.length, 3, 'global resync must still invalidate the same conversation');
+  for (const entry of held) entry.socket.reply(entry.message, { data: [], nextCursor: null });
+  const [a, b] = await Promise.all([first, same, changed, global]);
+  assert.deepEqual(a, b);
+  assert.equal(requests(f.socket, 'thread/read').length, 3);
+});
+
+// Exercise deadlines at the private shared-read boundary: public snapshots use
+// it for both independent optional scans, which intentionally have separate budgets.
+function historyReader(adapter: CodexAdapter) {
+  return adapter as unknown as {
+    historyPage(
+      threadId: string,
+      cursor?: string,
+      deadline?: number,
+    ): Promise<Record<string, unknown>>;
+  };
+}
+
+test('shared history pages isolate caller deadlines and do not retain completed pages', async (t) => {
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  const f = fixture(t, {
+    timeout: 500,
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      held.push({ message, socket });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const reader = historyReader(f.adapter);
+  const short = assert.rejects(reader.historyPage('thread-1', 'older', Date.now() + 20), {
+    code: 'TIMEOUT',
+  });
+  const long = reader.historyPage('thread-1', 'older', Date.now() + 400);
+  await short;
+  assert.equal(held.length, 1, 'short and longer budgets share the same live request');
+  held[0].socket.reply(held[0].message, { data: [{ item: { id: 'shared' } }], nextCursor: null });
+  assert.equal(((await long).data as any[])[0].item.id, 'shared');
+  const fresh = reader.historyPage('thread-1', 'older', Date.now() + 400);
+  await delay(0);
+  assert.equal(held.length, 2, 'only in-flight work is reused');
+  held[1].socket.reply(held[1].message, { data: [], nextCursor: null });
+  await fresh;
+});
+
+test('history fallback remains shared after one caller deadline and preserves cursor compatibility', async (t) => {
+  let full: { message: Message; socket: FakeSocket } | undefined;
+  const f = fixture(t, {
+    timeout: 500,
+    handler(message, socket) {
+      if (message.method === 'thread/items/list') {
+        socket.push({ id: message.id, error: { code: -32601, message: 'unsupported' } });
+        return true;
+      }
+      if (message.method === 'thread/turns/list') {
+        full = { message, socket };
+        return true;
+      }
+      return false;
+    },
+  });
+  await f.adapter.connect();
+  const reader = historyReader(f.adapter);
+  const short = assert.rejects(reader.historyPage('thread-1', undefined, Date.now() + 20), {
+    code: 'TIMEOUT',
+  });
+  const longer = reader.historyPage('thread-1', undefined, Date.now() + 400);
+  await short;
+  assert.equal(requests(f.socket, 'thread/items/list').length, 1);
+  assert.equal(requests(f.socket, 'thread/turns/list').length, 1);
+  assert.ok(full);
+  full.socket.reply(full.message, {
+    data: [{ id: 'turn', items: [{ id: 'body', type: 'agentMessage', text: 'body' }] }],
+    nextCursor: 'turn-next',
+  });
+  const page = await longer;
+  assert.ok(String(page.nextCursor).startsWith('phone-turns-v1:'));
+  await assert.rejects(reader.historyPage('thread-1', 'raw-items-cursor'), {
+    code: 'HISTORY_CURSOR_CHANGED',
+  });
+});
+
+test('expired history consumers stop local waiting and late replies cannot start fallback reads', async (t) => {
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  const f = fixture(t, {
+    timeout: 500,
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      held.push({ message, socket });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const reader = historyReader(f.adapter);
+  await assert.rejects(reader.historyPage('thread-1', 'older', Date.now() + 15), {
+    code: 'TIMEOUT',
+  });
+  held[0].socket.push({ id: held[0].message.id, error: { code: -32601, message: 'unsupported' } });
+  await delay(0);
+  assert.equal(requests(f.socket, 'thread/turns/list').length, 0);
+  const fresh = reader.historyPage('thread-1', 'older', Date.now() + 400);
+  await delay(0);
+  assert.equal(held.length, 2, 'a new consumer must not join the expired read');
+  held[1].socket.reply(held[1].message, { data: [], nextCursor: null });
+  await fresh;
+});
+
+test('history sharing separates threads, cursor sizes, semantic changes and connection generations', async (t) => {
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      held.push({ message, socket });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const reader = historyReader(f.adapter);
+  const reads = [
+    reader.historyPage('thread-1', 'older'),
+    reader.historyPage('thread-1', 'older', Date.now() + 400),
+    reader.historyPage('thread-2', 'older'),
+    reader.historyPage('thread-1', 'another'),
+  ];
+  f.socket.push({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: 'thread-1', tokenUsage: { total: { totalTokens: 10 } } },
+  });
+  reads.push(reader.historyPage('thread-1', 'older'));
+  await delay(0);
+  assert.equal(held.length, 5);
+  assert.equal(held[0].message.params.limit, 60);
+  assert.equal(held[1].message.params.limit, 100);
+  const failures = reads.map((read) => assert.rejects(read, { code: 'DISCONNECTED' }));
+  f.socket.terminate();
+  await Promise.all(failures);
+  await f.adapter.connect();
+  const fresh = reader.historyPage('thread-1', 'older');
+  await delay(0);
+  assert.equal(held.length, 6);
+  held[5].socket.reply(held[5].message, { data: [], nextCursor: null });
+  await fresh;
+});
+
 test('snapshot coalescing separates threads, cursors and metadata or approval events', async (t) => {
   const held: { message: Message; socket: FakeSocket }[] = [];
   const f = fixture(t, {
@@ -2100,10 +2290,9 @@ test('a disconnected shared snapshot rejects all waiters and a fresh generation 
   assert.equal(requests(f.socket, 'thread/items/list').length, 1);
 });
 
-test('context and old-live history lookups start together without delaying either dependent scan', async (t) => {
+test('context and old-live lookups share the same older page while preserving both results', async (t) => {
   const old = { id: 'old-tool', type: 'commandExecution', command: 'pwd', status: 'completed' };
   const held: { message: Message; socket: FakeSocket }[] = [];
-  let simultaneous = false;
   const f = fixture(t, {
     handler(message, socket) {
       if (message.method !== 'thread/items/list') return false;
@@ -2117,27 +2306,7 @@ test('context and old-live history lookups start together without delaying eithe
           ],
           nextCursor: 'older',
         });
-      } else {
-        held.push({ message, socket });
-        if (held.length === 2) {
-          simultaneous = true;
-          for (const entry of held)
-            entry.socket.reply(entry.message, {
-              data: [
-                { turnId: 'long-turn', item: old },
-                {
-                  turnId: 'long-turn',
-                  item: {
-                    id: 'prompt',
-                    type: 'userMessage',
-                    content: [{ type: 'text', text: 'question' }],
-                  },
-                },
-              ],
-              nextCursor: null,
-            });
-        }
-      }
+      } else held.push({ message, socket });
       return true;
     },
   });
@@ -2146,17 +2315,25 @@ test('context and old-live history lookups start together without delaying eithe
     method: 'item/completed',
     params: { threadId: 'thread-1', turnId: 'long-turn', item: old },
   });
-  const snapshot = await f.adapter.snapshot('thread-1');
-  assert.ok(simultaneous);
+  const reading = f.adapter.snapshot('thread-1');
+  await delay(0);
+  assert.equal(held.length, 1, 'the two dependent lookups must issue just one backend page read');
+  held[0].socket.reply(held[0].message, {
+    data: [
+      { turnId: 'long-turn', item: old },
+      {
+        turnId: 'long-turn',
+        item: { id: 'prompt', type: 'userMessage', content: [{ type: 'text', text: 'question' }] },
+      },
+    ],
+    nextCursor: null,
+  });
+  const snapshot = await reading;
   assert.deepEqual(
     snapshot.items.map((item) => item.id),
     ['final'],
   );
-  assert.equal(
-    snapshot.contextUser?.id,
-    'prompt',
-    'context must not be lost to an avoidable first-scan timeout',
-  );
+  assert.equal(snapshot.contextUser?.id, 'prompt');
 });
 
 test('paginated context finds the nearest steering message and caches only exact item anchors', async (t) => {
@@ -3023,6 +3200,64 @@ test('disconnect invalidates old approval IDs; reconnect resumes subscriptions a
     f.events.some((e) => e.type === 'resync'),
     true,
   );
+});
+
+test('reconnection rejoins watched threads with bounded concurrency and skips discarded snapshots', async (t) => {
+  let restoring = false;
+  const held: { message: Message; socket: FakeSocket }[] = [];
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method === 'thread/read') {
+        socket.reply(message, { thread: baseThread({ id: message.params.threadId }) });
+        return true;
+      }
+      if (message.method !== 'thread/resume') return false;
+      if (restoring) held.push({ message, socket });
+      else
+        socket.reply(message, {
+          thread: baseThread({ id: message.params.threadId }),
+          initialTurnsPage: { data: [] },
+        });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  for (let n = 1; n <= 7; n++) await f.adapter.subscribe(`thread-${n}`);
+  restoring = true;
+  f.socket.terminate();
+  const reconnected = f.adapter.connect();
+  await delay(0);
+  assert.equal(held.length, 3, 'only three passive joins may be pending together');
+  const foreground = f.adapter.subscribe('thread-1');
+  await delay(0);
+  assert.equal(held.length, 3, 'the foreground shares an already pending join');
+  const release = (entry: { message: Message; socket: FakeSocket }) => {
+    entry.socket.reply(entry.message, {
+      thread: baseThread({ id: entry.message.params.threadId }),
+      initialTurnsPage: { data: [] },
+    });
+    entry.socket.push({
+      id: `approval-${entry.message.params.threadId}`,
+      method: 'item/commandExecution/requestApproval',
+      params: { threadId: entry.message.params.threadId, command: 'echo approval' },
+    });
+  };
+  held.slice(0, 3).forEach(release);
+  await delay(0);
+  assert.equal(held.length, 6);
+  held.slice(3, 6).forEach(release);
+  await delay(0);
+  assert.equal(held.length, 7);
+  release(held[6]);
+  await reconnected;
+  const snapshot = await foreground;
+  assert.equal(snapshot.pendingRequests.length, 1);
+  assert.equal(pending(f.events).length, 7, 'background approval replay remains enabled');
+  assert.equal(requests(f.socket, 'thread/resume').length, 7);
+  assert.equal(requests(f.socket, 'thread/read').length, 1, 'only the foreground reads a snapshot');
+  assert.equal(requests(f.socket, 'thread/items/list').length, 1);
+  assert.equal(requests(f.socket, 'thread/turns/list').length, 1);
+  assert.equal(requests(f.socket, 'turn/start').length, 0);
 });
 
 test('missing approval replay is shown as a limitation, not an empty successful approval state', async (t) => {

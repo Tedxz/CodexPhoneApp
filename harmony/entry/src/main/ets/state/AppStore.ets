@@ -5,7 +5,7 @@ import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
 import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, ThreadSummary, ThreadPage, WorkspacePage, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
-import { applyEvent, SnapshotTracker } from '../model/State';
+import { applyDeltaBatch, applyEvent, SnapshotTracker } from '../model/State';
 import { SnapshotCache } from '../model/SnapshotCache';
 import { asyncAnswerText, questionsAnswered, unansweredQuestions, QuestionDismissal, parseQuestionDismissals,
   questionDismissalsKey, setQuestionDismissed, isQuestionDismissed } from '../model/AsyncQuestions';
@@ -118,6 +118,10 @@ export class WorkspaceThreads {
   cursor: string = '';
   busy: boolean = false;
   error: string = '';
+  loadedAt: number = 0;
+  loadedPages: number = 0;
+  catalogKey: string = '';
+  readingCatalogKey: string = '';
   constructor(cwd: string) { this.cwd = cwd; }
 }
 
@@ -174,6 +178,8 @@ export class AppStore {
   private workspaceVisibility: WorkspaceVisibilityTracker = new WorkspaceVisibilityTracker();
   expandedWorkspaces: string[] = [];
   workspacePages: WorkspaceThreads[] = [];
+  private workspaceReads: Map<string, Promise<void>> = new Map();
+  private workspaceRefreshPending: Set<string> = new Set();
   nextThreads: string = '';
   snapshot: ThreadSnapshot | undefined = undefined;
   draft: string = '';
@@ -204,6 +210,8 @@ export class AppStore {
   private newProjectsVersion: number = 0;
   imageVersion: number = 0;
   onTimelineChanged: () => void = () => {};
+  private pendingDeltas: EventEnvelope[] = [];
+  private deltaTimer: number = -1;
   private selectionVersion: number = 0;
   private snapshotVersion: number = 0;
   private snapshotCache: SnapshotCache = new SnapshotCache();
@@ -249,6 +257,7 @@ export class AppStore {
   private imagePending: Set<string> = new Set();
   private foreground: () => void = () => this.onForeground();
   private background: () => void = () => {
+    this.flushPendingDeltas();
     this.foregroundActive = false;
     clearTimeout(this.overviewTimer);
     clearTimeout(this.quotaTimer);
@@ -349,14 +358,15 @@ export class AppStore {
     const version = ++this.notificationNavigation;
     const entry = this.servers.find((server: ServerEntry) => server.profile.id === destination.serverId);
     if (!entry || !entry.profile.cookie) { this.notice = '通知对应的连接已移除或登录已失效。'; return; }
-    if (this.activeServerId !== destination.serverId || this.activeTargetId !== destination.targetId) {
+    if (this.activeServerId !== destination.serverId || this.activeTargetId !== destination.targetId || !this.boot) {
       if (!entry.targets.some((target: TargetSummary) => target.id === destination.targetId)) await this.probeServer(entry, this.catalogVersion);
       if (version !== this.notificationNavigation) return;
       if (!entry.targets.some((target: TargetSummary) => target.id === destination.targetId)) {
         this.notice = '通知对应的机器暂时无法访问，请在连接列表中检查。';
         return;
       }
-      await this.chooseTarget(destination.serverId, destination.targetId);
+      await this.chooseTarget(destination.serverId, destination.targetId, destination.threadId, version);
+      return;
     }
     if (version !== this.notificationNavigation || this.activeServerId !== destination.serverId || this.activeTargetId !== destination.targetId) return;
     await this.chooseThread(destination.threadId);
@@ -785,7 +795,10 @@ export class AppStore {
   }
 
   dispose(): void {
+    this.flushPendingDeltas();
     this.snapshotCache.clear();
+    this.workspaceReads.clear();
+    this.workspaceRefreshPending.clear();
     this.workspaceVisibility.clear();
     void this.flushDraft();
     this.context?.eventHub.off('codex:foreground', this.foreground);
@@ -973,7 +986,7 @@ export class AppStore {
     }
   }
 
-  async chooseTarget(serverId: string, targetId: string): Promise<void> {
+  async chooseTarget(serverId: string, targetId: string, initialThreadId: string = '', notificationVersion: number = 0): Promise<void> {
     const switching = ++this.switchVersion;
     clearTimeout(this.overviewTimer);
     const entry = this.servers.find((item: ServerEntry) => item.profile.id === serverId);
@@ -1003,7 +1016,8 @@ export class AppStore {
       this.workspacePins = parseWorkspacePins(typeof rawPins === 'string' ? rawPins : '[]');
       this.threadVisibility = parseThreadVisibility(typeof rawVisibility === 'string' ? rawVisibility : '[]');
       this.questionDismissals = parseQuestionDismissals(typeof rawDismissals === 'string' ? rawDismissals : '[]');
-      await this.activate(api);
+      if (initialThreadId && notificationVersion !== this.notificationNavigation) return;
+      await this.activate(api, initialThreadId, notificationVersion);
       if (this.api === api && switching === this.switchVersion) {
         const profile = entry.profile;
         const updated = new ServerProfile(profile.id, profile.origin, profile.cookie, profile.deviceName, profile.name, targetId);
@@ -1032,7 +1046,7 @@ export class AppStore {
     this.backToThreads();
   }
 
-  private async activate(api: GatewayApi): Promise<void> {
+  private async activate(api: GatewayApi, initialThreadId: string = '', notificationVersion: number = 0): Promise<void> {
     this.startVisibilityClock();
     this.authVersion++;
     this.client?.close();
@@ -1042,13 +1056,31 @@ export class AppStore {
     if (revision !== this.authVersion) return;
     await this.identifyClient(api, boot, revision);
     if (revision !== this.authVersion) return;
+    if (initialThreadId && notificationVersion !== this.notificationNavigation) return;
     this.boot = boot;
     this.deviceName = boot.device.name;
     this.newProject = boot.projects[0]?.id || '';
     this.screen = 'threads';
     this.tracker.reset();
     this.connectLive(api, revision);
+    if (initialThreadId) {
+      // A notification already identifies its conversation. Do not wait for
+      // unrelated directories or model options before opening that conversation.
+      void this.refreshRateLimits();
+      void this.loadModels(api, revision);
+      await this.chooseThread(initialThreadId);
+      return;
+    }
     if (boot.connection.connected) await this.refresh(boot);
+  }
+
+  private async loadModels(api: GatewayApi, revision: number): Promise<void> {
+    try {
+      const models = await api.models();
+      if (revision === this.authVersion && api === this.api) this.models = models.data;
+    } catch (caught) {
+      if (revision === this.authVersion && api === this.api) await this.fail(caught as Error);
+    }
   }
 
   private async identifyClient(api: GatewayApi, boot: Bootstrap, revision: number): Promise<void> {
@@ -1169,7 +1201,7 @@ export class AppStore {
       // Chat recovery must not wait for unrelated directory/model requests.
       // Those catalogs are refreshed on target entry and when returning to the list.
       if (this.screen === 'chat') return;
-      await this.loadList();
+      await this.loadList(undefined, true);
       if (revision !== this.authVersion) return;
       const models = await api.models();
       if (revision !== this.authVersion) return;
@@ -1183,6 +1215,8 @@ export class AppStore {
   }
 
   private receive(envelope: EventEnvelope): void {
+    // Final items, questions and approvals must observe all preceding text.
+    if (envelope.event.type !== 'item.delta') this.flushPendingDeltas();
     this.tracker.record(envelope);
     this.notifyEvent(envelope);
     const event = envelope.event;
@@ -1226,12 +1260,35 @@ export class AppStore {
     if (this.previewOnly) return;
     const cursor = this.snapshot?.eventCursor;
     if (!cursor || cursor.epoch !== envelope.epoch || envelope.seq > cursor.seq) {
-      this.snapshot = applyEvent(this.snapshot, event);
+      if (event.type === 'item.delta' && event.threadId === this.snapshot?.thread.id) {
+        this.pendingDeltas.push(envelope);
+        if (this.deltaTimer < 0) this.deltaTimer = setTimeout(() => this.flushPendingDeltas(), 32);
+        return;
+      }
+      const before = this.snapshot;
+      const next = applyEvent(before, event);
+      if (next === before) return;
+      this.snapshot = next;
       this.reconcileAsyncAnswers();
       this.reconcileRequestSubmissions();
-      this.onTimelineChanged();
+      if (next?.items !== before?.items || next?.pendingRequests !== before?.pendingRequests) this.onTimelineChanged();
       if (event.type === 'item.updated') void this.cacheImages();
     }
+  }
+
+  private flushPendingDeltas(): void {
+    clearTimeout(this.deltaTimer);
+    this.deltaTimer = -1;
+    const pending = this.pendingDeltas;
+    this.pendingDeltas = [];
+    if (!pending.length || this.previewOnly) return;
+    const before = this.snapshot;
+    const next = applyDeltaBatch(before, pending);
+    if (next === before) return;
+    this.snapshot = next;
+    this.reconcileAsyncAnswers();
+    this.reconcileRequestSubmissions();
+    this.onTimelineChanged();
   }
 
   private matches(thread: ThreadSummary): boolean {
@@ -1272,34 +1329,112 @@ export class AppStore {
     if (this.expandedWorkspaces.includes(cwd)) {
       this.expandedWorkspaces = this.expandedWorkspaces.filter((path: string) => path !== cwd);
       this.workspacePages = this.workspacePages.filter((page: WorkspaceThreads) => page.cwd !== cwd);
+      this.workspaceReads.delete(cwd);
+      this.workspaceRefreshPending.delete(cwd);
     } else {
       this.expandedWorkspaces = this.expandedWorkspaces.concat([cwd]);
       void this.loadWorkspaceThreads(cwd);
     }
   }
-  async loadWorkspaceThreads(cwd: string, more: boolean = false): Promise<void> {
+  private workspaceCatalogKey(cwd: string): string {
+    const workspace = this.workspaces.find((item: WorkspaceSummary) => item.cwd === cwd);
+    return workspace ? JSON.stringify(workspace) : '';
+  }
+  private refreshExpandedWorkspaces(force: boolean): void {
+    const now = Date.now();
+    for (const cwd of this.expandedWorkspaces) {
+      const page = this.workspacePage(cwd);
+      const catalogKey = this.workspaceCatalogKey(cwd);
+      if (this.workspaceReads.has(cwd)) {
+        if (force || page.readingCatalogKey !== catalogKey) this.workspaceRefreshPending.add(cwd);
+        continue;
+      }
+      if (force || !page.loadedAt || !!page.error || now - page.loadedAt >= 30000 ||
+        page.catalogKey !== catalogKey) void this.loadWorkspaceThreads(cwd);
+    }
+  }
+  loadWorkspaceThreads(cwd: string, more: boolean = false): Promise<void> {
     const api = this.api;
-    if (!api || !this.expandedWorkspaces.includes(cwd)) return;
+    if (!api || !this.expandedWorkspaces.includes(cwd)) return Promise.resolve();
+    const current = this.workspaceReads.get(cwd);
+    if (current) return current;
     const previous = this.workspacePage(cwd);
-    if (more && (previous.busy || !previous.cursor)) return;
+    if (more && !previous.cursor) return Promise.resolve();
+    const task = this.readWorkspaceThreads(api, cwd, previous, more).finally(() => {
+      if (this.workspaceReads.get(cwd) === task) {
+        this.workspaceReads.delete(cwd);
+        if (this.workspaceRefreshPending.delete(cwd) && api === this.api && this.expandedWorkspaces.includes(cwd))
+          void this.loadWorkspaceThreads(cwd);
+      }
+    });
+    this.workspaceReads.set(cwd, task);
+    return task;
+  }
+  private async readWorkspaceThreads(api: GatewayApi, cwd: string, previous: WorkspaceThreads, more: boolean): Promise<void> {
     const page = new WorkspaceThreads(cwd);
     page.threads = previous.threads;
-    page.cursor = more ? previous.cursor : '';
+    page.cursor = previous.cursor;
+    page.loadedAt = previous.loadedAt;
+    page.loadedPages = previous.loadedPages;
+    page.catalogKey = previous.catalogKey;
     page.busy = true;
     this.workspacePages = this.workspacePages.filter((item: WorkspaceThreads) => item.cwd !== cwd).concat([page]);
     const revision = this.authVersion;
     const nameRevision = this.threadNameRevision;
+    const catalogKey = this.workspaceCatalogKey(cwd);
+    page.readingCatalogKey = catalogKey;
+    const startedAt = Date.now();
+    const isCurrent = (): boolean => revision === this.authVersion && api === this.api && this.workspacePage(cwd) === page;
+    let complete = false;
     try {
-      const result = await api.threads('', cwd, more ? previous.cursor : undefined);
-      if (revision !== this.authVersion || this.workspacePage(cwd) !== page) return;
-      const incoming = this.mergeThreadNames(result.data, page.threads, nameRevision);
-      page.threads = more ? page.threads.concat(incoming.filter((item: ThreadSummary) => !page.threads.some((old: ThreadSummary) => old.id === item.id))) : incoming;
-      page.cursor = result.nextCursor || '';
+      let listing = api.threads('', cwd, more ? previous.cursor : undefined);
+      if (!more && !previous.loadedAt) {
+        void api.threads('', cwd, undefined, true).then((preview: ThreadPage) => {
+          if (complete || !isCurrent() || preview.data.length === 0) return;
+          const incoming = this.mergeThreadNames(preview.data, page.threads, nameRevision)
+            .filter((thread: ThreadSummary) => thread.cwd === cwd && !page.threads.some((item: ThreadSummary) => item.id === thread.id));
+          page.threads = page.threads.concat(incoming);
+          this.workspacePages = this.workspacePages.slice();
+          diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'preview', outcome: 'success', operation: 'threads', durationMs: Date.now() - startedAt });
+        }).catch((caught: Error) => {
+          if (isCurrent() && caught instanceof GatewayError && caught.status === 401) void this.expired();
+        });
+      }
+      // Keep the current prefix and cursor visible until every previously
+      // loaded page has been refreshed, so directory updates do not collapse it.
+      const pagesToRead = more ? 1 : Math.max(1, previous.loadedPages);
+      const incoming: ThreadSummary[] = [];
+      const cursors: Set<string> = new Set();
+      let cursor = '';
+      let pagesRead = 0;
+      while (pagesRead < pagesToRead) {
+        const result = await listing;
+        if (!isCurrent()) return;
+        pagesRead++;
+        for (const thread of result.data) {
+          if (thread.cwd === cwd && !incoming.some((item: ThreadSummary) => item.id === thread.id)) incoming.push(thread);
+        }
+        cursor = result.nextCursor || '';
+        if (!cursor || pagesRead >= pagesToRead) break;
+        if (cursors.has(cursor)) throw new Error('会话分页游标重复，请重新刷新。');
+        cursors.add(cursor);
+        listing = api.threads('', cwd, cursor);
+      }
+      complete = true;
+      const merged = this.mergeThreadNames(incoming, page.threads, nameRevision);
+      page.threads = more ? page.threads.concat(merged.filter((item: ThreadSummary) => !page.threads.some((old: ThreadSummary) => old.id === item.id))) : merged;
+      page.cursor = cursor;
+      page.loadedAt = Date.now();
+      page.loadedPages = (more ? previous.loadedPages : 0) + pagesRead;
+      page.catalogKey = catalogKey;
     } catch (caught) {
-      if (revision !== this.authVersion || this.workspacePage(cwd) !== page) return;
+      complete = true;
+      if (!isCurrent()) return;
+      if (caught instanceof GatewayError && caught.status === 401) { await this.expired(); return; }
       page.error = (caught as Error).message || '加载会话失败，请重试';
     } finally {
-      if (revision === this.authVersion && this.workspacePage(cwd) === page) {
+      complete = true;
+      if (isCurrent()) {
         page.busy = false;
         this.workspacePages = this.workspacePages.slice();
       }
@@ -1330,7 +1465,7 @@ export class AppStore {
   async loadMore(): Promise<void> {
     if (this.nextThreads && !this.listBusy) await this.loadList(this.nextThreads);
   }
-  private async loadList(cursor?: string): Promise<void> {
+  private async loadList(cursor?: string, refreshExpanded: boolean = false): Promise<void> {
     const api = this.api;
     if (!api || !this.boot?.connection.connected) { this.listBusy = false; return; }
     const startedAt = Date.now();
@@ -1362,7 +1497,7 @@ export class AppStore {
         complete = true;
         if (isCurrent()) {
           this.workspaces = this.workspaceVisibility.reconcile(result.data);
-          for (const cwd of this.expandedWorkspaces) void this.loadWorkspaceThreads(cwd);
+          this.refreshExpandedWorkspaces(refreshExpanded);
         }
       } else {
         const cwd = this.mode === 'workspaces' && this.workspace !== null ? this.workspace : undefined;
@@ -1398,6 +1533,7 @@ export class AppStore {
   }
 
   async chooseThread(id: string): Promise<void> {
+    this.flushPendingDeltas();
     const selection = ++this.selectionVersion;
     const revision = this.authVersion;
     const saving = this.flushDraft();
@@ -1481,7 +1617,7 @@ export class AppStore {
       eventCursor: previewCursor, metadata: preview.metadata, readOnly: incoming.readOnly,
       pendingRequests: incoming.readOnly ? [] : preview.pendingRequests };
   }
-  backToThreads(): void { this.rememberSnapshot(); this.screen = 'threads'; void this.refresh(); }
+  backToThreads(): void { this.flushPendingDeltas(); this.rememberSnapshot(); this.screen = 'threads'; void this.refresh(); }
   private syncSnapshot(cursor?: string, retryWrite: boolean = false): Promise<void> {
     if (retryWrite) this.syncGeneration++;
     if (cursor || retryWrite) return this.readSnapshot(cursor, retryWrite);
@@ -1522,6 +1658,7 @@ export class AppStore {
         void history().then((value: ThreadSnapshot) => {
           if (finished || !isCurrent() || value.thread.id !== id) return;
           preview = value;
+          this.flushPendingDeltas();
           const displayed = this.tracker.reconcile(undefined, value);
           displayed.pendingRequests = [];
           displayed.metadata = undefined;
@@ -1560,6 +1697,7 @@ export class AppStore {
       incoming = this.confirmedSnapshot(incoming, preview);
       const firstSnapshot = this.snapshot?.thread.id !== id;
       const wasPreview = this.previewOnly;
+      this.flushPendingDeltas();
       this.snapshot = this.tracker.reconcile(wasPreview ? undefined : this.snapshot, incoming, cursor !== undefined);
       if (wasPreview) this.settings = this.snapshot.settings || {};
       if (!cursor) { this.previewOnly = false; this.loading = false; this.rememberSnapshot(); }
@@ -2143,6 +2281,7 @@ export class AppStore {
   }
 
   private async leaveContext(): Promise<void> {
+    this.flushPendingDeltas();
     this.snapshotCache.clear();
     const draftSaved = this.flushDraft();
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
@@ -2185,6 +2324,8 @@ export class AppStore {
     this.workspacePins = [];
     this.expandedWorkspaces = [];
     this.workspacePages = [];
+    this.workspaceReads.clear();
+    this.workspaceRefreshPending.clear();
     this.devices = [];
     this.nextThreads = '';
     this.draft = '';

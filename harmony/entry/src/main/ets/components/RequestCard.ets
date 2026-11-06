@@ -113,7 +113,7 @@ export struct RequestCard {
       }
       ForEach(this.request.questions || [], (question: InputQuestion) => {
         this.questionField(question)
-      }, (question: InputQuestion) => question.id)
+      }, (question: InputQuestion) => JSON.stringify(question))
       if (this.request.kind === 'userInput') {
         Button(this.busy ? '正在发送…' : '提交回答')
           .height(48)

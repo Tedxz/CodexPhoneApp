@@ -93,6 +93,12 @@ interface LiveRuntime {
   revision: number;
   confirmedThrough?: number;
 }
+interface HistoryRead {
+  promise: Promise<ObjectValue>;
+  controller: AbortController;
+  consumers: number;
+  settled: boolean;
+}
 interface ItemContext {
   user?: ConversationItem;
   retryAfter?: number;
@@ -213,7 +219,7 @@ export class CodexAdapter extends EventEmitter {
   private watched = new Set<string>();
   private resumed = new Set<string>();
   private readOnly = new Set<string>();
-  private resuming = new Map<string, Promise<ThreadSnapshot>>();
+  private resuming = new Map<string, Promise<void>>();
   private threads = new Map<string, ThreadSummary>();
   private settings = new Map<string, SessionSettings>();
   private metadata = new Map<string, ThreadMetadata>();
@@ -236,6 +242,8 @@ export class CodexAdapter extends EventEmitter {
   private snapshotReads = new Set<number>();
   private pendingSnapshots = new Map<string, Promise<ThreadSnapshot>>();
   private snapshotEventRevision = 0;
+  private threadSnapshotVersions = new Map<string, number>();
+  private pendingHistory = new Map<string, HistoryRead>();
   private revision = 0;
   private itemRevisions = new Map<string, number>();
   private threadRevisions = new Map<string, number>();
@@ -269,8 +277,18 @@ export class CodexAdapter extends EventEmitter {
     return { ...this._capabilities };
   }
   private event(event: GatewayEvent): void {
-    // Even metadata and approval events can make a later read semantically newer.
-    this.snapshotEventRevision++;
+    // A different conversation (or account quota update) cannot stale this
+    // conversation's in-flight read. Its own metadata and approvals still can.
+    const threadId =
+      event.type === 'thread.changed'
+        ? event.thread.id
+        : event.type === 'request.pending'
+          ? event.request.threadId
+          : 'threadId' in event
+            ? event.threadId
+            : undefined;
+    if (threadId) this.invalidateThreadSnapshot(threadId);
+    else if (event.type === 'connection' || event.type === 'resync') this.snapshotEventRevision++;
     if (event.type === 'thread.changed') this.threadRevisions.set(event.thread.id, ++this.revision);
     if (event.type === 'item.updated') {
       event = { ...event, item: this.finishItem(event.threadId, event.item) };
@@ -296,6 +314,9 @@ export class CodexAdapter extends EventEmitter {
       event = { ...event, notificationEligible: this.threads.get(threadId)?.isSubagent === false };
     }
     this.emit('event', event);
+  }
+  private invalidateThreadSnapshot(threadId: string): void {
+    this.threadSnapshotVersions.set(threadId, (this.threadSnapshotVersions.get(threadId) ?? 0) + 1);
   }
   private setConnection(connected: boolean, message: string, serverVersion?: string): void {
     this._connection = {
@@ -383,14 +404,24 @@ export class CodexAdapter extends EventEmitter {
       }
       if (generation !== this.generation || this.stopped)
         throw new CodexError('DISCONNECTED', '共享后端连接已断开');
-      for (const id of this.watched) {
-        if (this.stopped || generation !== this.generation) break;
-        try {
-          await this.subscribe(id);
-        } catch {
-          /* A deleted/unavailable thread is reported by its next snapshot request. */
-        }
-      }
+      // Rejoin every watched thread so approval replay and background events
+      // remain available. Reconnection does not need discarded history bodies.
+      const waiting = [...this.watched];
+      let index = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(3, waiting.length) }, async () => {
+          while (!this.stopped && generation === this.generation && index < waiting.length) {
+            const id = waiting[index++];
+            if (this.readOnly.has(id) || this.resumed.has(id)) continue;
+            try {
+              await this.resume(id);
+            } catch {
+              /* The next foreground read reports unavailable threads. */
+            }
+          }
+        }),
+      );
+      if (this.stopped || generation !== this.generation) return;
       this.event({ type: 'resync' });
     } catch (error) {
       this.disconnect(
@@ -412,6 +443,8 @@ export class CodexAdapter extends EventEmitter {
     this.resumed.clear();
     this.resuming.clear();
     this.pendingSnapshots.clear();
+    this.pendingHistory.clear();
+    this.threadSnapshotVersions.clear();
     this.modelCache = undefined;
     this.rateLimitCache = undefined;
     this.rateLimitRead = undefined;
@@ -492,12 +525,15 @@ export class CodexAdapter extends EventEmitter {
     mutation = false,
     initializing = false,
     timeoutMs = this.timeout,
+    signal?: AbortSignal,
   ): Promise<any> {
     if (!this.socket || (!initializing && !this._connection.connected))
       return Promise.reject(new CodexError('DISCONNECTED', '电脑 Codex 未连接'));
+    if (signal?.aborted) return Promise.reject(new CodexError('TIMEOUT', '历史页面读取已结束'));
     const generation = this.generation,
       id = `${generation}:${++this.sequence}`;
-    return new Promise((resolve, reject) => {
+    let abort: (() => void) | undefined;
+    const pending = new Promise((resolve, reject) => {
       const timer = setTimeout(
         () => {
           this.inflight.delete(rpcKey(id));
@@ -513,6 +549,14 @@ export class CodexAdapter extends EventEmitter {
         Math.min(this.timeout, timeoutMs),
       );
       this.inflight.set(rpcKey(id), { resolve, reject, timer, mutation });
+      if (signal) {
+        abort = () => {
+          clearTimeout(timer);
+          this.inflight.delete(rpcKey(id));
+          reject(new CodexError('TIMEOUT', '历史页面读取已结束'));
+        };
+        signal.addEventListener('abort', abort, { once: true });
+      }
       try {
         this.write({ id, method, params }, (error) => {
           if (error) this.disconnect(generation, error.message);
@@ -522,6 +566,9 @@ export class CodexAdapter extends EventEmitter {
         this.inflight.delete(rpcKey(id));
         reject(error);
       }
+    });
+    return pending.finally(() => {
+      if (abort) signal?.removeEventListener('abort', abort);
     });
   }
   private receive(raw: string): void {
@@ -849,8 +896,8 @@ export class CodexAdapter extends EventEmitter {
   async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
     const key = JSON.stringify([
       this.generation,
-      this.revision,
       this.snapshotEventRevision,
+      this.threadSnapshotVersions.get(threadId) ?? 0,
       threadId,
       cursor ?? null,
     ]);
@@ -1245,6 +1292,7 @@ export class CodexAdapter extends EventEmitter {
     return undefined;
   }
   private noteRuntime(threadId: string, state: ThreadSummary['status'], turnId?: string): void {
+    this.invalidateThreadSnapshot(threadId);
     this.liveRuntime.set(threadId, {
       status: state,
       ...(turnId ? { turnId } : {}),
@@ -1387,16 +1435,68 @@ export class CodexAdapter extends EventEmitter {
           : null,
     };
   }
-  private async historyPage(
+  private historyPage(threadId: string, cursor?: string, deadline?: number): Promise<ObjectValue> {
+    const limit = deadline === undefined ? 60 : 100;
+    const until = Math.min(deadline ?? Infinity, Date.now() + this.timeout);
+    if (until <= Date.now())
+      return Promise.reject(new CodexError('TIMEOUT', '用户消息上下文读取超时'));
+    const key = JSON.stringify([
+      this.generation,
+      this.snapshotEventRevision,
+      this.threadSnapshotVersions.get(threadId) ?? 0,
+      threadId,
+      cursor ?? null,
+      limit,
+      this.itemsListSupported === false ? 'turns' : 'items',
+    ]);
+    let read = this.pendingHistory.get(key);
+    if (!read || read.controller.signal.aborted) {
+      const controller = new AbortController();
+      const created: HistoryRead = {
+        controller,
+        consumers: 0,
+        settled: false,
+        promise: this.readHistoryPage(threadId, cursor, limit, controller.signal).finally(() => {
+          created.settled = true;
+          if (this.pendingHistory.get(key) === created) this.pendingHistory.delete(key);
+        }),
+      };
+      this.pendingHistory.set(key, created);
+      read = created;
+    }
+    const shared = read;
+    shared.consumers++;
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      const release = (): boolean => {
+        if (finished) return false;
+        finished = true;
+        clearTimeout(timer);
+        if (--shared.consumers === 0 && !shared.settled) shared.controller.abort();
+        return true;
+      };
+      const timer = setTimeout(
+        () => {
+          if (release()) reject(new CodexError('TIMEOUT', '用户消息上下文读取超时'));
+        },
+        Math.max(0, until - Date.now()),
+      );
+      shared.promise.then(
+        (page) => {
+          if (release()) resolve(page);
+        },
+        (error: unknown) => {
+          if (release()) reject(error);
+        },
+      );
+    });
+  }
+  private async readHistoryPage(
     threadId: string,
-    cursor?: string,
-    deadline?: number,
+    cursor: string | undefined,
+    limit: number,
+    signal: AbortSignal,
   ): Promise<ObjectValue> {
-    const remaining = (): number => {
-      const timeout = deadline === undefined ? this.timeout : deadline - Date.now();
-      if (timeout <= 0) throw new CodexError('TIMEOUT', '用户消息上下文读取超时');
-      return timeout;
-    };
     const prefix = 'phone-turns-v1:';
     const turnCursor = cursor?.startsWith(prefix);
     if (this.itemsListSupported !== false && !turnCursor) {
@@ -1406,13 +1506,14 @@ export class CodexAdapter extends EventEmitter {
             'thread/items/list',
             {
               threadId,
-              limit: deadline === undefined ? 60 : 100,
+              limit,
               sortDirection: 'desc',
               ...(cursor ? { cursor } : {}),
             },
             false,
             false,
-            remaining(),
+            this.timeout,
+            signal,
           ),
         );
         this.itemsListSupported = true;
@@ -1451,7 +1552,8 @@ export class CodexAdapter extends EventEmitter {
         },
         false,
         false,
-        remaining(),
+        this.timeout,
+        signal,
       ),
     );
     const data = array(turns.data).flatMap((value) => {
@@ -1475,13 +1577,15 @@ export class CodexAdapter extends EventEmitter {
   async subscribe(threadId: string, retryWrite = false): Promise<ThreadSnapshot> {
     this.watched.add(threadId);
     if (this.readOnly.has(threadId) && !retryWrite) return this.snapshot(threadId);
-    return this.resumed.has(threadId) ? this.snapshot(threadId) : this.resume(threadId);
+    if (!this.resumed.has(threadId)) await this.resume(threadId);
+    return this.snapshot(threadId);
   }
-  private resume(threadId: string): Promise<ThreadSnapshot> {
+  private resume(threadId: string): Promise<void> {
     const existing = this.resuming.get(threadId);
     if (existing) return existing;
     const pending = (async () => {
       const revision = this.revision;
+      const generation = this.generation;
       // Do not pass cwd/model/sandbox/approval overrides while simply observing.
       let r: ObjectValue;
       try {
@@ -1502,9 +1606,14 @@ export class CodexAdapter extends EventEmitter {
         if (!this.isActiveWriter(threadId, error)) throw error;
         // Observing persisted history does not need the other process's writer.
         // Keep this restriction across reconnects until an explicit retry.
+        if (generation !== this.generation)
+          throw new CodexError('DISCONNECTED', '接入会话时后端连接已变化');
         this.readOnly.add(threadId);
-        return this.snapshot(threadId);
+        this.invalidateThreadSnapshot(threadId);
+        return;
       }
+      if (generation !== this.generation)
+        throw new CodexError('DISCONNECTED', '接入会话时后端连接已变化');
       this.readOnly.delete(threadId);
       const thread = this.remember(r.thread, revision);
       this.rememberSettings(threadId, r, revision);
@@ -1514,7 +1623,7 @@ export class CodexAdapter extends EventEmitter {
       if (active && (this.threadRevisions.get(threadId) ?? 0) <= revision)
         thread.activeTurnId = str(active.id);
       this.resumed.add(threadId);
-      return this.snapshot(threadId);
+      this.invalidateThreadSnapshot(threadId);
     })().finally(() => {
       if (this.resuming.get(threadId) === pending) this.resuming.delete(threadId);
     });
@@ -2457,6 +2566,7 @@ export class CodexAdapter extends EventEmitter {
         // member. This notification contains only an ID, not a thread summary.
         for (const removals of this.threadScanRemovals) removals.delete(threadId);
         this.threadRevisions.set(threadId, ++this.revision);
+        this.invalidateThreadSnapshot(threadId);
         return;
       case 'thread/status/changed':
         this.activeFlags.set(
