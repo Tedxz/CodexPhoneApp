@@ -10,22 +10,51 @@ export interface ActivityRow {
   endIndex: number;
 }
 
-/** Only activity followed by a conversation boundary is eligible for folding. */
-export function activityRows(items: ConversationItem[]): ActivityRow[] {
+/** Empty output only implies waiting when the activity is explicitly running. */
+export function activityDetailText(item: ConversationItem): string {
+  if (item.text.trim()) return item.text;
+  if (item.type === 'reasoning') {
+    return item.status === 'inProgress' ? '正在思考，等待摘要…' : '未提供思考摘要';
+  }
+  return item.status === 'inProgress' ? '正在处理…' : '未提供详细内容';
+}
+
+/** Fold each activity run, including the live tail; dialogue and questions stay visible. */
+export function activityRows(
+  items: ConversationItem[],
+  previousRows: ActivityRow[] = [],
+): ActivityRow[] {
   const rows: ActivityRow[] = [];
+  const previousGroups = new Map<string, string>();
+  for (const row of previousRows) {
+    if (row.kind !== 'activity') continue;
+    for (const item of row.items) previousGroups.set(item.id, row.id);
+  }
+  const usedIds = new Set<string>();
   let start = 0;
+  const appendActivity = (end: number, fallbackId: string): void => {
+    const groupItems = items.slice(start, end);
+    let id = fallbackId;
+    // Reuse an overlapping group when history grows or a live tail gains its
+    // following reply. A newly split group must not inherit the same ID twice.
+    for (const item of groupItems) {
+      const previous = previousGroups.get(item.id);
+      if (previous && !usedIds.has(previous)) {
+        id = previous;
+        break;
+      }
+    }
+    let suffix = 0;
+    while (usedIds.has(id)) id = `${fallbackId}:${++suffix}`;
+    usedIds.add(id);
+    rows.push({ id, kind: 'activity', items: groupItems, startIndex: start, endIndex: end - 1 });
+  };
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
     // Preserve every question-bearing item, including an empty question array.
     if (!item.role && item.questions === undefined) continue;
     if (start < index) {
-      rows.push({
-        id: `activity:${item.id}`,
-        kind: 'activity',
-        items: items.slice(start, index),
-        startIndex: start,
-        endIndex: index - 1,
-      });
+      appendActivity(index, `activity:${item.id}`);
     }
     rows.push({
       id: `item:${item.id}`,
@@ -36,15 +65,8 @@ export function activityRows(items: ConversationItem[]): ActivityRow[] {
     });
     start = index + 1;
   }
-  // The live tail remains individually visible until a later boundary arrives.
-  for (let index = start; index < items.length; index++) {
-    rows.push({
-      id: `item:${items[index].id}`,
-      kind: 'item',
-      items: [items[index]],
-      startIndex: index,
-      endIndex: index,
-    });
+  if (start < items.length) {
+    appendActivity(items.length, `activity:tail:${items[start].id}`);
   }
   return rows;
 }

@@ -3,6 +3,98 @@
     {
       "name": "start_window_background",
       "value": "#F3F6F4"
+    },
+    {
+      "name": "page_background",
+      "value": "#F3F6F4"
+    },
+    {
+      "name": "card_background",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "surface_subtle",
+      "value": "#EDF2EF"
+    },
+    {
+      "name": "code_background",
+      "value": "#E9EFEB"
+    },
+    {
+      "name": "text_primary",
+      "value": "#20382D"
+    },
+    {
+      "name": "text_secondary",
+      "value": "#586B61"
+    },
+    {
+      "name": "accent",
+      "value": "#285C46"
+    },
+    {
+      "name": "accent_subtle",
+      "value": "#E3EEE7"
+    },
+    {
+      "name": "primary_background",
+      "value": "#285C46"
+    },
+    {
+      "name": "on_primary",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "border",
+      "value": "#D4DFD8"
+    },
+    {
+      "name": "hairline",
+      "value": "#DCE5DF"
+    },
+    {
+      "name": "error",
+      "value": "#A34535"
+    },
+    {
+      "name": "error_background",
+      "value": "#F9EDE7"
+    },
+    {
+      "name": "danger_background",
+      "value": "#A34535"
+    },
+    {
+      "name": "on_danger",
+      "value": "#FFFFFF"
+    },
+    {
+      "name": "warning",
+      "value": "#70521B"
+    },
+    {
+      "name": "warning_background",
+      "value": "#FFF3D6"
+    },
+    {
+      "name": "request_field",
+      "value": "#F6F7F2"
+    },
+    {
+      "name": "request_border",
+      "value": "#A6BCA5"
+    },
+    {
+      "name": "composer_border",
+      "value": "#80FFFFFF"
+    },
+    {
+      "name": "floating_shadow",
+      "value": "#1420382D"
+    },
+    {
+      "name": "subtle_shadow",
+      "value": "#1020382D"
     }
   ]
 }

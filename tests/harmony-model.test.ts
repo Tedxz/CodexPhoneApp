@@ -40,10 +40,11 @@ function nativeModule<T>(entry: string, kits = new Map<string, object>()): T {
       if (!kit) throw new Error(`Unexpected native kit: ${name}`);
       return kit;
     };
-    new Function('exports', 'require', 'Observed', compiled)(
+    new Function('exports', 'require', 'Observed', '$r', compiled)(
       exports,
       requireNative,
       (value: object) => value,
+      (name: string) => ({ id: name, type: 10001, params: [] }),
     );
     return exports;
   }
@@ -158,7 +159,7 @@ interface TimelineModule {
 }
 const timeline = nativeModule<TimelineModule>('model/Timeline');
 const nativeActivity = nativeModule<{
-  activityRows(items: ConversationItem[]): ActivityRow[];
+  activityRows(items: ConversationItem[], previousRows?: ActivityRow[]): ActivityRow[];
 }>('model/ActivityGroups');
 
 test('Harmony reading context follows both scroll directions and handles steering within one turn', () => {
@@ -228,7 +229,7 @@ test('Harmony grouped display rows preserve pinned user context and direct messa
       'item:next-user',
       'activity:question',
       'item:question',
-      'item:tail',
+      'activity:tail:tail',
     ],
   );
   assert.equal(timeline.activityRowForItem(rows, 'command'), 1);
@@ -288,19 +289,20 @@ test('Harmony history and live regrouping anchors resolve stable groups before f
     text: 'done',
   };
   const tail = nativeActivity.activityRows([tool]);
-  assert.equal(tail[0].kind, 'item');
-  const completed = nativeActivity.activityRows([tool, answer]);
+  assert.equal(tail[0].kind, 'activity');
+  const completed = nativeActivity.activityRows([tool, answer], tail);
+  assert.equal(completed[0].id, tail[0].id);
   assert.equal(
     timeline.restoredActivityRow(completed, tail[0].id, tool.id),
     0,
-    'a tail card that becomes folded remains a visible scroll anchor',
+    'a tail summary remains a stable scroll anchor after the reply arrives',
   );
   assert.equal(
-    timeline.activityAnchorTop(completed[0], tail[0].id, -800, false),
+    timeline.activityAnchorTop(completed[0], 'item:tool', -800, false),
     0,
     'a newly folded tall card must not scroll past its short summary',
   );
-  assert.equal(timeline.activityAnchorTop(completed[0], tail[0].id, -800, true), -800);
+  assert.equal(timeline.activityAnchorTop(completed[0], 'item:tool', -800, true), -800);
   assert.equal(timeline.activityAnchorTop(completed[0], completed[0].id, -12, false), -12);
   assert.equal(timeline.activityAnchorTop(completed[0], tail[0].id, 80, false), 80);
   const history: ConversationItem[] = [
@@ -309,7 +311,7 @@ test('Harmony history and live regrouping anchors resolve stable groups before f
     tool,
     answer,
   ];
-  const prepended = nativeActivity.activityRows(history);
+  const prepended = nativeActivity.activityRows(history, completed);
   assert.equal(
     timeline.restoredActivityRow(prepended, completed[0].id, tool.id),
     1,
@@ -1471,6 +1473,136 @@ interface NativeTarget {
   connection: Bootstrap['connection'];
   capabilities: Bootstrap['capabilities'];
 }
+
+interface NativeThreadReadState {
+  baselineAt: number;
+  read: { id: string; activityAt: number }[];
+}
+
+interface ThreadReadModule {
+  threadReadKey(serverId: string, targetId: string): string;
+  threadUnread(state: NativeThreadReadState | undefined, thread: ThreadSummary): boolean;
+  markThreadRead(state: NativeThreadReadState, thread: ThreadSummary): NativeThreadReadState;
+}
+
+test('Harmony unread history begins quietly while later activity and running state remain independent', () => {
+  const readState = nativeModule<ThreadReadModule>('model/ThreadReadState');
+  const state: NativeThreadReadState = { baselineAt: 1000, read: [] };
+  const historical: ThreadSummary = {
+    ...snapshot('old history', 1).thread,
+    updatedAt: 100,
+    status: 'idle',
+  };
+  const running: ThreadSummary = { ...historical, status: 'active', lastActivityAt: 1100 };
+  assert.equal(readState.threadUnread(state, historical), false);
+  assert.equal(readState.threadUnread(state, { ...historical, status: 'active' }), false);
+  assert.equal(readState.threadUnread(state, running), true);
+  assert.equal(readState.threadUnread(state, { ...running, status: 'idle' }), true);
+  assert.equal(
+    readState.threadUnread(undefined, running),
+    false,
+    'Unknown local read state must not mark all history unread',
+  );
+  const read = readState.markThreadRead(state, running);
+  assert.equal(readState.threadUnread(read, running), false);
+  assert.equal(readState.threadUnread(read, { ...running, lastActivityAt: 1200 }), true);
+  assert.equal(
+    running.status,
+    'active',
+    'Reading a conversation must not change whether it is running',
+  );
+});
+
+test('Harmony unread checkpoints use the actual observed history even when it predates the first-visit baseline', () => {
+  const readState = nativeModule<ThreadReadModule>('model/ThreadReadState');
+  const old = { ...snapshot('old history', 1).thread, updatedAt: 100 };
+  const state = readState.markThreadRead({ baselineAt: 1000, read: [] }, old);
+  assert.equal(readState.threadUnread(state, old), false);
+  assert.equal(readState.threadUnread(state, { ...old, updatedAt: 200 }), true);
+  const newer = readState.markThreadRead(state, { ...old, updatedAt: 200 });
+  assert.equal(readState.threadUnread(newer, { ...old, updatedAt: 200 }), false);
+  assert.equal(
+    readState.markThreadRead(newer, old),
+    newer,
+    'An older snapshot cannot roll a read checkpoint backwards',
+  );
+});
+
+interface MachineOverviewModule {
+  connectionOverviewLabel(
+    paired: boolean,
+    failed: boolean,
+    loading: boolean,
+    count: number,
+  ): string;
+  machineOverviewStatus(
+    target: NativeTarget,
+    available: boolean,
+  ): { label: string; connected: boolean };
+}
+
+const machineOverview = nativeModule<MachineOverviewModule>('model/MachineOverview');
+
+test('Harmony machine overview keeps offline, pairing and first-load states distinct', () => {
+  assert.equal(machineOverview.connectionOverviewLabel(true, true, false, 2), '暂未连接');
+  assert.equal(machineOverview.connectionOverviewLabel(true, true, true, 0), '暂未连接');
+  assert.equal(machineOverview.connectionOverviewLabel(false, true, false, 2), '需要重新配对');
+  assert.equal(machineOverview.connectionOverviewLabel(false, false, true, 0), '需要重新配对');
+  assert.equal(machineOverview.connectionOverviewLabel(true, false, true, 0), '正在获取机器…');
+  assert.equal(machineOverview.connectionOverviewLabel(true, false, false, 0), '尚未配置机器');
+  assert.equal(machineOverview.connectionOverviewLabel(true, false, true, 2), '');
+});
+
+test('Harmony machine overview replaces raw offline diagnostics and does not trust cached connections', () => {
+  const target: NativeTarget = {
+    id: 'remote',
+    name: '远程电脑',
+    kind: 'ssh',
+    connection: {
+      ...connectedBootstrap().connection,
+      connected: false,
+      stage: 'ssh_error',
+      errorCode: 'SSH_UNAVAILABLE',
+      message: 'ssh: connect to host private-machine port 22: Operation timed out',
+    },
+    capabilities: connectedBootstrap().capabilities,
+  };
+  assert.deepEqual(machineOverview.machineOverviewStatus(target, true), {
+    label: '未连接',
+    connected: false,
+  });
+  target.connection = {
+    ...target.connection,
+    stage: 'codex_connecting',
+    errorCode: 'CODEX_UNAVAILABLE',
+    message: '后端连接失败，请检查远程 socket 和权限',
+  };
+  assert.deepEqual(machineOverview.machineOverviewStatus(target, true), {
+    label: 'Codex 未连接',
+    connected: false,
+  });
+  target.connection = { ...target.connection, errorCode: undefined };
+  assert.deepEqual(machineOverview.machineOverviewStatus(target, true), {
+    label: '正在连接',
+    connected: false,
+  });
+  target.connection = connectedBootstrap().connection;
+  for (const unavailable of [
+    { paired: true, failed: true },
+    { paired: false, failed: false },
+  ]) {
+    assert.deepEqual(
+      machineOverview.machineOverviewStatus(target, unavailable.paired && !unavailable.failed),
+      { label: '状态未更新', connected: false },
+      'A previously connected machine must not remain green without a reachable paired gateway',
+    );
+  }
+  assert.deepEqual(machineOverview.machineOverviewStatus(target, true), {
+    label: '已连接',
+    connected: true,
+  });
+});
+
 interface NativeServerEntry {
   profile: NativeProfile;
   targets: NativeTarget[];
@@ -1518,6 +1650,8 @@ interface NativeAppStore {
   includeHiddenThreads: boolean;
   visibilityNow: number;
   displayedThreads: ThreadSummary[];
+  isThreadUnread(thread: ThreadSummary): boolean;
+  markCurrentThreadRead(scope: string): void;
   displayedWorkspaceThreads(cwd: string): ThreadSummary[];
   hiddenReason(thread: ThreadSummary): string;
   hideThread(id: string): void;
@@ -1628,6 +1762,7 @@ interface NativeAppStore {
   tryResumeEditing(): Promise<void>;
   initialize(context: StoreContext): Promise<void>;
   refresh(): Promise<void>;
+  refreshTask?: Promise<void>;
   send(): Promise<void>;
   createThread(projectId: string): Promise<void>;
   openNewThread(): Promise<void>;
@@ -3604,6 +3739,382 @@ test('Harmony workspace pins survive context switches and rapid writes stay scop
   }
 });
 
+test('Harmony unread activity clears only after a foreground authoritative snapshot is acknowledged in its current scope', async () => {
+  const { store, responses, context } = mockedStore();
+  const initialAt = Date.now() - 60000;
+  const visibleAt = Date.now() + 1000;
+  const latestAt = visibleAt + 1000;
+  const historical = {
+    ...snapshot('old', 1).thread,
+    updatedAt: initialAt,
+    lastActivityAt: initialAt,
+  };
+  const visible = { ...historical, updatedAt: visibleAt, lastActivityAt: visibleAt };
+  const latest = { ...historical, updatedAt: latestAt, lastActivityAt: latestAt };
+  responses.threads = async () => ({ data: [historical], nextCursor: null });
+  const pending = deferred<string>();
+  let opening: Promise<void> | undefined;
+  try {
+    await store.initialize(context);
+    await store.chooseTarget('server-a', 'local');
+    store.mode = 'all';
+    await store.loadList();
+    assert.equal(store.isThreadUnread(historical), false);
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 5,
+      event: { type: 'thread.changed', thread: latest },
+    });
+    assert.equal(store.threads[0].status, 'active');
+    assert.equal(store.isThreadUnread(store.threads[0]), true, 'Running and unread can coexist');
+    const cached = { ...snapshot('cached', 1), thread: historical };
+    store.snapshotCache.put(JSON.stringify(['server-a', 'local', 'https://example.com']), cached);
+    responses.command = () => pending.promise;
+    opening = store.chooseThread('thread');
+    assert.equal(store.previewOnly, true);
+    store.markCurrentThreadRead(store.chatScope);
+    assert.equal(
+      store.isThreadUnread(visible),
+      true,
+      'A cached preview does not acknowledge new content',
+    );
+
+    const authoritative = { ...snapshot('visible content', 6), thread: visible };
+    pending.resolve(JSON.stringify(authoritative));
+    await opening;
+    assert.equal(store.previewOnly, false);
+    assert.equal(
+      store.isThreadUnread(visible),
+      true,
+      'Loading a snapshot alone is not reading its end',
+    );
+    store.markCurrentThreadRead('previous-chat-scope');
+    assert.equal(store.isThreadUnread(visible), true);
+    store.background();
+    store.markCurrentThreadRead(store.chatScope);
+    assert.equal(
+      store.isThreadUnread(visible),
+      true,
+      'Background snapshots cannot acknowledge reading',
+    );
+    store.onForeground();
+    await tick();
+    await store.refresh();
+    store.markCurrentThreadRead(store.chatScope);
+    assert.equal(store.isThreadUnread(visible), false);
+    assert.equal(
+      store.isThreadUnread(latest),
+      true,
+      'A newer list summary must not be acknowledged by an older snapshot',
+    );
+
+    const previousScope = store.chatScope;
+    responses.command = async () =>
+      JSON.stringify({ ...snapshot('latest content', 7), thread: latest });
+    await store.chooseThread('thread');
+    assert.notEqual(store.chatScope, previousScope);
+    store.markCurrentThreadRead(previousScope);
+    assert.equal(
+      store.isThreadUnread(latest),
+      true,
+      'A delayed viewport callback from an old visit must not clear unread',
+    );
+    store.markCurrentThreadRead(store.chatScope);
+    assert.equal(store.isThreadUnread(latest), false);
+    assert.equal(store.snapshot?.thread.status, 'active');
+  } finally {
+    pending.resolve(JSON.stringify({ ...snapshot('cleanup', 7), thread: latest }));
+    await opening;
+    store.dispose();
+  }
+});
+
+test('Harmony unread checkpoints persist across cold starts and isolate matching thread IDs by machine and gateway', async () => {
+  const fixture = mockedStore();
+  const restarted = mockedStore();
+  const { store, responses, context, preferences, savedSessions } = fixture;
+  const otherSession = {
+    origin: 'https://other.example.com',
+    cookie: `codex_phone=${token}`,
+    deviceName: '手机',
+  };
+  savedSessions.set(otherSession.origin, otherSession);
+  restarted.savedSessions.set(otherSession.origin, otherSession);
+  const targets = async () => ({
+    data: ['local', 'remote'].map((id) => ({
+      id,
+      name: id,
+      kind: id === 'local' ? ('local' as const) : ('ssh' as const),
+      connection: connectedBootstrap().connection,
+      capabilities: connectedBootstrap().capabilities,
+    })),
+  });
+  responses.targets = targets;
+  restarted.responses.targets = targets;
+  const newer = {
+    ...snapshot('new activity', 9).thread,
+    updatedAt: Date.now() + 2000,
+    lastActivityAt: Date.now() + 2000,
+  };
+  responses.command = async () => JSON.stringify({ ...snapshot('new activity', 9), thread: newer });
+  try {
+    await store.initialize(context);
+    for (const [server, target] of [
+      ['server-a', 'local'],
+      ['server-a', 'remote'],
+      ['server-1', 'local'],
+    ]) {
+      await store.chooseTarget(server, target);
+      assert.equal(store.isThreadUnread(newer), true);
+    }
+    await store.chooseTarget('server-a', 'local');
+    await store.chooseThread('thread');
+    const readScope = store.chatScope;
+    store.markCurrentThreadRead(readScope);
+    await store.pinWriteTask;
+    assert.equal(store.isThreadUnread(newer), false);
+
+    for (const [server, target] of [
+      ['server-a', 'remote'],
+      ['server-1', 'local'],
+    ]) {
+      await store.chooseTarget(server, target);
+      await store.chooseThread('thread');
+      store.markCurrentThreadRead(readScope);
+      assert.equal(
+        store.isThreadUnread(newer),
+        true,
+        'An old scope cannot mark an identically named thread on another machine',
+      );
+    }
+    await store.showServers();
+    await store.pinWriteTask;
+    for (const [key, value] of preferences) restarted.preferences.set(key, value);
+    await restarted.store.initialize(restarted.context);
+    await restarted.store.chooseTarget('server-a', 'local');
+    assert.equal(restarted.store.isThreadUnread(newer), false);
+    await restarted.store.chooseTarget('server-a', 'remote');
+    assert.equal(restarted.store.isThreadUnread(newer), true);
+    await restarted.store.chooseTarget('server-1', 'local');
+    assert.equal(restarted.store.isThreadUnread(newer), true);
+  } finally {
+    store.dispose();
+    restarted.store.dispose();
+  }
+});
+
+test('Harmony unread preference failures preserve saved checkpoints instead of replacing them with a new baseline', async () => {
+  const readState = nativeModule<ThreadReadModule>('model/ThreadReadState');
+  for (const knownMemory of [false, true]) {
+    const { store, responses, context, preferences } = mockedStore();
+    const key = readState.threadReadKey('server-a', 'local');
+    const saved = JSON.stringify({ baselineAt: 1000, read: [{ id: 'thread', activityAt: 100 }] });
+    preferences.set(key, saved);
+    const newer = { ...snapshot('newer', 5).thread, updatedAt: 200, lastActivityAt: 200 };
+    responses.command = async () => JSON.stringify({ ...snapshot('newer', 5), thread: newer });
+    try {
+      await store.initialize(context);
+      if (knownMemory) {
+        await store.chooseTarget('server-a', 'local');
+        assert.equal(store.isThreadUnread(newer), true);
+        await store.showServers();
+        await store.pinWriteTask;
+      }
+      store.browserPreferences = {
+        async get(name, fallback) {
+          if (name === key) throw new Error('local preferences temporarily unavailable');
+          return preferences.get(name) ?? fallback;
+        },
+        async put(name, value) {
+          preferences.set(name, value);
+        },
+        async delete(name) {
+          preferences.delete(name);
+        },
+        async flush() {},
+      };
+      await store.chooseTarget('server-a', 'local');
+      assert.equal(
+        store.isThreadUnread(newer),
+        knownMemory,
+        'A failed read may reuse known memory but must not invent unread history',
+      );
+      await store.chooseThread('thread');
+      store.markCurrentThreadRead(store.chatScope);
+      await store.pinWriteTask;
+      assert.equal(
+        preferences.get(key),
+        saved,
+        'Failed storage reads must not overwrite existing checkpoints',
+      );
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony browser mode restores across visits and restarts without mixing machines or gateways', async () => {
+  const { store, responses, context, preferences, savedSessions } = mockedStore();
+  const restarted = mockedStore();
+  savedSessions.set('https://other.example.com', {
+    origin: 'https://other.example.com',
+    cookie: `codex_phone=${token}`,
+    deviceName: '另一台手机',
+  });
+  responses.targets = async () => ({
+    data: ['local', 'remote'].map((id) => ({
+      id,
+      name: id,
+      kind: id === 'local' ? ('local' as const) : ('ssh' as const),
+      connection: connectedBootstrap().connection,
+      capabilities: connectedBootstrap().capabilities,
+    })),
+  });
+  try {
+    await store.initialize(context);
+    await store.chooseTarget('server-a', 'local');
+    assert.equal(store.mode, 'workspaces');
+    store.setMode('all');
+    store.setMode('workspaces');
+    store.setMode('all');
+    await store.chooseThread('thread-1');
+    store.backToThreads();
+    assert.equal(store.mode, 'all');
+    await store.chooseTarget('server-a', 'remote');
+    assert.equal(store.mode, 'workspaces');
+    await store.chooseTarget('server-1', 'local');
+    assert.equal(store.mode, 'workspaces');
+    await store.showServers();
+    await store.chooseTarget('server-a', 'local');
+    assert.equal(store.mode, 'all');
+    await store.pinWriteTask;
+    for (const [key, value] of preferences) restarted.preferences.set(key, value);
+    await restarted.store.initialize(restarted.context);
+    await restarted.store.chooseTarget('server-a', 'local');
+    assert.equal(restarted.store.mode, 'all');
+    assert.equal(restarted.calls.workspaceReads.length, 0, 'The first load uses the saved mode');
+    assert.ok(restarted.calls.threadReads.length > 0);
+    store.setMode('workspaces');
+    await store.showServers();
+    await store.chooseTarget('server-a', 'local');
+    assert.equal(store.mode, 'workspaces');
+  } finally {
+    store.dispose();
+    restarted.store.dispose();
+  }
+});
+
+test('Harmony delayed browser preference reads do not overwrite a new explicit selection', async () => {
+  const { store, context, preferences } = mockedStore();
+  const oldMode = deferred<string>();
+  let reading = false;
+  try {
+    await store.initialize(context);
+    store.browserPreferences = {
+      async get(key, fallback) {
+        if (key.includes(':browser-mode:')) {
+          reading = true;
+          return oldMode.promise;
+        }
+        return preferences.get(key) ?? fallback;
+      },
+      async put(key, value) {
+        preferences.set(key, value);
+      },
+      async flush() {},
+      async delete() {},
+    };
+    const entering = store.chooseTarget('server-a', 'local');
+    await tick();
+    assert.equal(reading, true);
+    store.setMode('workspaces');
+    oldMode.resolve('all');
+    await entering;
+    await store.pinWriteTask;
+    assert.equal(store.mode, 'workspaces', 'Selecting the current default still counts as intent');
+    assert.equal(
+      [...preferences.entries()].find(([key]) => key.includes(':browser-mode:'))?.[1],
+      'workspaces',
+    );
+  } finally {
+    oldMode.resolve('all');
+    store.dispose();
+  }
+});
+
+test('Harmony late browser mode restoration stays scoped and invalid preferences use the default', async () => {
+  const { store, responses, context, preferences } = mockedStore();
+  const oldMode = deferred<string>();
+  responses.targets = async () => ({
+    data: ['local', 'remote'].map((id) => ({
+      id,
+      name: id,
+      kind: id === 'local' ? ('local' as const) : ('ssh' as const),
+      connection: connectedBootstrap().connection,
+      capabilities: connectedBootstrap().capabilities,
+    })),
+  });
+  try {
+    await store.initialize(context);
+    store.browserPreferences = {
+      async get(key, fallback) {
+        if (key.includes(':browser-mode:'))
+          return key.includes('"local"') ? oldMode.promise : 'invalid';
+        return preferences.get(key) ?? fallback;
+      },
+      async put(key, value) {
+        preferences.set(key, value);
+      },
+      async flush() {},
+      async delete() {},
+    };
+    const oldEntering = store.chooseTarget('server-a', 'local');
+    await tick();
+    await store.chooseTarget('server-a', 'remote');
+    assert.equal(store.mode, 'workspaces');
+    oldMode.resolve('all');
+    await oldEntering;
+    assert.equal(store.activeTargetId, 'remote');
+    assert.equal(store.mode, 'workspaces');
+  } finally {
+    oldMode.resolve('all');
+    store.dispose();
+  }
+});
+
+test('Harmony browser mode storage failures preserve working preferences and the selected mode', async () => {
+  const { store, context, preferences } = mockedStore();
+  try {
+    await store.initialize(context);
+    await store.chooseTarget('server-a', 'local');
+    store.toggleWorkspacePin('/repo');
+    store.hideThread('hidden-thread');
+    await store.pinWriteTask;
+    store.browserPreferences = {
+      async get(key, fallback) {
+        if (key.includes(':browser-mode:')) throw new Error('mode unavailable');
+        return preferences.get(key) ?? fallback;
+      },
+      async put() {
+        throw new Error('mode unavailable');
+      },
+      async flush() {},
+      async delete() {},
+    };
+    await store.chooseTarget('server-a', 'local');
+    assert.equal(store.mode, 'workspaces');
+    assert.deepEqual(store.workspacePins, ['/repo']);
+    assert.deepEqual(store.threadVisibility, [{ id: 'hidden-thread', mode: 'hidden' }]);
+    store.setMode('all');
+    await store.pinWriteTask;
+    assert.equal(store.mode, 'all');
+    assert.match(store.notice, /未能保存/);
+  } finally {
+    store.dispose();
+  }
+});
+
 test('Harmony expanded workspaces show indexed rows immediately and share their complete read', async () => {
   const { store, activate, responses, calls } = mockedStore();
   activate();
@@ -4731,6 +5242,797 @@ test('Harmony native store can restore a saved login after the first offline boo
   }
 });
 
+test('Harmony a late browser list failure cannot add a connection banner to an opened conversation', async () => {
+  const { store, responses, activate, gatewayError } = mockedStore();
+  activate();
+  store.mode = 'all';
+  const complete = deferred<ThreadPageResult>();
+  responses.indexedThreads = async () => ({
+    data: [snapshot('preview', 1).thread],
+    nextCursor: null,
+  });
+  responses.threads = () => complete.promise;
+  const reading = store.loadList();
+  try {
+    await tick();
+    assert.equal(store.threads.length, 1, 'An index preview allows entering the conversation');
+    await store.chooseThread('thread');
+    assert.equal(store.screen, 'chat');
+    assert.equal(store.ready, true);
+    const offline = gatewayError(0);
+    offline.message = '无法连接电脑，请检查网关地址、局域网或 Tailscale 连接。';
+    complete.reject(offline);
+    await reading;
+    assert.equal(store.error, '', 'A browser-only failure must not become a chat connection error');
+    assert.equal(store.ready, true);
+    assert.equal(store.snapshot?.thread.id, 'thread');
+  } finally {
+    complete.resolve({ data: [], nextCursor: null });
+    await reading;
+    store.dispose();
+  }
+});
+
+test('Harmony foreground conversation sync does not wait for an older directory or model refresh', async () => {
+  for (const stalled of ['directory', 'models']) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    store.mode = 'all';
+    const directory = deferred<ThreadPageResult>();
+    const models = deferred<{ data: object[] }>();
+    responses.indexedThreads = async () => ({
+      data: [snapshot('preview', 1).thread],
+      nextCursor: null,
+    });
+    if (stalled === 'directory') responses.threads = () => directory.promise;
+    else responses.models = () => models.promise;
+    let snapshots = 0;
+    responses.command = async () => JSON.stringify(snapshot(`snapshot ${++snapshots}`, snapshots));
+    const oldRefresh = store.refresh();
+    let oldFinished = false;
+    void oldRefresh.then(() => {
+      oldFinished = true;
+    });
+    try {
+      await tick();
+      await store.chooseThread('thread');
+      const initialSnapshots = snapshots;
+      assert.ok(initialSnapshots > 0);
+      assert.equal(oldFinished, false);
+      store.background();
+      store.onForeground();
+      await tick();
+      await tick();
+      assert.ok(
+        snapshots > initialSnapshots,
+        `A pending ${stalled} refresh must not block current chat recovery`,
+      );
+      assert.equal(store.snapshot?.items[0].text, `snapshot ${snapshots}`);
+      assert.equal(store.ready, true);
+      assert.equal(
+        oldFinished,
+        false,
+        'Chat must recover before the old catalog request completes',
+      );
+    } finally {
+      directory.resolve({ data: [], nextCursor: null });
+      models.resolve({ data: [] });
+      await oldRefresh;
+      await tick();
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony delayed browser refresh failures isolate page errors without hiding current authentication failures', async () => {
+  for (const failedRead of ['bootstrap', 'models']) {
+    for (const status of [0, 401]) {
+      for (const changeMachine of [false, true]) {
+        const { store, responses, context, savedSessions, gatewayError, calls } = mockedStore();
+        savedSessions.set('https://other.example', {
+          origin: 'https://other.example',
+          cookie: `codex_phone=${token}`,
+          deviceName: '手机',
+        });
+        const bootstrap = deferred<Bootstrap>();
+        const models = deferred<{ data: object[] }>();
+        let refreshing: Promise<void> | undefined;
+        let reads = 0;
+        try {
+          await store.initialize(context);
+          await store.chooseTarget('server-a', 'local');
+          await tick();
+          if (failedRead === 'bootstrap') {
+            responses.bootstrap = () => {
+              reads++;
+              return bootstrap.promise;
+            };
+          } else {
+            responses.models = () => {
+              reads++;
+              return models.promise;
+            };
+          }
+          refreshing = store.refresh();
+          await tick();
+          assert.equal(reads, 1);
+          await store.chooseThread('thread');
+          if (changeMachine) {
+            responses.bootstrap = async () => connectedBootstrap();
+            responses.models = async () => ({ data: [] });
+            await store.chooseTarget('server-1', 'local');
+            await store.chooseThread('thread');
+          }
+          if (failedRead === 'bootstrap') bootstrap.reject(gatewayError(status));
+          else models.reject(gatewayError(status));
+          await refreshing;
+          await tick();
+          if (status === 401 && !changeMachine) {
+            assert.deepEqual(
+              calls.cleared,
+              ['https://example.com'],
+              `${failedRead}: current authentication failure remains actionable after entering chat`,
+            );
+            assert.equal(store.api, undefined);
+            assert.equal(store.screen, 'servers');
+            assert.match(store.error, /登录已失效/);
+          } else {
+            assert.deepEqual(
+              calls.cleared,
+              [],
+              `${failedRead}: unrelated or obsolete refresh failures must not revoke the current login`,
+            );
+            assert.equal(store.activeServerId, changeMachine ? 'server-1' : 'server-a');
+            assert.equal(store.error, '');
+            assert.equal(store.ready, true);
+          }
+        } finally {
+          bootstrap.resolve(connectedBootstrap());
+          models.resolve({ data: [] });
+          await refreshing;
+          store.dispose();
+        }
+      }
+    }
+  }
+});
+
+test('Harmony notification background models cannot leave a persistent connection banner in healthy chat', async () => {
+  const { store, responses, context, captureNotification, gatewayError } = mockedStore();
+  const models = deferred<{ data: object[] }>();
+  try {
+    await store.initialize(context);
+    responses.models = () => models.promise;
+    captureNotification('server-a', 'local', 'thread');
+    await store.openNotification();
+    assert.equal(store.screen, 'chat');
+    assert.equal(store.ready, true);
+    models.reject(gatewayError(0));
+    await tick();
+    assert.equal(
+      store.error,
+      '',
+      'Optional model discovery must not report the chat as disconnected',
+    );
+    store.background();
+    store.onForeground();
+    await tick();
+    await store.refresh();
+    assert.equal(store.error, '');
+    assert.equal(store.ready, true);
+  } finally {
+    models.resolve({ data: [] });
+    store.dispose();
+  }
+});
+
+test('Harmony a settings device read cannot add a late connection banner after opening chat', async () => {
+  const { store, responses, activate, gatewayError } = mockedStore();
+  activate();
+  store.screen = 'settings';
+  const devices = deferred<{ data: Device[] }>();
+  responses.devices = () => devices.promise;
+  const reading = store.loadDevices();
+  try {
+    await store.chooseThread('thread');
+    devices.reject(gatewayError(0));
+    await reading;
+    assert.equal(store.screen, 'chat');
+    assert.equal(store.error, '');
+    assert.equal(store.ready, true);
+  } finally {
+    devices.resolve({ data: [] });
+    await reading;
+    store.dispose();
+  }
+});
+
+test('Harmony an active background model authorization failure still expires the current login', async () => {
+  const { store, responses, context, captureNotification, unauthorized, calls, savedSessions } =
+    mockedStore();
+  const models = deferred<{ data: object[] }>();
+  try {
+    await store.initialize(context);
+    responses.models = () => models.promise;
+    captureNotification('server-a', 'local', 'thread');
+    await store.openNotification();
+    assert.equal(store.ready, true);
+    models.reject(unauthorized());
+    await tick();
+    await tick();
+    assert.deepEqual(calls.cleared, ['https://example.com']);
+    assert.equal(savedSessions.has('https://example.com'), false);
+    assert.equal(store.api, undefined);
+    assert.equal(store.screen, 'servers');
+    assert.match(store.error, /登录已失效/);
+  } finally {
+    models.resolve({ data: [] });
+    store.dispose();
+  }
+});
+
+test('Harmony late catalog authentication failures expire only the API that is still current', async () => {
+  for (const failedRead of ['complete', 'preview']) {
+    for (const changeMachine of [false, true]) {
+      const { store, responses, context, savedSessions, unauthorized, calls } = mockedStore();
+      savedSessions.set('https://other.example', {
+        origin: 'https://other.example',
+        cookie: `codex_phone=${token}`,
+        deviceName: '手机',
+      });
+      const complete = deferred<ThreadPageResult>();
+      const preview = deferred<ThreadPageResult>();
+      let reading: Promise<void> | undefined;
+      try {
+        await store.initialize(context);
+        await store.chooseTarget('server-a', 'local');
+        store.mode = 'all';
+        store.threads = [snapshot('cached conversation', 1).thread];
+        responses.threads = () => complete.promise;
+        responses.indexedThreads = () => preview.promise;
+        reading = store.loadList();
+        await tick();
+        await store.chooseThread('thread');
+        if (changeMachine) {
+          await store.chooseTarget('server-1', 'local');
+          await store.chooseThread('thread');
+        }
+        if (failedRead === 'complete') {
+          preview.resolve({ data: [], nextCursor: null });
+          complete.reject(unauthorized());
+        } else {
+          complete.resolve({ data: [], nextCursor: null });
+          await reading;
+          preview.reject(unauthorized());
+        }
+        await reading;
+        await tick();
+        await tick();
+        if (changeMachine) {
+          assert.deepEqual(
+            calls.cleared,
+            [],
+            `${failedRead}: an old machine must not revoke the current login`,
+          );
+          assert.equal(store.activeServerId, 'server-1');
+          assert.equal(store.ready, true);
+          assert.equal(store.error, '');
+        } else {
+          assert.deepEqual(
+            calls.cleared,
+            ['https://example.com'],
+            `${failedRead}: a current API 401 must not be hidden by navigation`,
+          );
+          assert.equal(store.api, undefined);
+          assert.equal(store.screen, 'servers');
+          assert.match(store.error, /登录已失效/);
+        }
+      } finally {
+        complete.resolve({ data: [], nextCursor: null });
+        preview.resolve({ data: [], nextCursor: null });
+        await reading;
+        store.dispose();
+      }
+    }
+  }
+});
+
+test('Harmony foreground resume retries a warming network once and coalesces duplicate lifecycle callbacks', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate, gatewayError, liveReadError, calls } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 'thread';
+  store.snapshot = snapshot('cached history', 1);
+  store.draft = 'keep my unsent draft';
+  store.notice = 'Earlier send has an uncertain result';
+  const oldClient = store.client;
+  let attempts = 0;
+  const methods: string[] = [];
+  responses.bootstrap = async () => {
+    if (++attempts === 1) throw gatewayError(0);
+    return connectedBootstrap();
+  };
+  responses.command = async (method) => {
+    methods.push(method);
+    if (!attempts) throw liveReadError();
+    return JSON.stringify(snapshot('recovered history', 2));
+  };
+  responses.snapshot = async () => {
+    if (!attempts) throw gatewayError(0);
+    return snapshot('recovered history', 2);
+  };
+  try {
+    store.background();
+    store.onForeground();
+    store.onForeground();
+    await tick();
+    assert.equal(store.error, '', 'A transient network failure must not become a top banner');
+    assert.equal(attempts, 1, 'One real foreground transition starts one recovery probe');
+    assert.equal(store.syncing, true);
+    assert.equal(store.ready, false);
+    context.mock.timers.tick(500);
+    await tick();
+    await tick();
+    assert.equal(
+      calls.bootstrap.filter((call) => call.timeoutMs === 5000 && !call.includeProjects).length,
+      2,
+    );
+    assert.notEqual(store.client, oldClient, 'Resume replaces a potentially suspended socket');
+    assert.equal(store.snapshot?.items[0].text, 'recovered history');
+    assert.equal(store.error, '');
+    assert.equal(store.syncFailed, false);
+    assert.equal(store.ready, true);
+    assert.equal(store.draft, 'keep my unsent draft');
+    assert.equal(store.notice, 'Earlier send has an uncertain result');
+    assert.ok(methods.length > 0);
+    assert.ok(
+      methods.every((method) => method === 'thread.subscribe'),
+      'Recovery never replays mutations',
+    );
+  } finally {
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume reports persistent network failure only after its bounded retries', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate, gatewayError, calls } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 'thread';
+  store.snapshot = snapshot('cached history', 1);
+  const unavailable = gatewayError(0);
+  unavailable.message = 'The selected computer remains unavailable';
+  responses.bootstrap = async () => {
+    throw unavailable;
+  };
+  try {
+    store.background();
+    store.onForeground();
+    await tick();
+    assert.equal(store.error, '');
+    context.mock.timers.tick(500);
+    await tick();
+    assert.equal(store.error, '');
+    context.mock.timers.tick(1000);
+    await tick();
+    assert.equal(calls.bootstrap.length, 3);
+    assert.ok(calls.bootstrap.every((call) => call.timeoutMs === 5000 && !call.includeProjects));
+    assert.equal(store.error, unavailable.message);
+    assert.equal(store.syncFailed, true);
+    assert.equal(store.syncing, false);
+    assert.equal(store.ready, false);
+    assert.equal(store.snapshot?.items[0].text, 'cached history');
+    context.mock.timers.tick(20000);
+    await tick();
+    assert.equal(calls.bootstrap.length, 3, 'Recovery retries remain bounded');
+  } finally {
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume handles current authentication and non-network failures without retrying them', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    for (const status of [401, 403]) {
+      const { store, responses, activate, gatewayError, calls } = mockedStore();
+      activate();
+      store.screen = 'chat';
+      store.selected = 'thread';
+      store.snapshot = snapshot('cached history', 1);
+      const failure = gatewayError(status);
+      responses.bootstrap = async () => {
+        throw failure;
+      };
+      try {
+        store.background();
+        store.onForeground();
+        await tick();
+        await tick();
+        assert.equal(calls.bootstrap.length, 1);
+        if (status === 401) {
+          assert.deepEqual(calls.cleared, ['https://example.com']);
+          assert.equal(store.api, undefined);
+          assert.equal(store.screen, 'servers');
+          assert.match(store.error, /登录已失效/);
+        } else {
+          assert.equal(store.error, failure.message);
+          assert.notEqual(store.api, undefined);
+          assert.deepEqual(calls.cleared, []);
+        }
+        context.mock.timers.tick(2000);
+        await tick();
+        assert.equal(calls.bootstrap.length, 1);
+      } finally {
+        store.dispose();
+      }
+    }
+  } finally {
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume preserves an unrelated operation error and uncertain outcome notice', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate, gatewayError } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 'thread';
+  store.snapshot = snapshot('cached history', 1);
+  store.error = 'An explicit approval was rejected';
+  store.notice = 'An earlier send has an uncertain result';
+  let attempts = 0;
+  responses.bootstrap = async () => {
+    if (++attempts === 1) throw gatewayError(0);
+    return connectedBootstrap();
+  };
+  try {
+    store.background();
+    store.onForeground();
+    await tick();
+    assert.equal(store.error, 'An explicit approval was rejected');
+    context.mock.timers.tick(500);
+    await tick();
+    await tick();
+    assert.equal(store.ready, true);
+    assert.equal(store.error, 'An explicit approval was rejected');
+    assert.equal(store.notice, 'An earlier send has an uncertain result');
+  } finally {
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume ignores old bootstrap and catalog network failures after fresh recovery', async () => {
+  for (const stage of ['bootstrap', 'catalog']) {
+    const { store, responses, activate, gatewayError } = mockedStore();
+    activate();
+    store.mode = 'all';
+    store.live = stage !== 'bootstrap';
+    const oldBootstrap = deferred<Bootstrap>();
+    const oldCatalog = deferred<ThreadPageResult>();
+    let bootstrapReads = 0;
+    let catalogReads = 0;
+    const current = { ...snapshot('fresh catalog', 2).thread, title: 'Current list' };
+    responses.bootstrap = () =>
+      stage === 'bootstrap' && ++bootstrapReads === 1
+        ? oldBootstrap.promise
+        : Promise.resolve(connectedBootstrap());
+    responses.threads = () =>
+      stage === 'catalog' && ++catalogReads === 1
+        ? oldCatalog.promise
+        : Promise.resolve({ data: [current], nextCursor: null });
+    const oldRefresh = store.refresh();
+    try {
+      await tick();
+      store.background();
+      store.onForeground();
+      await tick();
+      await tick();
+      assert.equal(
+        store.threads[0]?.title,
+        'Current list',
+        `${stage}: old reads must not block recovery`,
+      );
+      if (stage === 'bootstrap') oldBootstrap.reject(gatewayError(0));
+      else oldCatalog.reject(gatewayError(0));
+      await oldRefresh;
+      await tick();
+      assert.equal(
+        store.error,
+        '',
+        `${stage}: obsolete network errors must not poison the new connection`,
+      );
+      assert.equal(store.threads[0]?.title, 'Current list');
+      assert.equal(store.ready, true);
+    } finally {
+      oldBootstrap.resolve(connectedBootstrap());
+      oldCatalog.resolve({ data: [], nextCursor: null });
+      await oldRefresh;
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony foreground resume clears a recovered catalog error without clearing another operation error', async () => {
+  const { store, responses, activate, gatewayError } = mockedStore();
+  activate();
+  store.mode = 'all';
+  const unavailable = gatewayError(0);
+  unavailable.message = 'The session catalog was temporarily unavailable';
+  responses.threads = async () => {
+    throw unavailable;
+  };
+  try {
+    await store.loadList();
+    assert.equal(store.error, unavailable.message);
+    const thread = { ...snapshot('current list', 2).thread, title: 'Current list' };
+    responses.threads = async () => ({ data: [thread], nextCursor: null });
+    store.background();
+    store.onForeground();
+    await tick();
+    await tick();
+    assert.equal(store.threads[0]?.title, 'Current list');
+    assert.equal(store.error, '');
+    store.error = 'An unrelated explicit operation failed';
+    store.background();
+    store.onForeground();
+    await tick();
+    await tick();
+    assert.equal(store.error, 'An unrelated explicit operation failed');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony foreground resume cancels scheduled retries when the user backgrounds or leaves the target', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    for (const leave of ['background', 'servers']) {
+      const { store, responses, activate, gatewayError, calls } = mockedStore();
+      activate();
+      store.screen = 'chat';
+      store.selected = 'thread';
+      store.snapshot = snapshot('cached history', 1);
+      responses.bootstrap = async () => {
+        throw gatewayError(0);
+      };
+      try {
+        store.background();
+        store.onForeground();
+        await tick();
+        if (leave === 'background') store.background();
+        else await store.showServers();
+        context.mock.timers.tick(2000);
+        await tick();
+        assert.equal(calls.bootstrap.length, 1, leave);
+        assert.equal(store.error, '', leave);
+      } finally {
+        store.dispose();
+      }
+    }
+  } finally {
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume cancels old search and workspace timers before preflight recovery', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate, gatewayError, calls } = mockedStore();
+  activate();
+  const firstProbe = deferred<Bootstrap>();
+  const secondProbe = deferred<Bootstrap>();
+  let probes = 0;
+  responses.bootstrap = () => (++probes === 1 ? firstProbe.promise : secondProbe.promise);
+  responses.workspaces = async () => {
+    throw gatewayError(0);
+  };
+  const changed = (seq: number): EventEnvelope => ({
+    type: 'event',
+    epoch: 'epoch',
+    seq,
+    event: { type: 'thread.changed', thread: snapshot(`activity ${seq}`, seq).thread },
+  });
+  try {
+    store.mode = 'all';
+    store.setSearch('pending search');
+    store.mode = 'workspaces';
+    store.search = '';
+    store.receive(changed(1));
+    store.background();
+    store.receive(changed(2));
+    store.onForeground();
+    await tick();
+    context.mock.timers.tick(1500);
+    await tick();
+    assert.equal(calls.workspaceReads.length, 0);
+    assert.equal(calls.threadReads.length, 0);
+    assert.equal(store.error, '');
+    firstProbe.reject(gatewayError(0));
+    await tick();
+    context.mock.timers.tick(500);
+    await tick();
+    assert.equal(probes, 2);
+    context.mock.timers.tick(1500);
+    await tick();
+    assert.equal(
+      calls.workspaceReads.length,
+      0,
+      'Old and background timers cannot bypass preflight',
+    );
+    assert.equal(calls.threadReads.length, 0);
+    assert.equal(store.error, '');
+  } finally {
+    responses.workspaces = async () => ({ data: [] });
+    firstProbe.resolve(connectedBootstrap());
+    secondProbe.resolve(connectedBootstrap());
+    await tick();
+    await tick();
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume retries a transient snapshot or catalog failure after successful preflight', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    for (const stage of ['snapshot', 'catalog']) {
+      const { store, responses, activate, gatewayError } = mockedStore();
+      activate();
+      store.mode = 'all';
+      if (stage === 'snapshot') {
+        store.screen = 'chat';
+        store.selected = 'thread';
+        store.snapshot = snapshot('cached history', 1);
+      }
+      let rounds = 0;
+      responses.bootstrap = async (timeoutMs) => {
+        if (timeoutMs === 5000) rounds++;
+        return connectedBootstrap();
+      };
+      const recovered = snapshot('fresh recovery', 4);
+      const failed = gatewayError(0);
+      failed.message = 'Read connection is still waking up';
+      responses.command = async () => {
+        if (rounds === 1) throw failed;
+        return JSON.stringify(recovered);
+      };
+      responses.snapshot = async () => {
+        if (rounds === 1) throw failed;
+        return recovered;
+      };
+      responses.threads = async () => {
+        if (rounds === 1) throw failed;
+        return { data: [recovered.thread], nextCursor: null };
+      };
+      try {
+        store.background();
+        store.onForeground();
+        await tick();
+        await tick();
+        assert.equal(rounds, 1, stage);
+        assert.equal(
+          store.error,
+          '',
+          `${stage}: preflight success must not end recovery too early`,
+        );
+        assert.equal(store.syncFailed, false, stage);
+        if (stage === 'snapshot') assert.equal(store.syncing, true);
+        context.mock.timers.tick(500);
+        await tick();
+        await tick();
+        assert.equal(rounds, 2, stage);
+        assert.equal(store.error, '', stage);
+        assert.equal(store.syncFailed, false, stage);
+        assert.equal(store.ready, true, stage);
+        if (stage === 'snapshot') assert.equal(store.snapshot?.items[0].text, 'fresh recovery');
+        else assert.deepEqual(store.threads, [recovered.thread]);
+      } finally {
+        store.dispose();
+      }
+    }
+  } finally {
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground resume bounds persistent snapshot and catalog failures after successful preflight', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    for (const stage of ['snapshot', 'catalog']) {
+      const { store, responses, activate, gatewayError } = mockedStore();
+      activate();
+      store.mode = 'all';
+      if (stage === 'snapshot') {
+        store.screen = 'chat';
+        store.selected = 'thread';
+        store.snapshot = snapshot('cached history', 1);
+      }
+      let rounds = 0;
+      responses.bootstrap = async (timeoutMs) => {
+        if (timeoutMs === 5000) rounds++;
+        return connectedBootstrap();
+      };
+      const failed = gatewayError(0);
+      failed.message = `Persistent ${stage} connection failure`;
+      responses.command = async () => {
+        throw failed;
+      };
+      responses.snapshot = async () => {
+        throw failed;
+      };
+      responses.threads = async () => {
+        throw failed;
+      };
+      try {
+        store.background();
+        store.onForeground();
+        await tick();
+        await tick();
+        assert.equal(store.error, '', stage);
+        context.mock.timers.tick(500);
+        await tick();
+        await tick();
+        assert.equal(store.error, '', stage);
+        context.mock.timers.tick(1000);
+        await tick();
+        await tick();
+        assert.equal(rounds, 3, stage);
+        assert.equal(store.error, failed.message, stage);
+        assert.equal(store.syncFailed, true, stage);
+        assert.equal(store.syncing, false, stage);
+        context.mock.timers.tick(20000);
+        await tick();
+        assert.equal(rounds, 3, `${stage}: failed reads must not start an unbounded recovery loop`);
+      } finally {
+        store.dispose();
+      }
+    }
+  } finally {
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony foreground chat recovery clears only its failed synchronization banner', async () => {
+  const { store, responses, activate, gatewayError } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 'thread';
+  store.snapshot = snapshot('cached history', 1);
+  const unavailable = gatewayError(0);
+  unavailable.message = '当前会话电脑暂时无法连接';
+  responses.command = async () => {
+    throw unavailable;
+  };
+  try {
+    await store.refresh();
+    assert.equal(store.syncFailed, true);
+    assert.equal(store.error, unavailable.message);
+    store.notice = 'Earlier send has an uncertain result';
+    responses.command = async () => JSON.stringify(snapshot('recovered history', 2));
+    store.background();
+    store.onForeground();
+    await tick();
+    await store.refresh();
+    assert.equal(store.error, '');
+    assert.equal(store.syncFailed, false);
+    assert.equal(store.notice, 'Earlier send has an uncertain result');
+    assert.equal(store.snapshot?.items[0].text, 'recovered history');
+    store.error = 'An earlier explicit operation failed';
+    store.background();
+    store.onForeground();
+    await tick();
+    await store.refresh();
+    assert.equal(store.error, 'An earlier explicit operation failed');
+    assert.equal(store.notice, 'Earlier send has an uncertain result');
+  } finally {
+    store.dispose();
+  }
+});
+
 test('Harmony chat refresh bypasses stalled catalogs and keeps command notices while synchronizing', async () => {
   const { store, responses, activate } = mockedStore();
   activate();
@@ -5312,6 +6614,119 @@ test('Harmony homepage groups all saved Servers and bounds foreground polling to
       'Overview polling must not select a machine or open a live socket',
     );
   } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony machine overview treats unreachable computers normally until the current machine is opened', async () => {
+  const { store, responses, context, gatewayError } = mockedStore();
+  const reachableTargets = responses.targets;
+  const offline = gatewayError(0);
+  offline.message = '无法连接电脑，请检查网络。';
+  try {
+    await store.initialize(context);
+    const server = store.servers.find((entry) => entry.profile.id === 'server-a')!;
+    const cachedTarget = server.targets[0];
+    responses.targets = async () => {
+      throw offline;
+    };
+    await store.refreshOverview();
+    assert.equal(store.screen, 'servers');
+    assert.equal(store.error, '');
+    assert.equal(server.error, offline.message, 'The raw reason remains available for diagnostics');
+    assert.equal(server.targets[0], cachedTarget, 'Normal offline state keeps the known machines');
+    assert.equal(
+      machineOverview.connectionOverviewLabel(
+        !!server.profile.cookie,
+        !!server.error,
+        server.loading,
+        server.targets.length,
+      ),
+      '暂未连接',
+    );
+    assert.deepEqual(
+      machineOverview.machineOverviewStatus(cachedTarget, !!server.profile.cookie && !server.error),
+      { label: '状态未更新', connected: false },
+    );
+
+    responses.bootstrap = async () => {
+      throw offline;
+    };
+    await store.chooseTarget('server-a', cachedTarget.id);
+    assert.equal(store.screen, 'threads');
+    assert.equal(store.activeServerId, 'server-a');
+    assert.equal(
+      store.error,
+      offline.message,
+      'Opening this machine makes its connection failure actionable',
+    );
+
+    await store.showServers();
+    await store.refreshOverview();
+    assert.equal(store.screen, 'servers');
+    assert.equal(store.error, '', 'Leaving the machine removes its active connection warning');
+    assert.equal(store.api, undefined);
+
+    responses.targets = reachableTargets;
+    await store.refreshOverview();
+    assert.equal(server.error, '');
+    assert.equal(server.targets[0], cachedTarget);
+    assert.deepEqual(
+      machineOverview.machineOverviewStatus(cachedTarget, !!server.profile.cookie && !server.error),
+      { label: '已连接', connected: true },
+    );
+    assert.equal(store.error, '');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony a late inactive Server probe remains on its machine card during foreground chat recovery', async () => {
+  const { store, responses, savedSessions, context, gatewayError } = mockedStore();
+  savedSessions.set('https://offline.example', {
+    origin: 'https://offline.example',
+    cookie: `codex_phone=${token}`,
+    deviceName: '手机',
+  });
+  const inactive = deferred<{ data: NativeTarget[] }>();
+  let inactiveReads = 0;
+  const defaultTargets = responses.targets;
+  responses.targets = (origin) => {
+    if (origin === 'https://offline.example') {
+      inactiveReads++;
+      return inactive.promise;
+    }
+    return defaultTargets(origin);
+  };
+  const initializing = store.initialize(context);
+  try {
+    await tick();
+    await store.chooseTarget('server-a', 'local');
+    await store.chooseThread('thread');
+    inactive.reject(gatewayError(0));
+    await initializing;
+    assert.notEqual(
+      store.servers.find((entry) => entry.profile.origin === 'https://offline.example')?.error,
+      '',
+    );
+    assert.equal(store.error, '');
+    assert.equal(store.ready, true);
+    store.background();
+    store.onForeground();
+    await tick();
+    await store.refresh();
+    assert.equal(
+      inactiveReads,
+      1,
+      'Chat foreground recovery must not re-probe other saved computers',
+    );
+    assert.equal(store.error, '');
+    assert.equal(store.activeServerId, 'server-a');
+    assert.equal(store.snapshot?.thread.id, 'thread');
+    assert.equal(store.ready, true);
+  } finally {
+    inactive.resolve({ data: [] });
+    await initializing;
     store.dispose();
   }
 });
@@ -7261,24 +8676,37 @@ test('Harmony rename verification replays newer title events over an older HTTP 
 
 test('Harmony late list and workspace page reads preserve confirmed renames and pagination', async () => {
   for (const fromEvent of [false, true]) {
-    const { store, responses, activate } = mockedStore();
+    const { store, responses, activate, calls } = mockedStore();
     activate();
     const listRead = deferred<ThreadPageResult>();
     const pageRead = deferred<ThreadPageResult>();
+    const renameRead = deferred<string>();
+    let renaming: Promise<boolean> | undefined;
     const old = snapshot('active', 4).thread;
     const other = { ...old, id: 'other', title: 'Other' };
     responses.command = async (method) =>
-      method === 'thread.rename'
-        ? JSON.stringify({ thread: { ...old, title: 'Renamed' } })
-        : JSON.stringify(snapshot('active', 4));
+      method === 'thread.rename' ? renameRead.promise : JSON.stringify(snapshot('active', 4));
     responses.threads = async (_search, cwd) => (cwd ? pageRead.promise : listRead.promise);
     try {
       await store.chooseThread('thread');
       store.mode = 'all';
       store.threads = [old];
       store.expandedWorkspaces = ['/repo'];
-      const listing = store.loadList();
+      if (!fromEvent) {
+        store.beginRename();
+        store.renameName = 'Renamed';
+        renaming = store.renameThread();
+      }
+      // The rename can complete after the user returns to the browser. Only
+      // browser pages issue directory reads; chat itself must not start one.
+      store.backToThreads();
+      const listing = store.refreshTask;
+      assert.ok(listing);
+      await tick();
+      assert.equal(store.screen, 'threads');
+      assert.ok(calls.threadReads.some((read) => !read.indexed && read.cwd === undefined));
       const expanding = store.loadWorkspaceThreads('/repo');
+      assert.ok(calls.threadReads.some((read) => !read.indexed && read.cwd === '/repo'));
       if (fromEvent) {
         store.receive({
           type: 'event',
@@ -7290,9 +8718,14 @@ test('Harmony late list and workspace page reads preserve confirmed renames and 
           },
         });
       } else {
-        store.beginRename();
-        store.renameName = 'Renamed';
-        assert.equal(await store.renameThread(), true);
+        renameRead.resolve(JSON.stringify({ thread: { ...old, title: 'Renamed' } }));
+        assert.equal(
+          await renaming,
+          false,
+          'The completed rename must not reopen a sheet after leaving chat',
+        );
+        assert.equal(store.renameState, '');
+        assert.equal(store.snapshot!.thread.title, 'Renamed');
       }
       listRead.resolve({ data: [old, other], nextCursor: 'list-more' });
       pageRead.resolve({ data: [old, other], nextCursor: 'page-more' });
@@ -7318,6 +8751,8 @@ test('Harmony late list and workspace page reads preserve confirmed renames and 
         'An update before the read cannot permanently override later server data',
       );
     } finally {
+      renameRead.resolve(JSON.stringify({ thread: { ...old, title: 'Renamed' } }));
+      await renaming;
       listRead.resolve({ data: [], nextCursor: null });
       pageRead.resolve({ data: [], nextCursor: null });
       store.dispose();
@@ -8195,6 +9630,24 @@ test('Harmony streams one timeline update per text batch and ignores unrelated l
     });
     assert.equal(changed, 1);
     assert.equal(store.snapshot.thread.title, 'new title');
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 105,
+      event: {
+        type: 'thread.changed',
+        thread: {
+          ...store.snapshot.thread,
+          lastActivityAt:
+            (store.snapshot.thread.lastActivityAt || store.snapshot.thread.updatedAt) + 1,
+        },
+      },
+    });
+    assert.equal(
+      changed,
+      2,
+      'New activity must allow the visible tail to acknowledge its read state',
+    );
   } finally {
     store.dispose();
     context.mock.timers.reset();

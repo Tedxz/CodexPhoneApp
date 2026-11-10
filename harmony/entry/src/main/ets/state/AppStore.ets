@@ -13,6 +13,7 @@ import { parseWorkspacePins, workspacePinsKey } from '../model/Workspaces';
 import { WorkspaceVisibilityTracker } from '../model/WorkspaceVisibility';
 import { ThreadVisibilityOverride, parseThreadVisibility, setThreadVisibility, threadHiddenReason, threadVisibilityKey, visibleThreads,
   workspaceHasVisibleThreads } from '../model/ThreadVisibility';
+import { ThreadReadCheckpoint, ThreadReadState, threadReadKey, threadActivityAt, parseThreadReadState, markThreadRead, mergeThreadReadStates } from '../model/ThreadReadState';
 import { GatewayApi, GatewayError } from '../transport/GatewayApi';
 import { NativeLiveClient, LiveHandlers, LiveReadError, LiveCommandError } from '../transport/NativeLiveClient';
 import { describeSync, SyncView } from '../model/Sync';
@@ -171,6 +172,10 @@ export class AppStore {
   threads: ThreadSummary[] = [];
   threadVisibility: ThreadVisibilityOverride[] = [];
   questionDismissals: QuestionDismissal[] = [];
+  private threadReadState: ThreadReadState | undefined = undefined;
+  private threadReadIndex: Map<string, number> = new Map();
+  private threadReadMemory: Map<string, ThreadReadState> = new Map();
+  private threadReadWritable: boolean = false;
   showHidden: boolean = false;
   visibilityNow: number = Date.now();
   workspaces: WorkspaceSummary[] = [];
@@ -224,6 +229,11 @@ export class AppStore {
   private formVersion: number = 0;
   private switchVersion: number = 0;
   private foregroundActive: boolean = true;
+  private foregroundVersion: number = 0;
+  private foregroundRetryTimer: number = -1;
+  private foregroundRetryResolve: (() => void) | undefined = undefined;
+  private foregroundRecoveryVersion: number = -1;
+  private foregroundRecoveryError: Error | undefined = undefined;
   private quotaTimer: number = -1;
   private quotaVersion: number = 0;
   private visibilityTimer: number = -1;
@@ -232,6 +242,7 @@ export class AppStore {
   private drafts: preferences.Preferences | undefined = undefined;
   private browserPreferences: preferences.Preferences | undefined = undefined;
   private pinWriteTask: Promise<void> = Promise.resolve();
+  private browserModeVersion: number = 0;
   private vault: SessionVault = new SessionVault();
   private api: GatewayApi | undefined = undefined;
   private identifiedApi: GatewayApi | undefined = undefined;
@@ -259,6 +270,7 @@ export class AppStore {
   private background: () => void = () => {
     this.flushPendingDeltas();
     this.foregroundActive = false;
+    this.invalidateForegroundReads();
     clearTimeout(this.overviewTimer);
     clearTimeout(this.quotaTimer);
     clearTimeout(this.visibilityTimer);
@@ -266,6 +278,33 @@ export class AppStore {
   };
 
   get ready(): boolean { return this.live && this.boot?.connection.connected === true && (this.screen !== 'chat' || (!this.draftLoading && !this.previewOnly && !this.syncing && !this.syncFailed && !this.historyOnly)); }
+  isThreadUnread(thread: ThreadSummary): boolean {
+    if (!this.threadReadState) return false;
+    return threadActivityAt(thread) > (this.threadReadIndex.get(thread.id) ?? this.threadReadState.baselineAt);
+  }
+  markCurrentThreadRead(scope: string): void {
+    if (!scope || scope !== this.chatScope || this.screen !== 'chat' || !this.foregroundActive ||
+      this.previewOnly || this.loading || this.syncing || this.syncFailed || !this.threadReadState ||
+      !this.snapshot || this.snapshot.thread.id !== this.selected) return;
+    const next = markThreadRead(this.threadReadState, this.snapshot.thread);
+    if (next === this.threadReadState) return;
+    this.threadReadState = next;
+    this.threadReadIndex.set(this.snapshot.thread.id, threadActivityAt(this.snapshot.thread));
+    const key = threadReadKey(this.activeServerId, this.activeTargetId);
+    this.threadReadMemory.set(key, next);
+    if (this.threadReadWritable) this.saveThreadReadState(key, next);
+  }
+  private saveThreadReadState(key: string, state: ThreadReadState): void {
+    const value = JSON.stringify(state);
+    this.pinWriteTask = this.pinWriteTask.then(async () => {
+      if (!this.browserPreferences) return;
+      await this.browserPreferences.put(key, value);
+      await this.browserPreferences.flush();
+    }).catch(() => {
+      // Reading is still acknowledged for this process; optional badge storage
+      // must not replace a send/approval result with a global warning.
+    });
+  }
   get notificationStatus(): string {
     if (!this.notificationsEnabled) return '提醒已关闭';
     return this.notificationsAuthorized ? '系统通知已允许' : '尚未允许系统通知';
@@ -767,6 +806,10 @@ export class AppStore {
   }
   get hasSavedConnection(): boolean { return !!this.api?.cookie; }
   get projects(): Project[] { return this.boot?.projects || []; }
+  get targetTitle(): string {
+    const server = this.servers.find((item: ServerEntry) => item.profile.id === this.activeServerId);
+    return server?.targets.find((item: TargetSummary) => item.id === this.activeTargetId)?.name || this.activeTargetId || '本机';
+  }
   get contextTitle(): string {
     const server = this.servers.find((item: ServerEntry) => item.profile.id === this.activeServerId);
     const target = server?.targets.find((item: TargetSummary) => item.id === this.activeTargetId);
@@ -795,6 +838,7 @@ export class AppStore {
   }
 
   dispose(): void {
+    this.invalidateForegroundReads();
     this.flushPendingDeltas();
     this.snapshotCache.clear();
     this.workspaceReads.clear();
@@ -819,14 +863,112 @@ export class AppStore {
   }
 
   onForeground(): void {
+    const resumed = !this.foregroundActive;
     this.foregroundActive = true;
     this.clearVisibleThreadNotifications();
     void this.notifications.refreshPermission();
     void this.openNotification();
     this.startVisibilityClock();
-    if (this.checked) void this.refreshOverview();
-    this.client?.connect();
-    void this.refresh();
+    if (this.screen === 'servers') {
+      if (this.checked) void this.refreshOverview();
+      return;
+    }
+    // Ability and page lifecycle callbacks can both announce the same resume.
+    if (!resumed || !this.api || this.screen === 'pair') return;
+    void this.resumeForeground(this.api, this.authVersion, this.foregroundVersion);
+  }
+
+  private invalidateForegroundReads(): void {
+    this.foregroundVersion++;
+    this.foregroundRecoveryVersion = -1;
+    this.foregroundRecoveryError = undefined;
+    this.syncGeneration++;
+    this.listVersion++;
+    this.listBusy = false;
+    this.refreshTask = undefined;
+    this.refreshAgain = false;
+    this.refreshListScope = '';
+    clearTimeout(this.searchTimer);
+    clearTimeout(this.workspaceTimer);
+    this.workspaceTimer = -1;
+    clearTimeout(this.foregroundRetryTimer);
+    this.foregroundRetryTimer = -1;
+    const resolve = this.foregroundRetryResolve;
+    this.foregroundRetryResolve = undefined;
+    resolve?.();
+  }
+
+  private async resumeForeground(api: GatewayApi, revision: number, version: number): Promise<void> {
+    const current = (): boolean => this.foregroundActive && version === this.foregroundVersion &&
+      revision === this.authVersion && api === this.api && this.screen !== 'servers' && this.screen !== 'pair';
+    // A socket retained by NetworkKit can be stale even when no close event was
+    // delivered in the background. Retire it; pending writes remain uncertain.
+    const previous = this.client;
+    this.client = undefined;
+    this.live = false;
+    previous?.close();
+    if (this.error === this.syncError) this.error = '';
+    this.syncError = '';
+    this.syncFailed = false;
+    this.foregroundRecoveryVersion = version;
+    if (this.screen === 'chat') this.syncing = true;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!current()) return;
+      this.foregroundRecoveryError = undefined;
+      try {
+        // Allow Wi-Fi/VPN to resume before starting catalogs and subscriptions.
+        const boot = await api.bootstrap(5000, false);
+        if (!current()) return;
+        this.boot = { device: boot.device, capabilities: boot.capabilities, connection: boot.connection,
+          projects: this.boot?.projects || boot.projects,
+          projectsWarning: this.boot ? this.boot.projectsWarning : boot.projectsWarning };
+        const client = this.client as NativeLiveClient | undefined;
+        if (client) client.connect();
+        else this.connectLive(api, revision);
+        await this.refresh(this.boot);
+        // A socket opening during the history fallback can queue its fresh
+        // snapshot. Finish that pass before deciding whether recovery failed.
+        while (current() && this.refreshTask) await this.refreshTask;
+        if (!current()) return;
+        const recoveryError = this.foregroundRecoveryError as Error | undefined;
+        if (recoveryError) throw recoveryError;
+        this.foregroundRecoveryVersion = -1;
+        return;
+      } catch (caught) {
+        const error = caught as Error;
+        if (revision === this.authVersion && api === this.api && error instanceof GatewayError && error.status === 401) {
+          await this.fail(error as Error);
+          return;
+        }
+        if (!current()) return;
+        if (!(error instanceof GatewayError) || error.status !== 0 || attempt === 2) {
+          this.foregroundRecoveryVersion = -1;
+          this.foregroundRecoveryError = undefined;
+          this.syncing = false;
+          this.syncFailed = true;
+          this.syncError = error.message;
+          await this.fail(error as Error);
+          return;
+        }
+        await new Promise<void>((resolve) => {
+          this.foregroundRetryResolve = resolve;
+          this.foregroundRetryTimer = setTimeout(() => {
+            this.foregroundRetryTimer = -1;
+            this.foregroundRetryResolve = undefined;
+            resolve();
+          }, (attempt + 1) * 500);
+        });
+      }
+    }
+  }
+
+  private deferForegroundNetworkFailure(error: Error): boolean {
+    if (!this.foregroundActive || this.foregroundRecoveryVersion !== this.foregroundVersion ||
+      !(error instanceof GatewayError) || error.status !== 0) return false;
+    this.foregroundRecoveryError = error as Error;
+    this.syncFailed = false;
+    if (this.screen === 'chat') this.syncing = true;
+    return true;
   }
 
   editServer(id: string = ''): void {
@@ -998,24 +1140,65 @@ export class AppStore {
     this.activeTargetId = targetId;
     this.endpoint = entry.profile.origin;
     this.screen = 'threads';
+    const modeVersion = this.browserModeVersion;
+    const readKey = threadReadKey(serverId, targetId);
+    const firstReadAt = Date.now();
     const api = new GatewayApi(entry.profile.origin, entry.profile.cookie, targetId, entry.legacy);
     const revision = this.authVersion;
     try {
       let rawPins: preferences.ValueType = '[]';
       let rawVisibility: preferences.ValueType = '[]';
       let rawDismissals: preferences.ValueType = '[]';
+      let rawMode: preferences.ValueType = 'workspaces';
+      let rawReadState: preferences.ValueType = '';
+      let readStateLoaded = false;
       try {
         await this.pinWriteTask;
-        rawPins = await this.browserPreferences?.get(workspacePinsKey(serverId, targetId), '[]') || '[]';
-        rawVisibility = await this.browserPreferences?.get(threadVisibilityKey(serverId, targetId), '[]') || '[]';
-        rawDismissals = await this.browserPreferences?.get(questionDismissalsKey(serverId, targetId), '[]') || '[]';
+        const prefs = this.browserPreferences;
+        if (prefs) {
+          let readFailed = false;
+          const readPreference = async (key: string, fallback: string): Promise<preferences.ValueType> => {
+            try { return await prefs.get(key, fallback); }
+            catch { readFailed = true; return fallback; }
+          };
+          const saved: preferences.ValueType[] = await Promise.all([
+            readPreference(workspacePinsKey(serverId, targetId), '[]'),
+            readPreference(threadVisibilityKey(serverId, targetId), '[]'),
+            readPreference(questionDismissalsKey(serverId, targetId), '[]'),
+            readPreference(this.browserModeKey(serverId, targetId), 'workspaces'),
+            prefs.get(readKey, '').then((value: preferences.ValueType): preferences.ValueType => {
+              readStateLoaded = true;
+              return value;
+            }).catch((): preferences.ValueType => { readFailed = true; return ''; })
+          ]);
+          rawPins = saved[0];
+          rawVisibility = saved[1];
+          rawDismissals = saved[2];
+          rawMode = saved[3];
+          rawReadState = saved[4];
+          if (readFailed && switching === this.switchVersion) this.notice = '无法读取部分列表偏好设置，会话仍可正常使用。';
+        }
       } catch {
-        if (switching === this.switchVersion) this.notice = '无法读取路径排序、隐藏和问题忽略设置，会话仍可正常使用。';
+        if (switching === this.switchVersion) this.notice = '无法读取列表偏好设置，会话仍可正常使用。';
       }
       if (switching !== this.switchVersion) return;
+      if (modeVersion === this.browserModeVersion) this.mode = rawMode === 'all' ? 'all' : 'workspaces';
       this.workspacePins = parseWorkspacePins(typeof rawPins === 'string' ? rawPins : '[]');
       this.threadVisibility = parseThreadVisibility(typeof rawVisibility === 'string' ? rawVisibility : '[]');
       this.questionDismissals = parseQuestionDismissals(typeof rawDismissals === 'string' ? rawDismissals : '[]');
+      const cachedReadState = this.threadReadMemory.get(readKey);
+      const storedReadState = readStateLoaded && typeof rawReadState === 'string' ?
+        (rawReadState === '' ? { baselineAt: firstReadAt, read: [] } as ThreadReadState : parseThreadReadState(rawReadState)) : undefined;
+      this.threadReadState = storedReadState ?
+        (cachedReadState ? mergeThreadReadStates(storedReadState, cachedReadState) : storedReadState) : cachedReadState;
+      this.threadReadWritable = storedReadState !== undefined;
+      this.threadReadIndex = new Map();
+      this.threadReadState?.read.forEach((checkpoint: ThreadReadCheckpoint) => this.threadReadIndex.set(checkpoint.id, checkpoint.activityAt));
+      if (this.threadReadState) {
+        this.threadReadMemory.set(readKey, this.threadReadState);
+        if (this.threadReadWritable && JSON.stringify(this.threadReadState) !== rawReadState)
+          this.saveThreadReadState(readKey, this.threadReadState);
+      }
       if (initialThreadId && notificationVersion !== this.notificationNavigation) return;
       await this.activate(api, initialThreadId, notificationVersion);
       if (this.api === api && switching === this.switchVersion) {
@@ -1075,11 +1258,19 @@ export class AppStore {
   }
 
   private async loadModels(api: GatewayApi, revision: number): Promise<void> {
+    const foreground = this.foregroundVersion;
+    const screen = this.screen;
+    const selection = this.selectionVersion;
     try {
       const models = await api.models();
-      if (revision === this.authVersion && api === this.api) this.models = models.data;
+      if (revision === this.authVersion && api === this.api && foreground === this.foregroundVersion) this.models = models.data;
     } catch (caught) {
-      if (revision === this.authVersion && api === this.api) await this.fail(caught as Error);
+      if (revision !== this.authVersion || api !== this.api) return;
+      const unauthorized = caught instanceof GatewayError && caught.status === 401;
+      // Optional model metadata must not turn a healthy conversation into a global error.
+      if (unauthorized || (foreground === this.foregroundVersion && this.foregroundActive &&
+        screen !== 'chat' && screen === this.screen && selection === this.selectionVersion))
+        await this.fail(caught as Error);
     }
   }
 
@@ -1142,6 +1333,7 @@ export class AppStore {
   }
 
   async refresh(authenticatedBoot?: Bootstrap): Promise<void> {
+    if (!this.foregroundActive) return;
     if (!this.api || this.screen === 'servers') { await this.refreshOverview(); return; }
     if (this.refreshTask) { this.refreshAgain = true; return this.refreshTask; }
     const revision = this.authVersion;
@@ -1165,6 +1357,7 @@ export class AppStore {
     const api = this.api;
     if (!api) return;
     const selection = this.selectionVersion;
+    const foreground = this.foregroundVersion;
     let expectedSnapshotVersion = this.snapshotVersion;
     if (this.screen === 'chat' && this.selected) this.syncing = true;
     try {
@@ -1178,9 +1371,9 @@ export class AppStore {
       let boot = authenticatedBoot;
       if (!boot) {
         boot = await api.bootstrap(60000, false);
-        if (revision !== this.authVersion) return;
+        if (revision !== this.authVersion || selection !== this.selectionVersion || foreground !== this.foregroundVersion) return;
         await this.identifyClient(api, boot, revision);
-        if (revision !== this.authVersion) return;
+        if (revision !== this.authVersion || selection !== this.selectionVersion || foreground !== this.foregroundVersion) return;
         // Lightweight bootstrap must not replace a full creation catalog,
         // including one that completed while this request was in flight.
         this.boot = { device: boot.device, capabilities: boot.capabilities, connection: boot.connection,
@@ -1197,18 +1390,25 @@ export class AppStore {
         expectedSnapshotVersion = this.snapshotVersion + 1;
         await this.syncSnapshot();
       }
-      if (revision !== this.authVersion) return;
+      if (revision !== this.authVersion || foreground !== this.foregroundVersion) return;
       // Chat recovery must not wait for unrelated directory/model requests.
       // Those catalogs are refreshed on target entry and when returning to the list.
       if (this.screen === 'chat') return;
       await this.loadList(undefined, true);
-      if (revision !== this.authVersion) return;
+      if (revision !== this.authVersion || selection !== this.selectionVersion || foreground !== this.foregroundVersion) return;
       const models = await api.models();
-      if (revision !== this.authVersion) return;
+      if (revision !== this.authVersion || foreground !== this.foregroundVersion) return;
       this.models = models.data;
     } catch (caught) {
-      if (revision === this.authVersion && selection === this.selectionVersion && expectedSnapshotVersion === this.snapshotVersion) {
-        if (this.screen === 'chat') { this.syncFailed = true; this.syncing = false; this.syncError = (caught as Error).message; }
+      if (revision === this.authVersion && api === this.api && caught instanceof GatewayError && caught.status === 401) {
+        await this.fail(caught as Error);
+        return;
+      }
+      if (revision === this.authVersion && selection === this.selectionVersion && foreground === this.foregroundVersion &&
+        this.foregroundActive && expectedSnapshotVersion === this.snapshotVersion) {
+        if (this.deferForegroundNetworkFailure(caught as Error)) return;
+        if (this.screen === 'chat') { this.syncFailed = true; this.syncing = false; }
+        this.syncError = (caught as Error).message;
         await this.fail(caught as Error);
       }
     }
@@ -1247,7 +1447,7 @@ export class AppStore {
           .sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
       }
       this.workspacePages = this.workspacePages.slice();
-      if (this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && this.workspaceTimer < 0) {
+      if (this.foregroundActive && this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && this.workspaceTimer < 0) {
         this.workspaceTimer = setTimeout(() => {
           this.workspaceTimer = -1;
           if (this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && !this.listBusy) void this.loadList();
@@ -1271,7 +1471,9 @@ export class AppStore {
       this.snapshot = next;
       this.reconcileAsyncAnswers();
       this.reconcileRequestSubmissions();
-      if (next?.items !== before?.items || next?.pendingRequests !== before?.pendingRequests) this.onTimelineChanged();
+      if (next?.items !== before?.items || next?.pendingRequests !== before?.pendingRequests ||
+        (event.type === 'thread.changed' && next && before && next.thread.id === this.selected &&
+          threadActivityAt(next.thread) > threadActivityAt(before.thread))) this.onTimelineChanged();
       if (event.type === 'item.updated') void this.cacheImages();
     }
   }
@@ -1299,11 +1501,28 @@ export class AppStore {
 
   setMode(mode: string): void {
     const nextMode = mode === 'all' ? 'all' : 'workspaces';
+    this.saveBrowserMode(nextMode);
     if (this.mode === nextMode && this.workspace === null) return;
     this.mode = nextMode;
     this.workspace = null;
     this.search = '';
     this.invalidateList(false);
+  }
+  private browserModeKey(serverId: string, targetId: string): string {
+    return `codex-phone:browser-mode:v1:${JSON.stringify([serverId, targetId])}`;
+  }
+  private saveBrowserMode(mode: string): void {
+    this.browserModeVersion++;
+    if (!this.activeServerId || !this.activeTargetId) return;
+    const key = this.browserModeKey(this.activeServerId, this.activeTargetId);
+    const switching = this.switchVersion;
+    this.pinWriteTask = this.pinWriteTask.then(async () => {
+      if (!this.browserPreferences) throw new Error('本地存储尚未准备好');
+      await this.browserPreferences.put(key, mode);
+      await this.browserPreferences.flush();
+    }).catch(() => {
+      if (switching === this.switchVersion) this.notice = '列表切换已生效，但未能保存到设备。';
+    });
   }
   toggleWorkspacePin(cwd: string): void {
     this.workspacePins = this.workspacePins.includes(cwd)
@@ -1441,6 +1660,7 @@ export class AppStore {
     }
   }
   selectWorkspace(cwd: string | null): void {
+    if (this.mode !== 'workspaces') this.saveBrowserMode('workspaces');
     this.mode = 'workspaces';
     this.workspace = cwd;
     this.search = '';
@@ -1457,7 +1677,7 @@ export class AppStore {
     this.nextThreads = '';
     this.error = '';
     clearTimeout(this.searchTimer);
-    if (!this.boot?.connection.connected) { this.listBusy = false; return; }
+    if (this.screen !== 'threads' || !this.boot?.connection.connected) { this.listBusy = false; return; }
     this.listBusy = true;
     if (debounce) this.searchTimer = setTimeout(() => { void this.loadList(); }, 250);
     else void this.loadList();
@@ -1466,15 +1686,18 @@ export class AppStore {
     if (this.nextThreads && !this.listBusy) await this.loadList(this.nextThreads);
   }
   private async loadList(cursor?: string, refreshExpanded: boolean = false): Promise<void> {
+    if (this.screen !== 'threads' || !this.foregroundActive) { this.listBusy = false; return; }
     const api = this.api;
     if (!api || !this.boot?.connection.connected) { this.listBusy = false; return; }
+    const revision = this.authVersion;
     const startedAt = Date.now();
     const version = ++this.listVersion;
     const nameRevision = this.threadNameRevision;
-    const isCurrent = (): boolean => version === this.listVersion && api === this.api;
+    const isCurrent = (): boolean => version === this.listVersion && api === this.api && this.screen === 'threads';
     let complete = false;
     const previewFailure = (caught: Error): void => {
-      if (isCurrent() && caught instanceof GatewayError && caught.status === 401) void this.expired();
+      if (revision === this.authVersion && api === this.api && caught instanceof GatewayError && caught.status === 401)
+        void this.expired();
     };
     this.visibilityNow = Date.now();
     this.listBusy = true;
@@ -1523,9 +1746,21 @@ export class AppStore {
         this.threads = cursor ? [...this.threads, ...incoming.filter((item: ThreadSummary) => !this.threads.some((old: ThreadSummary) => old.id === item.id))] : incoming;
         this.nextThreads = result.nextCursor || '';
       }
+      if (isCurrent()) {
+        this.foregroundRecoveryError = undefined;
+        if (this.error === this.syncError) this.error = '';
+        this.syncError = '';
+        this.syncFailed = false;
+      }
     } catch (caught) {
       complete = true;
-      if (isCurrent()) await this.fail(caught as Error);
+      if (caught instanceof GatewayError && caught.status === 401) {
+        if (revision === this.authVersion && api === this.api) await this.fail(caught as Error);
+      } else if (isCurrent()) {
+        if (this.deferForegroundNetworkFailure(caught as Error)) return;
+        this.syncError = (caught as Error).message;
+        await this.fail(caught as Error);
+      }
     } finally {
       complete = true;
       if (isCurrent()) this.listBusy = false;
@@ -1534,6 +1769,15 @@ export class AppStore {
 
   async chooseThread(id: string): Promise<void> {
     this.flushPendingDeltas();
+    // Leave catalog requests behind; their late failures and deadlines do not belong to the chat.
+    this.listVersion++;
+    this.listBusy = false;
+    clearTimeout(this.searchTimer);
+    clearTimeout(this.workspaceTimer);
+    this.workspaceTimer = -1;
+    this.refreshTask = undefined;
+    this.refreshAgain = false;
+    this.refreshListScope = '';
     const selection = ++this.selectionVersion;
     const revision = this.authVersion;
     const saving = this.flushDraft();
@@ -1709,6 +1953,7 @@ export class AppStore {
         this.historyOnly = historyOnly;
         this.lastSyncedAt = Date.now();
         this.syncFailed = false;
+        this.foregroundRecoveryError = undefined;
         if (this.error === this.syncError) this.error = '';
         this.syncError = '';
         this.onTimelineChanged();
@@ -2222,10 +2467,18 @@ export class AppStore {
     const api = this.api;
     if (!api) return;
     const revision = this.authVersion;
+    const screen = this.screen;
+    const selection = this.selectionVersion;
+    const foreground = this.foregroundVersion;
     try {
       const result = await api.devices();
-      if (revision === this.authVersion) this.devices = result.data;
-    } catch (caught) { if (revision === this.authVersion) await this.fail(caught as Error); }
+      if (revision === this.authVersion && foreground === this.foregroundVersion) this.devices = result.data;
+    } catch (caught) {
+      if (revision !== this.authVersion || api !== this.api) return;
+      if ((caught instanceof GatewayError && caught.status === 401) ||
+        (foreground === this.foregroundVersion && this.foregroundActive &&
+          screen === this.screen && selection === this.selectionVersion)) await this.fail(caught as Error);
+    }
   }
   async revokeDevice(id: string): Promise<void> {
     const api = this.api;
@@ -2281,6 +2534,7 @@ export class AppStore {
   }
 
   private async leaveContext(): Promise<void> {
+    this.invalidateForegroundReads();
     this.flushPendingDeltas();
     this.snapshotCache.clear();
     const draftSaved = this.flushDraft();
@@ -2314,6 +2568,9 @@ export class AppStore {
     this.permissionOptionsVersion++;
     this.threads = [];
     this.threadVisibility = [];
+    this.threadReadState = undefined;
+    this.threadReadIndex.clear();
+    this.threadReadWritable = false;
     this.threadNameUpdates = [];
     this.notificationBaselines.clear();
     this.threadNameRevision++;

@@ -21,12 +21,17 @@ export function ActivityTimeline({
   onInspect,
   onLayout,
 }: ActivityTimelineProps) {
+  const committedRows = useRef<ActivityRow[]>([]);
+  const rows = activityRows(items, committedRows.current);
+  useLayoutEffect(() => {
+    committedRows.current = rows;
+  }, [rows]);
   const itemRow = (item: ConversationItem) => (
     <div key={`item:${item.id}`} className="timeline-item" data-timeline-anchor={`item:${item.id}`}>
       {renderItem(item)}
     </div>
   );
-  return activityRows(items).map((row) =>
+  return rows.map((row) =>
     row.kind === 'activity' ? (
       <ActivityGroup key={row.id} row={row} onInspect={onInspect} onLayout={onLayout}>
         {row.items.map(itemRow)}

@@ -168,6 +168,60 @@ test('Harmony history prepend retains question and expanded activity models and 
   );
 });
 
+test('Harmony trailing activities start collapsed and retain row models and manual disclosure as the turn grows', () => {
+  const cache = new TimelineRows();
+  const reason: ConversationItem = {
+    id: 'reason',
+    turnId: 'turn',
+    type: 'reasoning',
+    text: 'thinking',
+    status: 'inProgress',
+  };
+  const agent: ConversationItem = {
+    id: 'agent',
+    turnId: 'turn',
+    type: 'collabAgentToolCall',
+    text: 'working',
+    status: 'inProgress',
+  };
+  const initialRows = activityRows([reason]);
+  const initial = cache.update(initialRows, [], []);
+  const group = initial[0];
+  assert.equal(group.row.kind, 'activity');
+  assert.equal(group.expanded, false);
+  const reasoningModel = group.items[0];
+  cache.update(initialRows, [group.row.id], [reason.id]);
+  const grownRows = activityRows([{ ...reason, text: 'thinking further' }, agent], initialRows);
+  const grown = cache.update(grownRows, [group.row.id], [reason.id]);
+  assert.equal(grown, initial);
+  assert.equal(grown[0], group);
+  assert.equal(group.items[0], reasoningModel);
+  assert.equal(reasoningModel.item.text, 'thinking further');
+  assert.equal(group.expanded, true);
+  assert.equal(reasoningModel.expanded, true);
+  const answer = message('answer');
+  const completedRows = activityRows(
+    [reason, { ...agent, status: 'completed' }, answer],
+    grownRows,
+  );
+  const completed = cache.update(completedRows, [group.row.id], [reason.id]);
+  assert.equal(completed[0], group);
+  assert.equal(group.expanded, true);
+  assert.equal(
+    timeline.activityRowRenderKey(initialRows[0], 0),
+    timeline.activityRowRenderKey(completedRows[0], 0),
+  );
+  const nextRows = activityRows(
+    [reason, agent, answer, { ...reason, id: 'next-reason' }],
+    completedRows,
+  );
+  const next = cache.update(nextRows, [group.row.id], [reason.id]);
+  assert.equal(next[0], group);
+  assert.equal(next[0].expanded, true);
+  assert.equal(next[2].row.kind, 'activity');
+  assert.equal(next[2].expanded, false, 'the next live group uses the collapsed default');
+});
+
 test('Harmony image completion retains its existing invalidation rule without keying rows on message bodies', () => {
   const textRow = activityRows([message('text', 'x'.repeat(100_000))])[0];
   const image = { ...message('image'), images: ['/api/v1/uploads/image.png'] };

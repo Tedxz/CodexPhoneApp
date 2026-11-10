@@ -22,7 +22,7 @@ export struct MarkdownText {
   }
 
   @Builder
-  private inlineText(runs: MarkdownRun[], size: number = 16, color: string = INK, heading: boolean = false) {
+  private inlineText(runs: MarkdownRun[], size: number = 16, color: ResourceColor = INK, heading: boolean = false) {
     Text() {
       ForEach(runs, (part: MarkdownRun, index: number) => {
         Span(part.text)

@@ -198,6 +198,237 @@ const pending = (events: GatewayEvent[]) =>
     (e): e is Extract<GatewayEvent, { type: 'request.pending' }> => e.type === 'request.pending',
   );
 
+test('reasoning keeps streamed summaries when completion and persisted history omit text', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 'turn-0',
+            completedAtMs: 1800000001000,
+            item: { id: 'reason', type: 'reasoning', summary: [], content: [] },
+          },
+        ],
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const params = { threadId: 'thread-1', turnId: 'turn-0' };
+  f.socket.push({
+    method: 'item/started',
+    params: { ...params, item: { id: 'reason', type: 'reasoning', summary: [], content: [] } },
+  });
+  const started = f.events.at(-1);
+  assert.equal(started?.type, 'item.updated');
+  if (started?.type === 'item.updated') assert.equal(started.item.status, 'inProgress');
+  f.socket.push({
+    method: 'item/reasoning/summaryTextDelta',
+    params: {
+      ...params,
+      itemId: 'reason',
+      summaryIndex: 0,
+      delta: 'Visible summary',
+    },
+  });
+  f.socket.push({
+    method: 'item/completed',
+    params: { ...params, item: { id: 'reason', type: 'reasoning', summary: [], content: [] } },
+  });
+  const completed = f.events.at(-1);
+  assert.equal(completed?.type, 'item.updated');
+  if (completed?.type === 'item.updated') {
+    assert.equal(completed.item.text, 'Visible summary');
+    assert.equal(completed.item.status, 'completed');
+  }
+  f.socket.push({
+    method: 'turn/completed',
+    params: {
+      threadId: 'thread-1',
+      turn: {
+        id: 'turn-0',
+        status: 'completed',
+        items: [{ id: 'reason', type: 'reasoning', summary: [], content: [] }],
+      },
+    },
+  });
+  const snapshot = await f.adapter.snapshot('thread-1');
+  assert.equal(snapshot.items[0]?.text, 'Visible summary');
+  assert.equal(snapshot.items[0]?.status, 'completed');
+  // A reconnect must not invent historical text that was never persisted.
+  f.socket.terminate();
+  await f.adapter.connect();
+  const reconnected = await f.adapter.snapshot('thread-1');
+  assert.equal(reconnected.items[0]?.text, '');
+  assert.equal(reconnected.items[0]?.status, 'completed');
+});
+
+test('reasoning ends with its turn even when completion has no item payload', async (t) => {
+  for (const status of ['completed', 'interrupted', 'failed']) {
+    const f = fixture(t);
+    await f.adapter.connect();
+    f.socket.push({
+      method: 'item/reasoning/summaryTextDelta',
+      params: {
+        threadId: 'thread-1',
+        turnId: 'turn-0',
+        itemId: 'reason',
+        summaryIndex: 0,
+        delta: 'Summary',
+      },
+    });
+    f.socket.push({
+      method: 'turn/completed',
+      params: {
+        threadId: 'thread-1',
+        turn: { id: 'turn-0', status, items: [] },
+      },
+    });
+    const item = f.events
+      .filter((event) => event.type === 'item.updated' && event.item.id === 'reason')
+      .at(-1);
+    assert.equal(item?.type, 'item.updated');
+    if (item?.type === 'item.updated') {
+      assert.equal(item.item.text, 'Summary');
+      assert.equal(item.item.status, status);
+    }
+  }
+});
+
+test('reasoning text is preserved only within the same thread and turn, and nonempty completion wins', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  const push = (threadId: string, turnId: string, summary: string[]) =>
+    f.socket.push({
+      method: 'item/completed',
+      params: { threadId, turnId, item: { id: 'reason', type: 'reasoning', summary, content: [] } },
+    });
+  push('thread-1', 'turn-0', ['Original']);
+  push('thread-1', 'turn-0', ['Corrected']);
+  push('thread-1', 'turn-1', []);
+  push('thread-2', 'turn-0', []);
+  const updates = f.events.filter((event) => event.type === 'item.updated');
+  assert.deepEqual(
+    updates.map((event) => event.item.text),
+    ['Original', 'Corrected', '', ''],
+  );
+  assert.ok(updates.every((event) => event.item.status === 'completed'));
+  // Other item types still accept authoritative empty text, without inheriting
+  // a reasoning summary even if an upstream ID is reused.
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'turn-0',
+      item: { id: 'reason', type: 'agentMessage', text: '' },
+    },
+  });
+  const unrelated = f.events.at(-1);
+  if (unrelated?.type === 'item.updated') assert.equal(unrelated.item.text, '');
+});
+
+test('reasoning history derives completion from recorded metadata without guessing running state', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 'turn-0',
+            item: {
+              id: 'nested',
+              type: 'reasoning',
+              summary: ['Known'],
+              completedAtMs: 1800000001000,
+            },
+          },
+          {
+            turnId: 'turn-0',
+            completedAtMs: 1800000001000,
+            item: { id: 'entry', type: 'reasoning' },
+          },
+          { turnId: 'turn-0', turnStatus: 'completed', item: { id: 'turn', type: 'reasoning' } },
+          {
+            turnId: 'turn-0',
+            turnStatus: 'inProgress',
+            item: { id: 'unknown', type: 'reasoning' },
+          },
+          {
+            turnId: 'turn-0',
+            completedAtMs: 'invalid',
+            item: { id: 'invalid', type: 'reasoning' },
+          },
+        ],
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const snapshot = await f.adapter.snapshot('thread-1');
+  const items = new Map(snapshot.items.map((item) => [item.id, item]));
+  for (const id of ['nested', 'entry', 'turn'])
+    assert.equal(items.get(id)?.status, 'completed', id);
+  for (const id of ['unknown', 'invalid']) assert.equal(items.get(id)?.status, undefined, id);
+  assert.equal(items.get('nested')?.text, 'Known');
+});
+
+test('reasoning completed in older history releases its live overlay after auxiliary scanning', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(
+        message,
+        message.params.cursor
+          ? {
+              data: [
+                {
+                  turnId: 'turn-0',
+                  completedAtMs: 1800000001000,
+                  item: { id: 'reason', type: 'reasoning', summary: ['Known'], content: [] },
+                },
+              ],
+              nextCursor: null,
+            }
+          : {
+              data: [
+                { turnId: 'turn-0', item: { id: 'newest', type: 'agentMessage', text: 'Answer' } },
+              ],
+              nextCursor: 'older',
+            },
+      );
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'turn-0',
+      item: { id: 'reason', type: 'reasoning', summary: ['Known'], content: [] },
+    },
+  });
+  const first = await f.adapter.snapshot('thread-1');
+  assert.deepEqual(
+    first.items.map((item) => item.id),
+    ['newest'],
+  );
+  const olderReads = () =>
+    requests(f.socket, 'thread/items/list').filter((request) => request.params.cursor === 'older')
+      .length;
+  const initialReads = olderReads();
+  assert.ok(initialReads > 0);
+  await f.adapter.snapshot('thread-1');
+  assert.equal(
+    olderReads(),
+    initialReads,
+    'confirmed reasoning must not keep triggering older-page scans',
+  );
+});
+
 test('completion notifications come only from a real terminal turn event with known status', async (t) => {
   const f = fixture(t);
   await f.adapter.connect();

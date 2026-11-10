@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ConversationItem } from '../shared/protocol';
-import { activityRows, activitySummary } from '../shared/activity-groups';
+import { activityDetailText, activityRows, activitySummary } from '../shared/activity-groups';
 
 const item = (id: string, type = 'commandExecution'): ConversationItem => ({
   id,
@@ -12,6 +12,40 @@ const item = (id: string, type = 'commandExecution'): ConversationItem => ({
 const dialogue = (id: string, role: 'user' | 'assistant' = 'assistant'): ConversationItem => ({
   ...item(id, role === 'user' ? 'userMessage' : 'agentMessage'),
   role,
+});
+
+test('activity details retain nonempty output exactly regardless of activity type or status', () => {
+  const text = '  第一段摘要\n\n第二段 <原文>\t ';
+  for (const type of ['reasoning', 'commandExecution', 'futureTool']) {
+    for (const status of ['inProgress', 'completed', 'failed', undefined]) {
+      assert.equal(activityDetailText({ ...item(type, type), text, status }), text);
+    }
+  }
+});
+
+test('empty activity details distinguish explicit progress from missing final or unknown output', () => {
+  for (const text of ['', ' \n\t\u3000 ']) {
+    for (const status of [
+      'inProgress',
+      'completed',
+      'failed',
+      'interrupted',
+      '',
+      undefined,
+      'unknown',
+    ]) {
+      assert.equal(
+        activityDetailText({ ...item('reason', 'reasoning'), text, status }),
+        status === 'inProgress' ? '正在思考，等待摘要…' : '未提供思考摘要',
+      );
+      for (const type of ['commandExecution', 'collabAgentToolCall', 'futureTool']) {
+        assert.equal(
+          activityDetailText({ ...item(type, type), text, status }),
+          status === 'inProgress' ? '正在处理…' : '未提供详细内容',
+        );
+      }
+    }
+  }
 });
 
 test('empty and conversation-only timelines retain every individual boundary', () => {
@@ -53,21 +87,31 @@ test('closed activity runs fold before the next dialogue without crossing any bo
   );
 });
 
-test('all activity types including unknown and cross-turn live tails stay individually visible', () => {
+test('all activity types including unknown and cross-turn live tails fold together', () => {
   const tail = [
+    { ...item('reason', 'reasoning'), status: 'inProgress' },
     item('sleep', 'sleep'),
     item('mcp', 'mcpToolCall'),
-    item('agent', 'collabAgentToolCall'),
+    { ...item('agent', 'collabAgentToolCall'), status: 'failed' },
     { ...item('unknown', 'futureTool'), turnId: 'another-turn' },
   ];
   for (const items of [tail, [dialogue('a'), ...tail]]) {
     const rows = activityRows(items);
-    assert.equal(rows.length, items.length);
-    assert.ok(rows.every((row) => row.kind === 'item'));
+    assert.equal(rows.length, items.length === tail.length ? 1 : 2);
+    const group = rows.at(-1)!;
+    assert.equal(group.kind, 'activity');
+    assert.deepEqual(group.items, tail);
+    assert.equal(group.id, 'activity:tail:reason');
+    assert.match(activitySummary(group.items), /1 运行中 · 1 异常$/);
     assert.deepEqual(
-      rows.map((row) => row.items[0]),
+      rows.flatMap((row) => row.items),
       items,
     );
+  }
+  for (const type of ['reasoning', 'collabAgentToolCall', 'subAgentActivity']) {
+    const rows = activityRows([item('single', type)]);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].kind, 'activity', 'even a single trailing activity uses the summary');
   }
   assert.deepEqual(activityRows([...tail, dialogue('answer')])[0].items, tail);
 });
@@ -146,6 +190,58 @@ test('group IDs survive streamed content and prepended history while source inde
   assert.equal(completed[2].id, 'activity:next');
   assert.deepEqual(completed[2].items, [initial[2]]);
   assert.equal(completed[0].id, before[0].id);
+});
+
+test('a live tail keeps its identity through growth, completion and prepended history without opening the next tail', () => {
+  const reason = item('reason', 'reasoning');
+  const agent = { ...item('agent', 'collabAgentToolCall'), status: 'inProgress' };
+  const before = activityRows([reason]);
+  const streamed = activityRows([{ ...reason, text: 'continued thought' }, agent], before);
+  assert.equal(streamed[0].id, before[0].id);
+  assert.deepEqual(
+    streamed[0].items.map((entry) => entry.id),
+    ['reason', 'agent'],
+  );
+  const answer = dialogue('answer');
+  const completed = activityRows([reason, { ...agent, status: 'completed' }, answer], streamed);
+  assert.equal(completed[0].id, before[0].id, 'an arriving answer must not reset manual expansion');
+  assert.equal(completed[1].kind, 'item');
+  const older = item('older', 'commandExecution');
+  const prepended = activityRows([older, reason, agent, answer], completed);
+  assert.equal(prepended[0].id, before[0].id);
+  assert.deepEqual(
+    prepended[0].items.map((entry) => entry.id),
+    ['older', 'reason', 'agent'],
+  );
+  const next = activityRows([older, reason, agent, answer, item('next', 'reasoning')], prepended);
+  assert.equal(next[0].id, before[0].id);
+  assert.equal(next[2].kind, 'activity');
+  assert.notEqual(
+    next[2].id,
+    before[0].id,
+    'new tail must not inherit the previous group disclosure',
+  );
+});
+
+test('a late question boundary splits a live activity group without duplicate IDs or folding controls', () => {
+  const first = item('first');
+  const pending = item('pending', 'dynamicToolCall');
+  const last = item('last', 'reasoning');
+  const before = activityRows([first, pending, last]);
+  const question = { ...pending, questions: [{ id: 'q', question: 'Choose' }] };
+  const after = activityRows([first, question, last], before);
+  assert.deepEqual(
+    after.map((row) => row.kind),
+    ['activity', 'item', 'activity'],
+  );
+  assert.equal(after[0].id, before[0].id);
+  assert.equal(after[1].items[0], question);
+  assert.notEqual(after[2].id, before[0].id);
+  assert.equal(new Set(after.map((row) => row.id)).size, after.length);
+  assert.deepEqual(
+    after.flatMap((row) => row.items),
+    [first, question, last],
+  );
 });
 
 test('summaries count known categories compactly and include explicit running and abnormal statuses', () => {

@@ -74,6 +74,17 @@ no start time is known. The generated local lifecycle schemas and the
 [official item pagination documentation](https://learn.chatgpt.com/docs/app-server#list-thread-items)
 describe these per-item timestamp fields.
 
+Codex 0.167.0 reasoning items expose `summary: string[]` and `content: string[]`,
+both of which may be empty or omitted; reasoning has no upstream `status` field.
+Normalize its state from item lifecycle notifications, recorded completion
+timestamps or terminal turn history, never from empty text or a missing completion
+timestamp. A completed turn also closes its still-running reasoning items when
+the notification omits item payloads. Empty reasoning completion payloads preserve
+the summary already observed for that same thread, turn and item within the current
+socket generation. A new nonempty payload remains authoritative; backend reconnect
+does not recover a summary that the backend never persisted. Clients describe an
+empty completed/unknown summary as unavailable, not as still processing.
+
 `ThreadSnapshot.contextUser` supplies the nearest proven user message preceding
 the earliest item in a partial page. It is separate from `items` and never
 changes pagination. Native older pages are scanned in descending item order,

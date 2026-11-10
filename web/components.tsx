@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { activityDetailText } from '../shared/activity-groups';
 import type {
   ConversationItem,
   ModelOption,
@@ -104,7 +105,7 @@ export function Message({
           {labels[item.type] || item.type}
           <span>{item.status === 'inProgress' ? '进行中' : item.status || ''}</span>
         </summary>
-        <pre>{item.text || '正在处理…'}</pre>
+        <pre>{activityDetailText(item)}</pre>
       </details>
     );
   return (

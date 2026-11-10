@@ -7,6 +7,7 @@ import { ActivityTimeline } from '../web/ActivityGroup.js';
 import { Message } from '../web/components.js';
 import { AsyncQuestionCard } from '../web/AsyncQuestionCard.js';
 import { captureTimelineAnchor, restoreTimelineAnchor } from '../web/timeline-anchor.js';
+import { activityRows } from '../shared/activity-groups.js';
 
 const item = (id: string, type: string, role?: 'user' | 'assistant'): ConversationItem => ({
   id,
@@ -39,6 +40,47 @@ const renderTimeline = (items: ConversationItem[]) =>
     }),
   );
 
+test('Web renders empty reasoning and tool details according to their explicit status', () => {
+  for (const text of ['', ' \n\t ']) {
+    for (const status of [
+      'inProgress',
+      'completed',
+      'failed',
+      'interrupted',
+      undefined,
+      'unknown',
+    ]) {
+      const reasoning = renderToStaticMarkup(
+        createElement(Message, { item: { ...item('reason', 'reasoning'), text, status } }),
+      );
+      assert.ok(
+        reasoning.includes(
+          `<pre>${status === 'inProgress' ? '正在思考，等待摘要…' : '未提供思考摘要'}</pre>`,
+        ),
+      );
+      const tool = renderToStaticMarkup(
+        createElement(Message, { item: { ...item('agent', 'collabAgentToolCall'), text, status } }),
+      );
+      assert.ok(
+        tool.includes(`<pre>${status === 'inProgress' ? '正在处理…' : '未提供详细内容'}</pre>`),
+      );
+      if (status !== 'inProgress') {
+        assert.doesNotMatch(reasoning + tool, /正在处理|正在思考/);
+      }
+    }
+  }
+});
+
+test('Web keeps supplied reasoning text and whitespace while escaping markup in details', () => {
+  const html = renderToStaticMarkup(
+    createElement(Message, {
+      item: { ...item('reason', 'reasoning'), text: '  实际摘要\n<步骤>\t ', status: 'completed' },
+    }),
+  );
+  assert.ok(html.includes('<pre>  实际摘要\n&lt;步骤&gt;\t </pre>'));
+  assert.doesNotMatch(html, /未提供思考摘要|正在思考|正在处理/);
+});
+
 test('Web completed activities start collapsed as one summary while retaining original card content', () => {
   const html = renderTimeline([
     item('prompt', 'userMessage', 'user'),
@@ -59,7 +101,7 @@ test('Web completed activities start collapsed as one summary while retaining or
   assert.ok(html.indexOf('data-message-id="reply"') > html.lastIndexOf('</details>'));
 });
 
-test('Web leaves trailing live cards and asynchronous question controls outside activity groups', () => {
+test('Web folds trailing activities while leaving asynchronous question controls outside groups', () => {
   const question = {
     ...item('question', 'dynamicToolCall'),
     questions: [
@@ -75,16 +117,38 @@ test('Web leaves trailing live cards and asynchronous question controls outside 
     question,
     item('tail', 'commandExecution'),
   ]);
-  assert.equal((html.match(/class="activity-group"/g) || []).length, 1);
+  assert.equal((html.match(/class="activity-group"/g) || []).length, 2);
   const groupEnd = html.indexOf('</div></details>');
   assert.ok(groupEnd > 0);
   assert.ok(html.indexOf('data-async-item-id="question"') > groupEnd);
-  assert.ok(html.indexOf('data-timeline-anchor="item:tail"') > groupEnd);
+  assert.ok(
+    html.indexOf('data-async-item-id="question"') <
+      html.lastIndexOf('<details class="activity-group">'),
+  );
+  assert.match(html, /data-timeline-anchor="activity:tail:tail" aria-expanded="false"/);
+  assert.ok(
+    html.indexOf('data-timeline-anchor="item:tail"') >
+      html.lastIndexOf('<details class="activity-group">'),
+  );
   assert.match(html, /data-question-id="color"/);
   assert.match(html, /紫色/);
   assert.match(html, /提交回答/);
   const emptyQuestion = renderTimeline([{ ...item('empty', 'plan'), questions: [] }]);
   assert.doesNotMatch(emptyQuestion, /class="activity-group"/);
+});
+
+test('Web reasoning and agent calls at the live tail start collapsed and retain running status', () => {
+  const html = renderTimeline([
+    item('prompt', 'userMessage', 'user'),
+    { ...item('thinking', 'reasoning'), status: 'completed' },
+    { ...item('agent', 'collabAgentToolCall'), status: 'inProgress' },
+  ]);
+  assert.equal((html.match(/class="activity-group"/g) || []).length, 1);
+  assert.match(html, /<details class="activity-group">/);
+  assert.match(html, /data-timeline-anchor="activity:tail:thinking" aria-expanded="false"/);
+  assert.match(html, /2 项活动 · 1 思考 · 1 子代理 · 1 运行中/);
+  assert.match(html, /thinking content/);
+  assert.match(html, /agent content/);
 });
 
 test('Web summary preserves running and abnormal status even with many activity categories', () => {
@@ -148,7 +212,7 @@ test('history prepending and an expanded group growing above the viewport preser
   assert.equal(captureTimelineAnchor(container).offset, -120);
 });
 
-test('a tail item newly folded after a reply anchors to its visible group summary', () => {
+test('collapsing an inspected tail item anchors to its visible group summary', () => {
   const rows: PositionedRow[] = [{ key: 'item:tail', top: 100, height: 300 }];
   const before = viewport(rows);
   const anchor = captureTimelineAnchor(before);
@@ -160,6 +224,22 @@ test('a tail item newly folded after a reply anchors to its visible group summar
   restoreTimelineAnchor(after, anchor);
   assert.equal(after.scrollTop, 100);
   assert.equal(captureTimelineAnchor(after).key, 'activity:reply');
+});
+
+test('a folded live tail preserves its summary anchor when the answer arrives', () => {
+  const tool = item('tail', 'reasoning');
+  const beforeRows = activityRows([tool]);
+  const before = viewport([{ key: beforeRows[0].id, top: 200, height: 44 }]);
+  const anchor = captureTimelineAnchor(before);
+  const afterRows = activityRows([tool, item('reply', 'agentMessage', 'assistant')], beforeRows);
+  const after = viewport([
+    { key: afterRows[0].id, top: 200, height: 44 },
+    { key: 'item:reply', top: 264, height: 300 },
+  ]);
+  assert.equal(afterRows[0].id, beforeRows[0].id);
+  restoreTimelineAnchor(after, anchor);
+  assert.equal(after.scrollTop, 200);
+  assert.equal(captureTimelineAnchor(after).key, beforeRows[0].id);
 });
 
 test('closed group descendants cannot become reading anchors and missing rows retain height-delta fallback', () => {

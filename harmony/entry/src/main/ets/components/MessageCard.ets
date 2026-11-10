@@ -1,4 +1,5 @@
 import { ConversationItem } from '../model/Protocol';
+import { activityDetailText } from '../model/ActivityGroups';
 import { MarkdownText } from './MarkdownText';
 import { messageTime } from '../model/Timeline';
 import { ERROR, GREEN, HAIRLINE, INK, MUTED, PALE_GREEN, RADIUS_CONTROL, SURFACE_SUBTLE, itemStatus, toolLabel } from './Theme';
@@ -73,7 +74,7 @@ export struct MessageCard {
         .onClick(() => this.onToggle(this.item.id))
         .accessibilityText(`${toolLabel(this.item.type)}，点击${this.expanded ? '收起' : '展开'}`)
         if (this.expanded || this.item.type === 'error' || this.item.type === 'turnStatus') {
-          Text(this.item.text || '正在处理…')
+          Text(activityDetailText(this.item))
             .fontSize(12)
             .fontFamily('monospace')
             .lineHeight(20)

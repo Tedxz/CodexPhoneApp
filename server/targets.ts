@@ -1,4 +1,5 @@
 import { basename, join, posix } from 'node:path';
+import { hostname } from 'node:os';
 import type { Capabilities, ConnectionState, GatewayEvent, Project } from '../shared/protocol.js';
 import type { Config, SshTargetConfig } from './config.js';
 import { CodexAdapter, CodexError } from './codex.js';
@@ -271,7 +272,7 @@ export class TargetManager {
     const uploads = new UploadStore(config.dataDir);
     this.targets.set('local', {
       id: 'local',
-      name: '本机',
+      name: hostname().replace(/\.local$/i, ''),
       kind: 'local',
       projects: config.projects,
       codex,

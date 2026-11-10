@@ -291,8 +291,19 @@ export class CodexAdapter extends EventEmitter {
     else if (event.type === 'connection' || event.type === 'resync') this.snapshotEventRevision++;
     if (event.type === 'thread.changed') this.threadRevisions.set(event.thread.id, ++this.revision);
     if (event.type === 'item.updated') {
-      event = { ...event, item: this.finishItem(event.threadId, event.item) };
       const key = `${event.threadId}:${event.item.id}`;
+      const previous = this.items.get(key);
+      // Reasoning completion may omit the summary already delivered by deltas.
+      // Preserve only that item's observed text; never synthesize missing history.
+      const item =
+        event.item.type === 'reasoning' &&
+        !event.item.text.trim() &&
+        previous?.type === 'reasoning' &&
+        previous.turnId === event.item.turnId &&
+        previous.text.trim()
+          ? { ...event.item, text: previous.text }
+          : event.item;
+      event = { ...event, item: this.finishItem(event.threadId, item) };
       this.itemRevisions.set(key, ++this.revision);
       this.items.set(key, { ...event.item });
       this.liveItems.set(key, { item: { ...event.item }, revision: this.revision });
@@ -1019,10 +1030,7 @@ export class CodexAdapter extends EventEmitter {
       .map((entry) => {
         const e = record(entry);
         this.rememberTerminalTurn(threadId, str(e.turnId), e.turnStatus);
-        const item = this.finishItem(
-            threadId,
-            this.item(record(e.item), str(e.turnId), e.startedAtMs),
-          ),
+        const item = this.finishItem(threadId, this.historyItem(e)),
           key = `${threadId}:${item.id}`;
         const live = this.liveItems.get(key);
         if (live) {
@@ -1170,10 +1178,7 @@ export class CodexAdapter extends EventEmitter {
           if (!candidates.delete(id)) continue;
           olderIds.add(id);
           const live = this.liveItems.get(`${threadId}:${id}`);
-          const item = this.finishItem(
-            threadId,
-            this.item(raw, str(entry.turnId), entry.startedAtMs),
-          );
+          const item = this.finishItem(threadId, this.historyItem(entry));
           if (live && live.revision <= revision && this.historyCoversLive(item, live.item)) {
             live.item = { ...item };
             live.confirmedThrough ??= this.snapshotSequence;
@@ -1211,10 +1216,7 @@ export class CodexAdapter extends EventEmitter {
     if ('contextEntry' in page) {
       const entry = record(page.contextEntry),
         user = isAcceptedUserItem(record(entry.item))
-          ? this.finishItem(
-              threadId,
-              this.item(record(entry.item), str(entry.turnId), entry.startedAtMs),
-            )
+          ? this.finishItem(threadId, this.historyItem(entry))
           : undefined;
       this.rememberContext(key, { user });
       return user;
@@ -1259,10 +1261,7 @@ export class CodexAdapter extends EventEmitter {
           // predecessor ambiguous, so avoid assigning a misleading question.
           if (!id || anchors.has(id)) throw new Error('Context pagination repeated an item');
           if (isAcceptedUserItem(raw)) {
-            const user = this.finishItem(
-              threadId,
-              this.item(raw, str(entry.turnId), entry.startedAtMs),
-            );
+            const user = this.finishItem(threadId, this.historyItem(entry));
             for (const anchor of anchors)
               this.rememberContext(this.contextKey(threadId, anchor), { user });
             return user;
@@ -2409,9 +2408,36 @@ export class CodexAdapter extends EventEmitter {
     });
   }
 
-  private item(raw: ObjectValue, turnId: string, startedAtMs?: unknown): ConversationItem {
+  private historyItem(entry: ObjectValue): ConversationItem {
+    return this.item(
+      record(entry.item),
+      str(entry.turnId),
+      entry.startedAtMs,
+      itemTimestamp(entry.completedAtMs) !== undefined
+        ? 'completed'
+        : ['completed', 'failed', 'interrupted'].includes(str(entry.turnStatus))
+          ? str(entry.turnStatus)
+          : undefined,
+    );
+  }
+
+  private item(
+    raw: ObjectValue,
+    turnId: string,
+    startedAtMs?: unknown,
+    lifecycleStatus?: string,
+  ): ConversationItem {
     const type = str(raw.type, 'unknown');
     const createdAt = itemTimestamp(startedAtMs);
+    // Upstream reasoning has no status field. Only lifecycle events or recorded
+    // completion metadata establish it; empty text is not a running signal.
+    const itemState =
+      str(raw.status) ||
+      (type === 'reasoning'
+        ? itemTimestamp(raw.completedAtMs) !== undefined
+          ? 'completed'
+          : lifecycleStatus
+        : undefined);
     let text = '',
       role: ConversationItem['role'],
       images: string[] | undefined,
@@ -2506,7 +2532,7 @@ export class CodexAdapter extends EventEmitter {
       text,
       ...(createdAt !== undefined ? { createdAt } : {}),
       ...(role ? { role } : {}),
-      ...(str(raw.status) ? { status: str(raw.status) } : {}),
+      ...(itemState ? { status: itemState } : {}),
       ...(images?.length ? { images } : {}),
       ...(questions ? { questions } : {}),
       ...(answeredQuestionIds ? { answeredQuestionIds } : {}),
@@ -2617,8 +2643,15 @@ export class CodexAdapter extends EventEmitter {
           this.event({ type: 'thread.changed', thread: { ...thread } });
         }
         for (const raw of array(turn.items)) {
-          const item = this.item(record(raw), str(turn.id));
-          this.items.set(`${threadId}:${item.id}`, item);
+          const item = this.item(
+            record(raw),
+            str(turn.id),
+            undefined,
+            method === 'turn/completed' &&
+              ['completed', 'failed', 'interrupted'].includes(str(turn.status))
+              ? str(turn.status)
+              : undefined,
+          );
           this.event({ type: 'item.updated', threadId, item });
         }
         if (method === 'turn/completed') {
@@ -2628,7 +2661,12 @@ export class CodexAdapter extends EventEmitter {
               cached.turnId === turn.id &&
               cached.status === 'inProgress'
             ) {
-              const item = this.finishItem(threadId, cached);
+              const item = this.finishItem(
+                threadId,
+                cached.type === 'reasoning' && turn.status === 'completed'
+                  ? { ...cached, status: 'completed' }
+                  : cached,
+              );
               if (item !== cached) this.event({ type: 'item.updated', threadId, item });
             }
           if (turn.status === 'failed' || turn.status === 'interrupted')
@@ -2656,8 +2694,8 @@ export class CodexAdapter extends EventEmitter {
           record(params.item),
           turnId,
           method === 'item/started' ? params.startedAtMs : undefined,
+          method === 'item/started' ? 'inProgress' : 'completed',
         );
-        this.items.set(`${threadId}:${item.id}`, item);
         this.event({ type: 'item.updated', threadId, item });
         return;
       }
@@ -2678,6 +2716,7 @@ export class CodexAdapter extends EventEmitter {
             type,
             text: '',
             ...(type === 'agentMessage' ? { role: 'assistant' } : {}),
+            ...(type === 'reasoning' ? { status: 'inProgress' } : {}),
           };
           this.items.set(key, item);
           this.event({ type: 'item.updated', threadId, item: { ...item } });

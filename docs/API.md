@@ -6,7 +6,7 @@
 
 一个 Server 是一个已配对的网关入口，它可以管理本机和多个 SSH 目标。配对、设备授权、退出登录属于 Server；项目、会话、模型、图片和实时连接属于目标机器。已配对客户端可以访问该 Server 显式配置的全部目标。
 
-`GET /api/v1/targets` 需要认证，返回 `{ data: TargetSummary[] }`。每个摘要包含 `id`、`name`、`kind`（`local` 或 `ssh`）、`connection`、`capabilities`。离线目标仍在列表中；`connection.stage`、`errorCode` 可用于区分 SSH 与 Codex 的连接问题，目录查询不等待全部目标上线。
+`GET /api/v1/targets` 需要认证，返回 `{ data: TargetSummary[] }`。每个摘要包含 `id`、`name`、`kind`（`local` 或 `ssh`）、`connection`、`capabilities`。本机目标的 `name` 使用网关所在计算机的系统主机名，省略末尾的 `.local`；SSH 目标保留配置中的名称，目标 ID 不受显示名称影响。离线目标仍在列表中；`connection.stage`、`errorCode` 可用于区分 SSH 与 Codex 的连接问题，目录查询不等待全部目标上线。
 
 新客户端使用 `/api/v1/targets/:targetId` 作为会话接口前缀：
 

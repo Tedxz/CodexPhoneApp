@@ -1,5 +1,6 @@
 import { InputQuestion, PendingRequest, QuestionAnswer, QuestionOption } from '../model/Protocol';
-import { BORDER, CARD_BACKGROUND, GREEN, INK, MUTED, PALE_GREEN } from './Theme';
+import { BORDER, CARD_BACKGROUND, GREEN, INK, MUTED, ON_PRIMARY, PALE_GREEN, PRIMARY_BACKGROUND,
+  REQUEST_BORDER, REQUEST_FIELD } from './Theme';
 
 @Component
 export struct RequestCard {
@@ -85,7 +86,7 @@ export struct RequestCard {
         .height(48)
         .fontSize(14)
         .fontColor(INK)
-        .backgroundColor('#F6F7F2')
+        .backgroundColor(REQUEST_FIELD)
         .enabled(this.connected && !this.busy && !this.submissionState)
         .onChange((value: string) => this.updateValue(question.id, value))
     }
@@ -119,7 +120,7 @@ export struct RequestCard {
           .height(48)
           .width('100%')
           .fontSize(15)
-          .backgroundColor(GREEN)
+          .fontColor(ON_PRIMARY).backgroundColor(PRIMARY_BACKGROUND)
           .enabled(this.connected && !this.busy && !this.submissionState && this.canAnswer())
           .onClick(() => this.submitAnswers())
       } else {
@@ -128,8 +129,8 @@ export struct RequestCard {
             .height(46)
             .width('100%')
             .fontSize(14)
-            .fontColor(decision === 'accept' ? CARD_BACKGROUND : GREEN)
-            .backgroundColor(decision === 'accept' ? GREEN : PALE_GREEN)
+            .fontColor(decision === 'accept' ? ON_PRIMARY : GREEN)
+            .backgroundColor(decision === 'accept' ? PRIMARY_BACKGROUND : PALE_GREEN)
             .enabled(this.connected && !this.busy && !this.submissionState)
             .onClick(() => this.onAnswer(this.request.id, decision, []))
         }, (decision: string) => decision)
@@ -163,7 +164,7 @@ export struct RequestCard {
     .width('100%')
     .padding(18)
     .backgroundColor(CARD_BACKGROUND)
-    .border({ width: 1, color: '#A6BCA5' })
+    .border({ width: 1, color: REQUEST_BORDER })
     .borderRadius(18)
   }
 }

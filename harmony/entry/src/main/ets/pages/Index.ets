@@ -16,8 +16,9 @@ import { approvalOptions, UsageDetailRow, UsageDetailSection } from '../model/Se
 import { RequestCard } from '../components/RequestCard';
 import { SettingsControls } from '../components/SettingsControls';
 import { SyncStatusBar } from '../components/SyncStatusBar';
-import { BORDER, CARD_BACKGROUND, ERROR, ERROR_BACKGROUND, GREEN, HAIRLINE, INK, MUTED, PAGE_BACKGROUND, PALE_GREEN,
-  RADIUS_CARD, RADIUS_CONTROL, RADIUS_FIELD, SURFACE_SUBTLE, WARNING, WARNING_BACKGROUND,
+import { BORDER, CARD_BACKGROUND, COMPOSER_BORDER, DANGER_BACKGROUND, ERROR, ERROR_BACKGROUND, FLOATING_SHADOW,
+  GREEN, HAIRLINE, INK, MUTED, ON_DANGER, ON_PRIMARY, PAGE_BACKGROUND, PALE_GREEN, PRIMARY_BACKGROUND,
+  RADIUS_CARD, RADIUS_CONTROL, RADIUS_FIELD, SUBTLE_SHADOW, WARNING, WARNING_BACKGROUND,
   clientTypeLabel, lastUsedLabel, shortTime, threadStatus, workspaceName } from '../components/Theme';
 
 interface TimelineAnchor {
@@ -86,6 +87,9 @@ struct Index {
   private menuMaterial: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
     style: uiMaterial.ImmersiveStyle.THICK
   });
+  private browserMaterial: uiMaterial.ImmersiveMaterial = new uiMaterial.ImmersiveMaterial({
+    style: uiMaterial.ImmersiveStyle.THIN
+  });
 
   aboutToAppear(): void {
     // Resize scrollable content instead of translating the page beneath the transparent status bar.
@@ -103,9 +107,15 @@ struct Index {
         return;
       }
       if (this.timelineTimer >= 0) return;
+      const scope = this.store.chatScope;
+      const generation = this.timelineGeneration;
       this.timelineTimer = setTimeout(() => {
         this.timelineTimer = -1;
-        if (this.store.screen === 'chat' && this.followLatest) this.timeline.scrollEdge(Edge.Bottom);
+        if (scope === this.store.chatScope && generation === this.timelineGeneration &&
+          this.store.screen === 'chat' && this.followLatest) {
+          this.timeline.scrollEdge(Edge.Bottom);
+          this.scheduleReadingContext();
+        }
       }, 80);
     };
     this.store.initialize(this.getUIContext().getHostContext() as common.UIAbilityContext);
@@ -195,7 +205,7 @@ struct Index {
           .onClick(() => { this.renameOpen = false; })
         Button(this.store.renameState === 'sending' ? '保存中…' : '保存')
           .id('save-session-name').height(44).layoutWeight(1).fontSize(14)
-          .fontColor(Color.White).backgroundColor(GREEN).enabled(this.store.canSaveRename)
+          .fontColor(ON_PRIMARY).backgroundColor(PRIMARY_BACKGROUND).enabled(this.store.canSaveRename)
           .onClick(() => { void this.saveSessionName(); })
       }.width('100%')
     }.alignItems(HorizontalAlign.Start).width('100%').padding(20)
@@ -216,6 +226,14 @@ struct Index {
         } },
         { value: '取消', action: () => {} }
       ]
+    });
+  }
+
+  private showVisibilityRules(): void {
+    this.getUIContext().showAlertDialog({
+      title: '会话显示规则',
+      message: '默认隐藏 3 天无交互的会话，运行中的会话保持显示。搜索会包含隐藏会话。\n\n长按会话可隐藏或恢复；手动恢复的会话会保持显示。',
+      primaryButton: { value: '知道了', action: () => {} }
     });
   }
 
@@ -282,7 +300,8 @@ struct Index {
     const items = this.store.snapshot?.items;
     if (items !== this.timelineItems) {
       this.timelineItems = items;
-      this.cachedTimelineRows = activityRows(items || []);
+      this.cachedTimelineRows = activityRows(items || [],
+        this.activityScope === this.store.chatScope ? this.cachedTimelineRows : []);
     }
     return this.cachedTimelineRows;
   }
@@ -298,6 +317,8 @@ struct Index {
     this.expandedActivityGroups = [];
     this.expandedTools = [];
     this.lastTimelineRows = [];
+    this.timelineItems = undefined;
+    this.cachedTimelineRows = [];
     this.timelineModels.clear();
     this.timelineRowModels = [];
     this.composerCollapsed = false;
@@ -389,6 +410,7 @@ struct Index {
     this.followLatest = true;
     this.setComposerCollapsed(false);
     this.timeline.scrollEdge(Edge.Bottom);
+    this.scheduleReadingContext();
   }
 
   private setComposerCollapsed(collapsed: boolean): void {
@@ -430,14 +452,18 @@ struct Index {
       if (scope === this.store.chatScope && generation === this.timelineGeneration &&
         this.store.screen === 'chat' && this.followLatest && !this.questionNavigation) {
         this.timeline.scrollEdge(Edge.Bottom);
+        this.scheduleReadingContext();
       }
     }, 80);
   }
 
   private scheduleReadingContext(): void {
     if (this.readingTimer >= 0) return;
+    const scope = this.store.chatScope;
+    const generation = this.timelineGeneration;
     this.readingTimer = setTimeout(() => {
       this.readingTimer = -1;
+      if (scope !== this.store.chatScope || generation !== this.timelineGeneration) return;
       this.updateReadingContext();
     }, 16);
   }
@@ -453,6 +479,10 @@ struct Index {
         this.firstVisibleMessage - (this.store.snapshot.nextCursor ? 1 : 0), this.store.snapshot.items.length);
       const next = readingUser(this.store.snapshot.items, index, rect.y, this.store.snapshot.contextUser);
       if (next !== this.pinnedUser) this.pinnedUser = next;
+      if (rect.width > 0 && rect.height > 0 && this.followLatest && !this.questionNavigation &&
+        !this.userOriginalOpen && !this.asyncQuestionsOpen && !this.quotaOpen && !this.renameOpen && this.timeline.isAtEnd()) {
+        this.store.markCurrentThreadRead(this.store.chatScope);
+      }
     } catch {
       // A new thread can replace the list before its first layout pass.
       this.pinnedUser = undefined;
@@ -640,7 +670,7 @@ struct Index {
       .bindSheet(this.asyncQuestionsOpen && this.asyncQuestionsScope === this.store.chatScope &&
         this.store.pendingActionCount > 0, this.asyncQuestionList(), {
         height: '60%', title: { title: '待处理的批准与问题' }, systemMaterial: this.sheetMaterial,
-        onDisappear: () => { this.asyncQuestionsOpen = false; }
+        onDisappear: () => { this.asyncQuestionsOpen = false; this.scheduleReadingContext(); }
       })
   }
 
@@ -724,7 +754,7 @@ struct Index {
         }
         Button(this.store.permissionChangeState === 'sending' ? '正在应用…' : '应用到当前会话')
           .id('apply-permission-profile').height(44).width('100%').fontSize(13)
-          .fontColor(CARD_BACKGROUND).backgroundColor(GREEN)
+          .fontColor(ON_PRIMARY).backgroundColor(PRIMARY_BACKGROUND)
           .enabled(!this.store.permissionDisabledReason && this.permissionSelection() !== this.store.currentPermissionProfile &&
             this.permissionProfiles().some((profile: PermissionProfileOption) => profile.id === this.permissionSelection()))
           .onClick(() => this.store.setPermissionProfile(this.permissionSelection()))
@@ -858,18 +888,21 @@ struct Index {
     .background(isError ? ERROR_BACKGROUND : WARNING_BACKGROUND, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.TOP] })
   }
 
+  @Styles
+  headerButton() {
+    .width(44).height(44).padding(0)
+    .backgroundColor(CARD_BACKGROUND)
+    .border({ width: 0.5, color: HAIRLINE })
+  }
+
   @Builder
-  pageHeader(title: string, subtitle: string) {
+  pageHeader(title: string, subtitle: string, showRefresh: boolean = true) {
     Row({ space: 10 }) {
       Button({ type: ButtonType.Circle }) {
         Image($r('app.media.navigation_back')).width(22).height(22).accessibilityLevel('no')
       }
         .id('back-to-threads')
-        .padding(0)
-        .width(44)
-        .height(44)
-        .backgroundColor(CARD_BACKGROUND)
-        .border({ width: 0.5, color: HAIRLINE })
+        .headerButton()
         .accessibilityText('返回上一页')
         .onClick(() => this.store.back())
       Column({ space: 4 }) {
@@ -890,61 +923,68 @@ struct Index {
               .onClick(() => { this.store.beginRename(); this.renameOpen = true; })
               .bindSheet(this.renameOpen && this.store.renameScope === this.store.chatScope, this.renameSessionForm(), {
                 height: '45%', title: { title: '修改会话名称' }, systemMaterial: this.sheetMaterial,
-                onDisappear: () => { this.renameOpen = false; }
+                onDisappear: () => { this.renameOpen = false; this.scheduleReadingContext(); }
               })
           }
         }.width('100%')
-        Text(this.store.screen === 'chat' ? `${this.store.contextTitle} · ${this.store.snapshot?.thread.cwd || ''}` : subtitle)
-          .fontSize(12)
-          .fontColor(MUTED)
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .width('100%')
+        if (this.store.screen === 'chat' || subtitle) {
+          Text(this.store.screen === 'chat' ? `${this.store.contextTitle} · ${this.store.snapshot?.thread.cwd || ''}` : subtitle)
+            .fontSize(12)
+            .fontColor(MUTED)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .width('100%')
+        }
       }
       .alignItems(HorizontalAlign.Start)
       .layoutWeight(1)
-      Button({ type: ButtonType.Circle }) {
-        Image($r('app.media.navigation_refresh')).width(22).height(22).accessibilityLevel('no')
+      if (showRefresh) {
+        Button({ type: ButtonType.Circle }) {
+          Image($r('app.media.navigation_refresh')).width(22).height(22).accessibilityLevel('no')
+        }
+          .id('refresh-page')
+          .headerButton()
+          .enabled(this.store.screen !== 'new' || (!this.store.busy && !this.store.newProjectsLoading))
+          .accessibilityText(this.store.screen === 'new' && this.store.newWorkspaceMode === 'existing' ?
+            this.store.newProjectsLoading ? '正在刷新工作区' : '刷新连接与工作区' : '刷新状态')
+          .onClick(() => {
+            void this.store.refresh();
+            if (this.store.screen === 'new' && this.store.newWorkspaceMode === 'existing') {
+              void this.store.refreshNewProjects();
+            }
+          })
       }
-        .padding(0)
-        .width(44)
-        .height(44)
-        .backgroundColor(Color.Transparent)
-        .accessibilityText('刷新状态')
-        .onClick(() => this.store.refresh())
     }
     .width('100%')
-    .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+    .padding({ left: 16, right: 16, top: 12, bottom: 8 })
   }
 
   @Builder
   serversPage() {
-    Row({ space: 12 }) {
-      this.brand()
-      Blank()
-      Button() {
-        Row({ space: 6 }) {
-          Image($r('app.media.add_connection')).width(20).height(20).objectFit(ImageFit.Contain)
-            .accessibilityLevel('no')
-          Text('连接').fontSize(14).fontWeight(FontWeight.Medium).fontColor(CARD_BACKGROUND)
-        }.justifyContent(FlexAlign.Center)
-      }.id('add-server').width(88).height(46).padding(0).borderRadius(23).backgroundColor(GREEN)
+    Row({ space: 10 }) {
+      Text('你的机器').fontSize(18).fontWeight(FontWeight.Medium).fontColor(INK)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.machines_more')).width(22).height(22).accessibilityLevel('no')
+      }.id('machines-options').headerButton()
+        .accessibilityText('机器列表选项')
+        .bindMenu([
+          { value: '刷新', action: () => { void this.store.refreshOverview(); } },
+          { value: this.diagnosticBusy ? '正在导出…' : '复制诊断', enabled: !this.diagnosticBusy,
+            action: () => { void this.copyDiagnostics(); } }
+        ], { systemMaterial: this.menuMaterial })
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.add_connection')).width(22).height(22).accessibilityLevel('no')
+      }.id('add-server').headerButton().backgroundColor(PRIMARY_BACKGROUND).border({ width: 0 })
         .accessibilityText('添加连接').onClick(() => this.store.editServer())
-    }.width('100%').padding(20)
-    Row() {
-      Text('你的机器').fontSize(22).fontWeight(FontWeight.Medium).fontColor(INK)
-      Blank()
-      Button(this.diagnosticBusy ? '正在导出…' : '复制诊断').height(40).fontSize(12).fontColor(MUTED).backgroundColor(Color.Transparent)
-        .enabled(!this.diagnosticBusy).onClick(() => this.copyDiagnostics())
-      Button('刷新').height(40).fontSize(13).fontColor(GREEN).backgroundColor(PALE_GREEN)
-        .onClick(() => this.store.refreshOverview())
-    }.width('100%').padding({ left: 20, right: 20, bottom: 10 })
+    }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 8 })
     List({ space: 20 }) {
       if (this.store.servers.length === 0) {
         ListItem() {
           Column({ space: 14 }) {
-            Text('添加一个 Server，接续多台机器上的 Codex 会话。').fontSize(16).lineHeight(25).fontColor(MUTED)
-            Button('添加 Server').backgroundColor(GREEN).onClick(() => this.store.editServer())
+            Text('添加连接，查看电脑上的会话。').fontSize(16).lineHeight(25).fontColor(MUTED)
+            Button('添加连接').height(44).fontColor(ON_PRIMARY).backgroundColor(PRIMARY_BACKGROUND)
+              .onClick(() => this.store.editServer())
           }.width('100%').padding(24).backgroundColor(CARD_BACKGROUND).borderRadius(20)
         }
       }
@@ -955,23 +995,18 @@ struct Index {
             onChoose: (serverId: string, targetId: string) => { void this.store.chooseTarget(serverId, targetId); } })
         }
       }, (entry: ServerEntry) => entry.profile.id)
-      ListItem() {
-        Text('机器由各 Server 配置；在前台每 10 秒更新状态。')
-          .fontSize(12).fontColor(MUTED).textAlign(TextAlign.Center).width('100%').padding(12)
-      }
-    }.layoutWeight(1).width('100%').padding({ left: 20, right: 20, bottom: 20 }).scrollBar(BarState.Off)
+      ListItem() { Row().height(20).width('100%').accessibilityLevel('no') }
+    }.layoutWeight(1).width('100%').padding({ left: 20, right: 20 })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+      .clipContent(ContentClipMode.SAFE_AREA)
+      .scrollBar(BarState.Off)
   }
 
   @Builder
   pairPage() {
+    this.pageHeader(this.store.editingServerId ? '管理连接' : '添加连接', '', false)
     Scroll() {
       Column({ space: 24 }) {
-        Row() {
-          this.brand()
-          Blank()
-          Button('返回').fontSize(13).height(40).fontColor(GREEN).backgroundColor(PALE_GREEN)
-            .onClick(() => this.store.showServers())
-        }.width('100%')
         Column({ space: 12 }) {
           Text('想法继续，\n不必守在电脑前。')
             .fontSize(34)
@@ -987,7 +1022,6 @@ struct Index {
         }
         .alignItems(HorizontalAlign.Start)
         Column({ space: 14 }) {
-          Text(this.store.editingServerId ? '管理 Server' : '添加 Server').fontSize(22).fontWeight(FontWeight.Medium).fontColor(INK)
           TextInput({ text: this.store.serverName, placeholder: 'Server 名称，例如：我的 Mac' })
             .id('server-name').height(50).fontSize(14).fontColor(INK).backgroundColor(PAGE_BACKGROUND).maxLength(80)
             .onChange((value: string) => this.store.serverName = value)
@@ -1023,7 +1057,7 @@ struct Index {
             .width('100%')
             .height(52)
             .fontSize(16)
-            .backgroundColor(GREEN)
+            .fontColor(ON_PRIMARY).backgroundColor(PRIMARY_BACKGROUND)
             .enabled(!this.store.busy && !!this.store.pairToken.trim() &&
               (!!this.store.endpoint.trim() || this.store.pairToken.trim().startsWith('http')))
             .onClick(() => this.store.pair())
@@ -1036,7 +1070,7 @@ struct Index {
               Text('仅从手机移除此 Server，电脑任务继续运行。').fontSize(12).fontColor(ERROR)
               Row({ space: 12 }) {
                 Button('取消').fontColor(GREEN).backgroundColor(PALE_GREEN).onClick(() => this.removeServerId = '')
-                Button('确认移除').backgroundColor(ERROR).enabled(!this.store.busy).onClick(() => {
+                Button('确认移除').fontColor(ON_DANGER).backgroundColor(DANGER_BACKGROUND).enabled(!this.store.busy).onClick(() => {
                   this.store.removeServer(this.store.editingServerId);
                   this.removeServerId = '';
                 })
@@ -1125,7 +1159,7 @@ struct Index {
               Column({ space: 6 }) {
                 ForEach(this.store.displayedWorkspaceThreads(workspace.cwd), (thread: ThreadSummary) => {
                   this.threadRow(thread)
-                }, (thread: ThreadSummary) => `${JSON.stringify(thread)}:${this.store.hiddenReason(thread)}`)
+                }, (thread: ThreadSummary) => `${JSON.stringify(thread)}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`)
                 if (this.store.workspacePage(workspace.cwd).busy) {
                   Text('正在加载会话…').fontSize(12).fontColor(MUTED)
                 }
@@ -1165,16 +1199,19 @@ struct Index {
   threadRow(thread: ThreadSummary) {
     Column({ space: 4 }) {
       Row({ space: 8 }) {
-        if (thread.status === 'active') {
-          Text('●').fontSize(9).fontColor(GREEN)
+        if (thread.status === 'active' || thread.activeTurnId) {
+          LoadingProgress().width(16).height(16).color(GREEN).accessibilityLevel('no')
         }
         Text(thread.title || '新会话')
           .fontSize(16)
-          .fontWeight(FontWeight.Medium)
+          .fontWeight(this.store.isThreadUnread(thread) ? FontWeight.Medium : FontWeight.Regular)
           .fontColor(INK)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
+        if (this.store.isThreadUnread(thread)) {
+          Circle().width(6).height(6).fill(GREEN).accessibilityLevel('no')
+        }
         Text(shortTime(thread.lastActivityAt && Number.isFinite(thread.lastActivityAt) && thread.lastActivityAt > 0 ? thread.lastActivityAt : thread.updatedAt))
           .fontSize(12).fontColor(MUTED).maxLines(1)
       }.width('100%')
@@ -1199,7 +1236,7 @@ struct Index {
     .backgroundColor(CARD_BACKGROUND)
     .borderRadius(RADIUS_CARD)
     .border({ width: 0.5, color: HAIRLINE })
-    .accessibilityText(`${thread.title || '新会话'}${this.store.hiddenReason(thread) ? '，已隐藏' : ''}，轻点打开，长按${this.store.hiddenReason(thread) ? '恢复显示' : '隐藏会话'}`)
+    .accessibilityText(`${thread.title || '新会话'}，${thread.status === 'active' || thread.activeTurnId ? '运行中' : thread.status === 'systemError' ? '需要关注' : '正常'}${this.store.isThreadUnread(thread) ? '，未读' : ''}${this.store.hiddenReason(thread) ? '，已隐藏' : ''}，轻点打开，长按${this.store.hiddenReason(thread) ? '恢复显示' : '隐藏会话'}`)
     .gesture(
       GestureGroup(GestureMode.Exclusive,
         LongPressGesture({ repeat: false, duration: 600 }).onAction(() => this.showThreadActions(thread)),
@@ -1209,93 +1246,123 @@ struct Index {
   }
 
   @Builder
-  threadsPage() {
-    Column({ space: 10 }) {
-      Row() {
-        this.brand()
-        Blank()
-        Button({ type: ButtonType.Circle }) {
-          Image($r('app.media.add_connection')).width(22).height(22).accessibilityLevel('no')
-        }
-          .id('new-thread')
-          .padding(0)
-          .width(46)
-          .height(46)
-          .backgroundColor(GREEN)
-          .enabled(this.store.ready)
-          .accessibilityText('新建会话')
-          .onClick(() => this.openNew())
-      }
-      .width('100%')
-      Button(`‹  ${this.store.contextTitle}`).fontSize(13).height(44).fontColor(GREEN).backgroundColor(Color.Transparent)
-        .width('100%').onClick(() => this.store.showServers())
+  browserHeader() {
+    Row({ space: 10 }) {
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.navigation_back')).width(22).height(22).accessibilityLevel('no')
+      }.id('back-to-servers').headerButton()
+        .accessibilityText('返回机器列表').onClick(() => this.store.showServers())
+      Text(this.store.targetTitle).fontSize(18).fontWeight(FontWeight.Medium).fontColor(INK)
+        .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.browser_settings')).width(22).height(22).accessibilityLevel('no')
+      }.id('open-settings').headerButton()
+        .accessibilityText('设置').onClick(() => {
+          this.store.screen = 'settings';
+          this.store.loadDevices();
+        })
+      Button({ type: ButtonType.Circle }) {
+        Image($r('app.media.add_connection')).width(22).height(22).accessibilityLevel('no')
+      }.id('new-thread').headerButton().backgroundColor(PRIMARY_BACKGROUND).border({ width: 0 })
+        .enabled(this.store.ready).accessibilityText('新建会话').onClick(() => this.openNew())
+    }.width('100%').padding({ left: 16, right: 16, top: 12, bottom: 8 })
+    if (this.store.mode === 'workspaces' && this.store.workspace !== null) {
       Row({ space: 4 }) {
-        Button('全部会话')
-          .id('browse-all')
-          .layoutWeight(1)
-          .height(44)
-          .fontSize(14)
-          .fontWeight(this.store.mode === 'all' ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(this.store.mode === 'all' ? CARD_BACKGROUND : GREEN)
-          .backgroundColor(this.store.mode === 'all' ? GREEN : Color.Transparent)
-          .onClick(() => this.store.setMode('all'))
-        Button('工作路径')
-          .id('browse-workspaces')
-          .layoutWeight(1)
-          .height(44)
-          .fontSize(14)
-          .fontWeight(this.store.mode === 'workspaces' ? FontWeight.Medium : FontWeight.Normal)
-          .fontColor(this.store.mode === 'workspaces' ? CARD_BACKGROUND : GREEN)
-          .backgroundColor(this.store.mode === 'workspaces' ? GREEN : Color.Transparent)
-          .onClick(() => this.store.setMode('workspaces'))
-      }
-      .padding(4)
-      .backgroundColor(SURFACE_SUBTLE)
-      .borderRadius(28)
-      if (this.store.mode === 'workspaces' && this.store.workspace !== null) {
-        Column({ space: 7 }) {
-          Button('‹  全部工作路径')
-            .fontSize(13)
-            .fontColor(GREEN)
-            .backgroundColor(Color.Transparent)
-            .height(40)
-            .padding({ left: 0, right: 12 })
-            .onClick(() => this.store.selectWorkspace(null))
-          Text(workspaceName(this.store.workspace || ''))
-            .fontSize(20).fontWeight(FontWeight.Medium).fontColor(INK)
-          Text(this.store.workspace || '未指定工作路径')
-            .fontSize(12).fontColor(MUTED).maxLines(2).wordBreak(WordBreak.BREAK_ALL)
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-      }
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: 6 }) {
+            Image($r('app.media.navigation_back')).width(18).height(18).accessibilityLevel('no')
+            Text(workspaceName(this.store.workspace || '')).fontSize(14).fontColor(GREEN)
+              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+          }.width('100%')
+        }.layoutWeight(1).height(40).padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText('返回全部工作路径').onClick(() => this.store.selectWorkspace(null))
+        Button({ type: ButtonType.Circle }) {
+          Image($r('app.media.machines_more')).width(22).height(22).accessibilityLevel('no')
+        }.headerButton()
+          .accessibilityText('查看完整工作路径').onClick(() => this.showWorkspaceDetails(this.store.workspace || ''))
+      }.width('100%').padding({ left: 20, right: 16 })
+    }
+    Row({ space: 8 }) {
       TextInput({ text: this.store.search,
-        placeholder: this.overview() ? '搜索项目名称或完整路径' : '搜索会话' })
-        .id('thread-search')
-        .height(48)
-        .fontSize(14)
-        .fontColor(INK)
+        placeholder: this.overview() ? '搜索项目名称或路径' : '搜索会话' })
+        .id('thread-search').height(44).layoutWeight(1).fontSize(14).fontColor(INK)
         .backgroundColor(CARD_BACKGROUND).borderRadius(RADIUS_FIELD)
         .border({ width: 0.5, color: HAIRLINE })
         .onChange((value: string) => this.store.setSearch(value))
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 4 }) {
+          Image($r('app.media.browser_filter')).width(18).height(18).accessibilityLevel('no')
+          Text(this.store.includeHiddenThreads ? '含隐藏' : '筛选').fontSize(12).fontColor(GREEN)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+        }.width('100%').padding({ left: 6, right: 6 }).justifyContent(FlexAlign.Center)
+      }.id('thread-visibility-filter').width(80).height(44).padding(0).borderRadius(22)
+        .backgroundColor(this.store.includeHiddenThreads ? PALE_GREEN : Color.Transparent)
+        .accessibilityText(this.store.search.trim() ? '搜索包含隐藏会话，查看筛选规则' :
+          this.store.showHidden ? '已显示隐藏会话，打开筛选' : '打开会话筛选')
+        .bindMenu([
+          { value: this.store.search.trim() ? '搜索已包含隐藏会话' : this.store.showHidden ? '收起隐藏会话' : '显示隐藏会话',
+            enabled: !this.store.search.trim(), action: () => { this.store.showHidden = !this.store.showHidden; } },
+          { value: '会话显示规则', action: () => this.showVisibilityRules() }
+        ], { systemMaterial: this.menuMaterial })
+    }.width('100%').padding({ left: 20, right: 16, bottom: 10 })
+  }
+
+  @Builder
+  browserTab(mode: string, title: string) {
+    Column() {
       Row() {
-        Text(this.overview() ? '工作路径' : '你的会话').fontSize(12).fontColor(MUTED)
-        Blank()
-        Text(`${this.overview() ? this.visibleWorkspaces().length : this.store.displayedThreads.length}`)
-          .fontSize(12).fontColor(MUTED)
-        Button(this.store.search.trim() ? '搜索含隐藏' : this.store.showHidden ? '收起隐藏' : '显示隐藏')
-          .id('toggle-hidden-threads').height(44).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
-          .margin({ left: 10 }).enabled(!this.store.search.trim())
-          .onClick(() => { this.store.showHidden = !this.store.showHidden; })
-      }
-      .width('100%')
-      Text(this.store.search.trim() ? '搜索包含隐藏会话，可长按恢复显示。' :
-        this.store.showHidden ? '已显示隐藏会话，可长按恢复到默认列表。' : '默认隐藏 3 天无交互的会话；长按可隐藏。')
-        .fontSize(12).lineHeight(17).fontColor(MUTED).width('100%')
-    }
-    .padding({ left: 20, right: 20, top: 12, bottom: 8 })
-    .width('100%')
+        Text(title).fontSize(14).fontWeight(this.store.mode === mode ? FontWeight.Medium : FontWeight.Normal)
+          .fontColor(this.store.mode === mode ? ON_PRIMARY : GREEN)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.width('100%').height(36).justifyContent(FlexAlign.Center)
+        .backgroundColor(this.store.mode === mode ? PRIMARY_BACKGROUND : Color.Transparent).borderRadius(18)
+        .padding({ left: 8, right: 8 })
+    }.id(mode === 'all' ? 'browse-all' : 'browse-workspaces')
+      // The native floating bar already reserves 4vp above and below its content.
+      .width('100%').height(44).padding({ left: 4, right: 4 }).justifyContent(FlexAlign.Center)
+      .accessibilityText(`${title}${this.store.mode === mode ? '，已选中' : ''}`)
+  }
+
+  @Builder
+  threadsPage() {
+    this.browserHeader()
+    Tabs({ barPosition: BarPosition.End, index: this.store.mode === 'all' ? 0 : 1 }) {
+      TabContent() {
+        if (this.store.mode === 'all') { this.threadList() }
+      }.clip(false).tabBar(this.browserTab('all', '全部会话'))
+      TabContent() {
+        if (this.store.mode === 'workspaces') { this.threadList() }
+      }.clip(false).tabBar(this.browserTab('workspaces', '工作路径'))
+    }.id('thread-browser-tabs').layoutWeight(1).width('100%')
+      // Two floating tabs otherwise default to a compact 168vp bar.
+      .scrollable(false).animationDuration(0).barWidth('90%').barHeight(52).barOverlap(true)
+      .barFloatingStyle({ barBottomMargin: 10,
+        maskColor: Color.Transparent, maskHeight: 0, systemMaterial: this.browserMaterial })
+      // Only List painting extends behind the gesture bar; the floating controls keep their safe-area position.
+      .expandSafeArea([], []).clip(false)
+      .onTabBarClick((index: number) => this.store.setMode(index === 0 ? 'all' : 'workspaces'))
+      .onChange((index: number) => {
+        const mode = index === 0 ? 'all' : 'workspaces';
+        if (this.store.mode !== mode) this.store.setMode(mode);
+      })
+  }
+
+  @Builder
+  threadList() {
     List({ space: this.overview() ? 6 : 12 }) {
+      if (this.store.boot && !this.store.boot.connection.connected && !this.store.error) {
+        ListItem() {
+          Column({ space: 4 }) {
+            Row({ space: 8 }) {
+              Text('当前机器暂未连接').fontSize(14).fontColor(ERROR).layoutWeight(1)
+              Button('重试').height(44).fontSize(13).fontColor(GREEN).backgroundColor(Color.Transparent)
+                .onClick(() => { void this.store.refresh(); })
+            }.width('100%')
+            Text(this.store.boot.connection.message).fontSize(12).fontColor(MUTED).width('100%')
+              .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }.width('100%').padding({ left: 4, right: 4, bottom: 8 })
+        }
+      }
       if (this.overview()) {
         if (this.store.search.trim()) {
           this.workspaceSection('search')
@@ -1306,7 +1373,7 @@ struct Index {
       } else {
         ForEach(this.store.displayedThreads, (thread: ThreadSummary) => {
           ListItem() { this.threadRow(thread) }
-        }, (thread: ThreadSummary) => `${JSON.stringify(thread)}:${this.store.hiddenReason(thread)}`)
+        }, (thread: ThreadSummary) => `${JSON.stringify(thread)}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`)
       }
       if (this.store.listBusy) {
         ListItem() {
@@ -1326,10 +1393,11 @@ struct Index {
             }
           }.width('100%').padding(24)
         }
-      } else if (this.overview() ? this.visibleWorkspaces().length === 0 : this.store.threads.length === 0) {
+      } else if (this.store.boot?.connection.connected &&
+        (this.overview() ? this.visibleWorkspaces().length === 0 : this.store.threads.length === 0)) {
         ListItem() {
           Text(this.store.search ? '没有匹配的结果' :
-            this.overview() && this.store.workspaces.length > 0 ? '这些工作路径下的会话均已隐藏，可搜索路径或点击“显示隐藏”查看。' : '你的会话将在这里显示。')
+            this.overview() && this.store.workspaces.length > 0 ? '这些工作路径下的会话均已隐藏，可搜索路径或在筛选中显示隐藏会话。' : '你的会话将在这里显示。')
             .fontSize(14).fontColor(MUTED).width('100%').padding(30).textAlign(TextAlign.Center)
         }
       }
@@ -1344,27 +1412,13 @@ struct Index {
             .enabled(!this.store.listBusy).onClick(() => this.store.loadMore())
         }
       }
+      ListItem() { Row().height(76).width('100%').accessibilityLevel('no') }
     }
-    .layoutWeight(1)
-    .width('100%')
-    .padding({ left: 20, right: 20, bottom: 16 })
+    .height('100%').width('100%')
+    .padding({ left: 20, right: 20 })
+    .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+    .clipContent(ContentClipMode.SAFE_AREA)
     .scrollBar(BarState.Off)
-    Row({ space: 10 }) {
-      Text('●').fontSize(10).fontColor(this.store.ready ? GREEN : '#BA8E45')
-      Column({ space: 3 }) {
-        Text(this.store.ready ? '电脑已连接' : '等待连接').fontSize(13).fontColor(INK)
-        Text(this.store.boot?.device.name || 'HarmonyOS 手机').fontSize(12).fontColor(MUTED)
-      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-      Button('设置')
-        .id('open-settings')
-        .height(44).fontSize(13).fontColor(GREEN).backgroundColor(PALE_GREEN)
-        .onClick(() => {
-          this.store.screen = 'settings';
-          this.store.loadDevices();
-        })
-    }
-    .width('100%')
-    .padding({ left: 24, right: 24, top: 12, bottom: 12 })
   }
 
   @Builder
@@ -1374,8 +1428,8 @@ struct Index {
         Image($r('app.media.composer_send')).width(21).height(21).accessibilityLevel('no')
       }
       .id('expand-message-composer')
-      .width(44).height(44).padding(0).backgroundColor(GREEN)
-      .shadow({ radius: 12, color: '#1420382D', offsetX: 0, offsetY: 3 })
+      .width(44).height(44).padding(0).backgroundColor(PRIMARY_BACKGROUND)
+      .shadow({ radius: 12, color: FLOATING_SHADOW, offsetX: 0, offsetY: 3 })
       .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
       .accessibilityText('展开输入框')
       .onClick(() => this.setComposerCollapsed(false))
@@ -1467,7 +1521,8 @@ struct Index {
             .accessibilityText(`周额度 ${this.store.weeklyQuotaView.label}，查看会话用量与权限`)
             .onClick(() => this.openUsageDetails())
             .bindSheet(this.quotaOpen && this.quotaScope === this.store.chatScope, this.weeklyQuotaDetails(), {
-              height: '80%', title: { title: '会话用量与权限' }, systemMaterial: this.sheetMaterial, onDisappear: () => { this.quotaOpen = false; }
+              height: '80%', title: { title: '会话用量与权限' }, systemMaterial: this.sheetMaterial,
+              onDisappear: () => { this.quotaOpen = false; this.scheduleReadingContext(); }
             })
           if (this.store.snapshot?.thread.status === 'active') {
             Button({ type: ButtonType.Normal }) {
@@ -1481,7 +1536,7 @@ struct Index {
           }
           Button({ type: ButtonType.Circle }) {
             if (this.store.sending) {
-              LoadingProgress().width(20).height(20).color(Color.White)
+              LoadingProgress().width(20).height(20).color(ON_PRIMARY)
             } else {
               Image($r('app.media.composer_send')).width(21).height(21).accessibilityLevel('no')
             }
@@ -1491,7 +1546,7 @@ struct Index {
             this.sendButtonArea = area;
             this.updateComposerAnchor();
           })
-          .padding(0).height(44).width(44).backgroundColor(GREEN)
+          .padding(0).height(44).width(44).backgroundColor(PRIMARY_BACKGROUND)
           .enabled(!this.store.readOnly && this.store.ready && !this.store.busy && !this.store.sending && !this.store.uploading && !this.store.permissionChangeState &&
             this.store.snapshot?.thread.canAcceptDirectInput !== false &&
             (!!this.store.draft.trim() || this.store.attachments.length > 0))
@@ -1510,9 +1565,9 @@ struct Index {
       }
       // Keep the material on the input card so the surrounding timeline stays clear.
       .width('100%')
-      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN, { colorMode: ThemeColorMode.LIGHT })
-      .border({ width: 0.5, color: '#80FFFFFF' }).borderRadius(RADIUS_FIELD)
-      .shadow({ radius: 12, color: '#1420382D', offsetX: 0, offsetY: 3 })
+      .backgroundBlurStyle(BlurStyle.COMPONENT_THIN, { colorMode: ThemeColorMode.SYSTEM })
+      .border({ width: 0.5, color: COMPOSER_BORDER }).borderRadius(RADIUS_FIELD)
+      .shadow({ radius: 12, color: FLOATING_SHADOW, offsetX: 0, offsetY: 3 })
       .hitTestBehavior(HitTestMode.BLOCK_HIERARCHY)
     }
     .width('100%')
@@ -1635,6 +1690,7 @@ struct Index {
           if (!this.questionNavigation) {
             this.followLatest = true;
             this.setComposerCollapsed(false);
+            this.scheduleReadingContext();
           }
         })
         .onAppear(() => {
@@ -1689,7 +1745,7 @@ struct Index {
           }
           .id('jump-to-latest')
           .width(44).height(44).padding(0).backgroundColor(CARD_BACKGROUND)
-          .shadow({ radius: 12, color: '#1020382D', offsetX: 0, offsetY: 2 })
+          .shadow({ radius: 12, color: SUBTLE_SHADOW, offsetX: 0, offsetY: 2 })
           .border({ width: 0.5, color: HAIRLINE })
           .margin({ right: this.composerAnchor.right + (this.composerCollapsed ? 56 : 0),
             bottom: this.composerCollapsed ? this.composerAnchor.bottom : this.composerHeight + 12 })
@@ -1724,7 +1780,7 @@ struct Index {
     }.layoutWeight(1).width('100%').clip(false)
     .bindSheet(this.userOriginalOpen, this.userOriginal(), {
       height: '70%', title: { title: '用户消息' }, systemMaterial: this.sheetMaterial,
-      onDisappear: () => { this.userOriginalOpen = false; }
+      onDisappear: () => { this.userOriginalOpen = false; this.scheduleReadingContext(); }
     })
   }
 
@@ -1733,23 +1789,16 @@ struct Index {
     this.pageHeader('新建会话', '选择或输入工作路径。')
     Scroll() {
       Column({ space: 18 }) {
-        Row({ space: 10 }) {
-          Text('工作区').fontSize(13).fontColor(MUTED).layoutWeight(1)
-          if (this.store.newWorkspaceMode === 'existing') {
-            Button(this.store.newProjectsLoading ? '正在加载…' : '刷新工作区')
-              .id('refresh-new-projects').height(32).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
-              .enabled(!this.store.newProjectsLoading && !this.store.busy)
-              .onClick(() => this.store.refreshNewProjects())
-          }
-        }.width('100%')
+        Text(this.store.newProjectsLoading && this.store.newWorkspaceMode === 'existing' ? '工作区 · 正在加载…' : '工作区')
+          .fontSize(13).fontColor(MUTED).width('100%')
         Row({ space: 8 }) {
           Button('已有工作区').id('new-workspace-existing').height(36).layoutWeight(1).fontSize(13)
-            .fontColor(this.store.newWorkspaceMode === 'existing' ? CARD_BACKGROUND : GREEN)
-            .backgroundColor(this.store.newWorkspaceMode === 'existing' ? GREEN : PALE_GREEN)
+            .fontColor(this.store.newWorkspaceMode === 'existing' ? ON_PRIMARY : GREEN)
+            .backgroundColor(this.store.newWorkspaceMode === 'existing' ? PRIMARY_BACKGROUND : PALE_GREEN)
             .enabled(!this.store.busy).onClick(() => this.store.setNewWorkspaceMode('existing'))
           Button('手动路径').id('new-workspace-manual').height(36).layoutWeight(1).fontSize(13)
-            .fontColor(this.store.newWorkspaceMode === 'manual' ? CARD_BACKGROUND : GREEN)
-            .backgroundColor(this.store.newWorkspaceMode === 'manual' ? GREEN : PALE_GREEN)
+            .fontColor(this.store.newWorkspaceMode === 'manual' ? ON_PRIMARY : GREEN)
+            .backgroundColor(this.store.newWorkspaceMode === 'manual' ? PRIMARY_BACKGROUND : PALE_GREEN)
             .enabled(!this.store.busy).onClick(() => this.store.setNewWorkspaceMode('manual'))
         }.width('100%')
         if (this.store.newWorkspaceMode === 'manual') {
@@ -1802,7 +1851,7 @@ struct Index {
         }
         Button(this.store.busy ? '正在创建…' : '创建会话  ↗')
           .id('create-thread')
-          .height(52).width('100%').fontSize(16).backgroundColor(GREEN)
+          .height(52).width('100%').fontSize(16).fontColor(ON_PRIMARY).backgroundColor(PRIMARY_BACKGROUND)
           .enabled(this.store.ready && !this.store.busy && !this.store.creationOutcomeUnknown && this.store.newWorkspaceValid &&
             (this.store.newWorkspaceMode === 'manual' || !this.store.newProjectsLoading))
           .onClick(() => this.store.createThread(this.store.newProject))
@@ -1834,7 +1883,7 @@ struct Index {
         Row({ space: 10 }) {
           Button('取消').height(42).fontSize(13).fontColor(GREEN).backgroundColor(PALE_GREEN)
             .onClick(() => this.revokeId = '')
-          Button('确认撤销').height(42).fontSize(13).backgroundColor(ERROR)
+          Button('确认撤销').height(42).fontSize(13).fontColor(ON_DANGER).backgroundColor(DANGER_BACKGROUND)
             .enabled(!this.store.busy)
             .onClick(() => {
               this.store.revokeDevice(device.id);
@@ -1861,8 +1910,6 @@ struct Index {
             .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
           Text(this.store.boot?.connection.message || '')
             .fontSize(12).lineHeight(20).fontColor(MUTED)
-          Button('重新同步').height(44).fontSize(13).fontColor(GREEN).backgroundColor(PALE_GREEN)
-            .onClick(() => this.store.refresh())
         }.alignItems(HorizontalAlign.Start).width('100%').padding(20)
           .backgroundColor(CARD_BACKGROUND).borderRadius(RADIUS_CARD)
       }
