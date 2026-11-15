@@ -42,6 +42,13 @@ test('session expiry, cookies, and bounded pairing rate limit', () => {
     assert.ok(cookie.includes('HttpOnly; SameSite=Strict'));
     assert.ok(cookie.endsWith('; Secure'));
     assert.equal(sessionToken(cookie), result.token);
+    assert.equal(result.device.expiresAt, now + 180 * 86400_000);
+    assert.ok(cookie.includes('Max-Age=15552000'));
+    assert.ok(sessionCookie('', true, true).includes('Max-Age=0'));
+    now += 30 * 86400_000;
+    assert.ok(auth.authenticate(result.token));
+    now = result.device.expiresAt - 1;
+    assert.ok(auth.authenticate(result.token));
     now = result.device.expiresAt;
     assert.equal(auth.authenticate(result.token), null);
     assert.deepEqual(auth.list(), []);

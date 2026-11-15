@@ -13,6 +13,7 @@ import type { ClientType, Device } from '../shared/protocol.js';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const tokenPattern = /^[A-Za-z0-9_-]{43}$/;
 const safeId = /^[a-f0-9-]{36}$/;
+const SESSION_MAX_AGE_SECONDS = 180 * 86400;
 interface Credential {
   tokenHash: string;
   origin: string;
@@ -120,7 +121,7 @@ export class AuthStore {
         tokenHash: hash(session),
         origin,
         createdAt: this.now(),
-        expiresAt: this.now() + 30 * 86400_000,
+        expiresAt: this.now() + SESSION_MAX_AGE_SECONDS * 1000,
         lastSeenAt: this.now(),
       });
       record.name = name.trim().slice(0, 80) || '我的手机';
@@ -366,7 +367,7 @@ export function sessionToken(cookie?: string): string | undefined {
     ?.slice('codex_phone='.length);
 }
 export function sessionCookie(token: string, secure: boolean, clear = false): string {
-  return `codex_phone=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${clear ? 0 : 30 * 86400}${secure ? '; Secure' : ''}`;
+  return `codex_phone=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${clear ? 0 : SESSION_MAX_AGE_SECONDS}${secure ? '; Secure' : ''}`;
 }
 
 /** Count attempts before checking credentials. Trust the socket address, never X-Forwarded-For. */

@@ -391,7 +391,7 @@ test('each origin expires separately even when another origin renews the install
       clientType: 'harmony',
       origin: funnel,
     })!;
-    f.advance(29 * 86400_000);
+    f.advance(179 * 86400_000);
     assert.equal(f.auth.authenticate(local.token), null);
     assert.ok(f.auth.authenticate(remote.token));
     assert.equal(f.auth.list()[0].authorizationCount, 1);
