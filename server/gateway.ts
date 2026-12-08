@@ -8,7 +8,8 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { Config } from './config.js';
 import { AuthError, AuthStore, PairingLimiter, sessionToken, sessionCookie } from './auth.js';
 import { MAX_IMAGE_BYTES } from './uploads.js';
-import { normalizeThreadName, type CodexAdapter } from './codex.js';
+import { normalizeThreadName } from './codex.js';
+import type { BackendAdapter } from './backend.js';
 import { TargetManager, type TargetRuntime } from './targets.js';
 import { GatewayDiagnostics } from './diagnostics.js';
 import { creationProjects, manualWorkspacePath } from './creation-projects.js';
@@ -65,7 +66,7 @@ async function body(req: IncomingMessage, max: number): Promise<Buffer> {
 }
 export function createGateway(
   config: Config,
-  backend: CodexAdapter | Pick<TargetManager, 'all' | 'get' | 'close'>,
+  backend: BackendAdapter | Pick<TargetManager, 'all' | 'get' | 'close'>,
 ) {
   const targets = 'all' in backend ? backend : new TargetManager(config, backend);
   const auth = new AuthStore(config.dataDir);

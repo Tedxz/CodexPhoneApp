@@ -1,8 +1,8 @@
 # Codex Phone
 
-从手机查看、继续和控制电脑上的 Codex 会话。
+从手机查看、继续和控制电脑上的 Codex 与 Antigravity 会话。
 
-Codex Phone 是一个自托管的移动端接入项目，包含响应式网页、HarmonyOS 原生应用和 Node.js 网关。网关连接电脑上**已经运行的 Codex 共享后端**，让你离开电脑后仍能查看任务进度、发送文字或图片、追加指令，以及处理审批。也可以由网关通过 SSH 接入远程开发机。
+Codex Phone 是一个自托管的移动端接入项目，包含响应式网页、HarmonyOS 原生应用和 Node.js 网关。网关连接电脑上**已经运行的 Codex 共享后端**，或通过 SSH 托管远端 **Antigravity CLI（agy）的 ACP 进程**，让你离开电脑后仍能查看任务进度、发送文字或图片、追加指令，以及处理审批。
 
 本项目是独立的社区项目，与 OpenAI 无官方隶属关系。
 
@@ -22,6 +22,8 @@ Codex Phone 是一个自托管的移动端接入项目，包含响应式网页�
 
 **接入前提：Codex 必须提供可连接的共享 control socket，并支持适配器所需协议。** 不同 Codex 版本、Desktop 与 CLI 运行方式可能使用不同后端。能读取历史不代表能控制另一个进程的任务；跨端控制需要按[验收清单](docs/ACCEPTANCE.md)验证。项目处于早期开发阶段，协议兼容范围见[适配器说明](server/codex-protocol.md)。
 
+Antigravity 目标使用官方 `agy acp` 接口，需目标用户已登录且版本支持 ACP。网关共享自己持有的 ACP 进程，支持加载已保存会话；不保证接管另一个 CLI、桌面 App 或 IDE 已在运行的任务。配置和能力限制见 [Antigravity 子节点](docs/MULTI-SERVER.md#antigravity-子节点)。
+
 ## 架构与模块
 
 ```mermaid
@@ -30,19 +32,20 @@ flowchart LR
     App[HarmonyOS 原生应用] -->|HTTP / WebSocket| Gateway
     Gateway -->|本机 Unix socket| Local[已有 Codex 共享后端]
     Gateway -->|SSH socket 转发| Remote[远程 Codex 共享后端]
+    Gateway -->|SSH stdio / ACP| Agy[网关托管的远程 agy 进程]
 ```
 
-网关负责配对、设备授权、文件上传和协议转换，通过统一的 `/api/v1` 接口服务两种客户端。会话和任务在 Codex 后端执行，电脑端的权限与审批策略继续生效；网关不会为接入另起独立的 Codex app-server。
+网关负责配对、设备授权、文件上传和协议转换，通过统一的 `/api/v1` 接口服务两种客户端。会话和任务在所选后端执行，其权限与审批策略继续生效。网关不会为接入另起独立的 Codex app-server；agy 则使用网关启动的 ACP 子进程，停止网关或 SSH 中断可能结束该进程及其任务。
 
-| 目录                            | 模块与职责                                                                  |
-| ------------------------------- | --------------------------------------------------------------------------- |
-| [`web/`](web/)                  | React + TypeScript 网页，包含会话浏览、对话界面、设备管理及客户端状态       |
-| [`harmony/`](harmony/README.md) | ArkTS / ArkUI 原生应用，包含原生界面、相册选择、凭据存储与网络连接          |
-| [`server/`](server/)            | Node.js 网关，负责 HTTP/WS、认证、Codex 协议适配、本机及 SSH 目标、图片传输 |
-| [`shared/`](shared/)            | 共用协议类型、同步状态和脱敏诊断逻辑；后两者生成对应的原生 ArkTS 模块       |
-| [`scripts/`](scripts/)          | 连接诊断、真实后端验收、macOS 服务配置生成及 HarmonyOS 构建工具             |
-| [`tests/`](tests/)              | 网关、协议、网页状态、SSH 传输与原生逻辑的自动测试                          |
-| [`docs/`](docs/)                | 部署、接口、验收和资源说明                                                  |
+| 目录                            | 模块与职责                                                                    |
+| ------------------------------- | ----------------------------------------------------------------------------- |
+| [`web/`](web/)                  | React + TypeScript 网页，包含会话浏览、对话界面、设备管理及客户端状态         |
+| [`harmony/`](harmony/README.md) | ArkTS / ArkUI 原生应用，包含原生界面、相册选择、凭据存储与网络连接            |
+| [`server/`](server/)            | Node.js 网关，负责 HTTP/WS、认证、Codex / ACP 适配、本机及 SSH 目标、图片传输 |
+| [`shared/`](shared/)            | 共用协议类型、同步状态和脱敏诊断逻辑；后两者生成对应的原生 ArkTS 模块         |
+| [`scripts/`](scripts/)          | 连接诊断、真实后端验收、macOS 服务配置生成及 HarmonyOS 构建工具               |
+| [`tests/`](tests/)              | 网关、协议、网页状态、SSH 传输与原生逻辑的自动测试                            |
+| [`docs/`](docs/)                | 部署、接口、验收和资源说明                                                    |
 
 一个 **Server（网关）** 是客户端配对的入口；一个 **目标机器** 是网关接入的本机或 SSH 开发机。设备授权属于网关，会话、模型和上传图片按目标机器隔离。已配对客户端可访问该网关配置的全部目标，适合个人设备使用。
 
@@ -52,6 +55,7 @@ flowchart LR
 
 - Node.js **22.13 或更新版本**，以及 npm；使用 nvm 时可运行 `nvm install && nvm use`。
 - 已登录并运行的 Codex，以及当前用户可访问的共享 control socket。默认路径为 `~/.codex/app-server-control/app-server-control.sock`；自定义路径通过 `socketPath` 配置。
+- 可选 Antigravity SSH 子节点：远端安装并登录支持 ACP 的 agy，配置使用其绝对可执行路径；见 [`config.agy.example.json`](config.agy.example.json)。
 - 网关及目标机器使用支持 Unix socket 的环境，主要面向 macOS / Linux。HarmonyOS 客户端构建另需 DevEco Studio，见[原生工程说明](harmony/README.md)。
 
 ### 2. 安装与启动网关
@@ -68,7 +72,7 @@ npm start
 
 `config.local.json` 是不进入 Git 的本机配置。默认项目目录为当前仓库，可修改 `projects` 指向需要新建会话的项目。路径相对于运行命令的工作目录解析，建议自定义配置使用绝对路径。
 
-`doctor` 进行配置、构建和共享后端的只读连接检查；出现错误时先按[故障排查](docs/DEPLOYMENT.md#诊断)处理。网关直接使用 `tsx` 运行 TypeScript，安装时需要包含开发依赖。`npm start` 在前台运行，请保持终端打开。
+`doctor` 进行配置、构建和后端连接检查；agy 目标会启动临时 ACP 进程并只查询能力与列表，不创建或发送会话。出现错误时先按[故障排查](docs/DEPLOYMENT.md#诊断)处理。网关直接使用 `tsx` 运行 TypeScript，安装时需要包含开发依赖。`npm start` 在前台运行，请保持终端打开。
 
 ### 3. 配对客户端
 
@@ -131,7 +135,7 @@ npm run revoke -- <设备ID>
 
 同一 App 安装或同一浏览器站点实例重复配对会复用客户端记录。撤销或退出客户端会使其全部入口授权和现有连接失效。
 
-手机断线、退出应用或停止网关，不等于停止 Codex 任务。恢复连接后，客户端会重新同步会话；若发送后断线且结果未确认，先核对历史再决定是否重发。macOS 登录启动及服务启停见[服务维护](docs/FUNNEL-SERVICE.md)。
+手机断线或退出应用不停止仍由后端持有的任务。停止网关不影响独立运行的 Codex，但会关闭网关托管的 agy ACP 进程；更新网关前应检查 agy 的运行任务。恢复连接后，客户端会重新同步会话；若发送后断线且结果未确认，先核对历史再决定是否重发。macOS 登录启动及服务启停见[服务维护](docs/FUNNEL-SERVICE.md)。
 
 聊天状态区分「正在同步会话」「实时连接正常」「仅能读取历史」「会话同步未完成」和「操作结果待确认」，并显示最近成功同步的本地时间及 UTC 偏移。这个时间表示当前快照已同步，不表示更早的历史全部加载完成。实时订阅中断时可尝试通过 HTTP 读取历史；此时暂停写入，不会误报为其他客户端占用写入权限。重连和刷新不会自动重放发送、停止或审批操作。
 

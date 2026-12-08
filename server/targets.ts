@@ -1,17 +1,38 @@
 import { basename, join, posix } from 'node:path';
 import { hostname } from 'node:os';
-import type { Capabilities, ConnectionState, GatewayEvent, Project } from '../shared/protocol.js';
-import type { Config, SshTargetConfig } from './config.js';
+import type {
+  Capabilities,
+  ConnectionState,
+  GatewayEvent,
+  ModelOption,
+  Project,
+} from '../shared/protocol.js';
+import {
+  remotePath,
+  type Config,
+  type SshTargetConfig,
+  type SshCodexTargetConfig,
+  type SshAgyTargetConfig,
+} from './config.js';
 import { CodexAdapter, CodexError } from './codex.js';
+import type { BackendAdapter } from './backend.js';
+import { AgyAdapter, type AgyAdapterOptions } from './agy.js';
 import { UploadStore } from './uploads.js';
-import { SftpTransfer, SshTunnel, type TunnelState } from './ssh.js';
+import {
+  SftpTransfer,
+  SshTunnel,
+  sshOptions,
+  spawnManaged,
+  type CommandSpawner,
+  type TunnelState,
+} from './ssh.js';
 
 export interface TargetRuntime {
   id: string;
   name: string;
   kind: 'local' | 'ssh';
   projects: Project[];
-  codex: CodexAdapter;
+  codex: BackendAdapter;
   uploads: UploadStore;
   readonly connection: ConnectionState;
   readonly capabilities: Capabilities;
@@ -19,7 +40,12 @@ export interface TargetRuntime {
 }
 export interface TargetManagerOptions {
   codexFactory?: (socketPath: string) => CodexAdapter;
-  tunnelFactory?: (target: SshTargetConfig) => SshTunnel;
+  agyFactory?: (options: AgyAdapterOptions) => BackendAdapter;
+  /** Test-only SSH directory probe injection. */
+  directorySpawner?: CommandSpawner;
+  /** Test-only read-only model catalog injection. */
+  catalogSpawner?: CommandSpawner;
+  tunnelFactory?: (target: SshCodexTargetConfig) => SshTunnel;
   transferFactory?: (target: SshTargetConfig) => SftpTransfer;
   /** Test-only deadline injection; no HTTP/config control. */
   imagePreparationTimeoutMs?: number;
@@ -46,7 +72,7 @@ class RemoteTarget implements TargetRuntime {
   private preparing = new Map<string, Promise<void>>();
   private readonly imagePreparationTimeoutMs: number;
   constructor(
-    private readonly config: SshTargetConfig,
+    private readonly config: SshCodexTargetConfig,
     dataDir: string,
     options: TargetManagerOptions,
   ) {
@@ -260,11 +286,337 @@ class RemoteTarget implements TargetRuntime {
   }
 }
 
+/** OpenSSH executes its final argument through the remote login shell. */
+function shellQuote(value: string): string {
+  if (/[\x00-\x1f\x7f]/.test(value)) throw new Error('远端参数不能包含控制字符');
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+export function agySshArgs(config: SshAgyTargetConfig): string[] {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(config.sshHost))
+    throw new Error('agy 需要有效的 SSH Host 别名');
+  const cwd = remotePath(config.agy.cwd, 'agy.cwd');
+  const executable = remotePath(config.agy.executable, 'agy.executable');
+  return [
+    ...sshOptions(),
+    '-T',
+    '-o',
+    'ClearAllForwardings=yes',
+    config.sshHost,
+    `cd ${shellQuote(cwd)} && exec ${shellQuote(executable)} acp --stdio`,
+  ];
+}
+
+export function agyLaunchOptions(
+  config: SshAgyTargetConfig,
+  workspaceDirectory: (path: string) => Promise<boolean> = (path) =>
+    probeAgyDirectory(config, path),
+  loadModels: () => Promise<ModelOption[]> = () => loadAgyModels(config),
+): AgyAdapterOptions {
+  return {
+    command: 'ssh',
+    args: agySshArgs(config),
+    cwd: config.agy.cwd,
+    workspaceDirectory,
+    loadModels,
+  };
+}
+
+const agyEfforts = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+/** `agy models` is a read-only tab-separated catalog. A suffix is an effort only
+ * when the human-readable label independently identifies the same effort. */
+export function parseAgyModels(output: string): ModelOption[] {
+  const models = new Map<string, ModelOption>();
+  for (const line of output.split(/\r?\n/)) {
+    const columns = line.trim().split('\t');
+    if (columns.length !== 2) continue;
+    const [slug, name] = columns.map((value) => value.trim());
+    if (
+      !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(slug) ||
+      !name ||
+      name.length > 512 ||
+      /[\x00-\x1f\x7f]/.test(name)
+    )
+      continue;
+    const suffix = /-(low|medium|high|xhigh|max)$/.exec(slug);
+    const labelEffort = /\s+\((low|medium|high|xhigh|max)\)$/i.exec(name);
+    const grouped = !!suffix && labelEffort?.[1].toLowerCase() === suffix[1];
+    const id = grouped ? slug.slice(0, -suffix![0].length) : slug;
+    const label = grouped ? name.slice(0, -labelEffort![0].length).trim() : name;
+    if (!id || !label) continue;
+    let model = models.get(id);
+    if (!model) {
+      model = { id, label, efforts: [] };
+      models.set(id, model);
+    }
+    if (grouped && !model.efforts.includes(suffix![1])) model.efforts.push(suffix![1]);
+  }
+  for (const model of models.values())
+    model.efforts.sort((a, b) => agyEfforts.indexOf(a) - agyEfforts.indexOf(b));
+  return [...models.values()];
+}
+
+export async function loadAgyModels(
+  config: SshAgyTargetConfig,
+  options: { spawn?: CommandSpawner; signal?: AbortSignal } = {},
+): Promise<ModelOption[]> {
+  const args = agySshArgs(config);
+  args[args.length - 1] =
+    `cd ${shellQuote(config.agy.cwd)} && exec ${shellQuote(config.agy.executable)} models`;
+  if (options.signal?.aborted)
+    throw new CodexError('BACKEND_UNAVAILABLE', 'Antigravity 连接已关闭');
+  return new Promise<ModelOption[]>((resolve, reject) => {
+    const child = (options.spawn ?? spawnManaged)('ssh', args);
+    let settled = false;
+    let bytes = 0;
+    const chunks: Buffer[] = [];
+    const done = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else {
+        const models = parseAgyModels(Buffer.concat(chunks).toString('utf8'));
+        if (!models.length)
+          reject(new CodexError('MODELS_UNAVAILABLE', 'Antigravity 未返回可识别的模型目录'));
+        else resolve(models);
+      }
+    };
+    const abort = () => {
+      child.kill('SIGTERM');
+      done(new CodexError('BACKEND_UNAVAILABLE', 'Antigravity 连接已关闭'));
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      done(new CodexError('MODELS_UNAVAILABLE', 'Antigravity 模型目录读取超时'));
+    }, 30_000);
+    options.signal?.addEventListener('abort', abort, { once: true });
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      if (settled) return;
+      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += data.length;
+      if (bytes > 512 * 1024) {
+        child.kill('SIGTERM');
+        done(new CodexError('MODELS_UNAVAILABLE', 'Antigravity 模型目录超过接收限制'));
+      } else chunks.push(data);
+    });
+    child.stderr?.resume();
+    child.stdin?.on('error', () => {});
+    child.stdin?.end();
+    child.once('error', () =>
+      done(new CodexError('MODELS_UNAVAILABLE', '无法启动 Antigravity 模型目录读取')),
+    );
+    child.once('close', (code) => {
+      if (code !== 0) done(new CodexError('MODELS_UNAVAILABLE', 'Antigravity 模型目录读取失败'));
+      else done();
+    });
+  });
+}
+
+export async function probeAgyDirectory(
+  config: SshAgyTargetConfig,
+  path: string,
+  options: { spawn?: CommandSpawner; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  const directory = remotePath(path, '工作路径');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(config.sshHost))
+    throw new Error('agy 需要有效的 SSH Host 别名');
+  if (options.signal?.aborted)
+    throw new CodexError('BACKEND_UNAVAILABLE', 'Antigravity 连接已关闭');
+  return new Promise<boolean>((resolve, reject) => {
+    const child = (options.spawn ?? spawnManaged)('ssh', [
+      ...sshOptions(),
+      '-T',
+      '-o',
+      'ClearAllForwardings=yes',
+      config.sshHost,
+      `test -d ${shellQuote(directory)}`,
+    ]);
+    let settled = false;
+    const done = (error?: Error, isDirectory = false) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', abort);
+      if (error) reject(error);
+      else resolve(isDirectory);
+    };
+    const abort = () => {
+      child.kill('SIGTERM');
+      done(new CodexError('BACKEND_UNAVAILABLE', 'Antigravity 连接已关闭'));
+    };
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      done(new CodexError('REMOTE_PATH_UNAVAILABLE', '远端目录核验超时，尚未创建会话'));
+    }, 15_000);
+    options.signal?.addEventListener('abort', abort, { once: true });
+    child.stdout?.resume();
+    child.stderr?.resume();
+    child.stdin?.on('error', () => {});
+    child.stdin?.end();
+    child.once('error', () =>
+      done(new CodexError('REMOTE_PATH_UNAVAILABLE', '无法启动远端目录核验')),
+    );
+    child.once('exit', (code) => {
+      if (code !== 0 && code !== 1)
+        done(new CodexError('REMOTE_PATH_UNAVAILABLE', '远端目录核验失败，尚未创建会话'));
+      else done(undefined, code === 0);
+    });
+  });
+}
+
+class AgyRemoteTarget implements TargetRuntime {
+  readonly kind = 'ssh' as const;
+  readonly id: string;
+  readonly name: string;
+  readonly projects: Project[];
+  readonly codex: BackendAdapter;
+  readonly uploads: UploadStore;
+  private stopped = true;
+  private backendReady = false;
+  private backendFailed = false;
+  private generation = 0;
+  private checking?: NodeJS.Timeout;
+  private publishing = false;
+  private readonly directoryAbort = new AbortController();
+
+  constructor(
+    private readonly config: SshAgyTargetConfig,
+    dataDir: string,
+    private readonly options: TargetManagerOptions,
+  ) {
+    this.id = config.id;
+    this.name = config.name;
+    this.projects = config.projects;
+    this.uploads = new UploadStore(
+      join(dataDir, 'targets', config.id),
+      `/api/v1/targets/${config.id}/uploads`,
+    );
+    const adapterOptions = agyLaunchOptions(
+      config,
+      (path) => this.workspaceDirectory(path),
+      () =>
+        loadAgyModels(config, {
+          spawn: options.catalogSpawner,
+          signal: this.directoryAbort.signal,
+        }),
+    );
+    this.codex = options.agyFactory?.(adapterOptions) ?? new AgyAdapter(adapterOptions);
+    this.codex.on('event', this.onEvent);
+  }
+
+  get connection(): ConnectionState {
+    const state = this.codex.connection;
+    return {
+      ...state,
+      connected: state.connected && this.backendReady && !this.stopped,
+      sharedBackend: false,
+      stage: this.stopped
+        ? 'stopped'
+        : !state.connected
+          ? 'agy_connecting'
+          : this.backendReady
+            ? 'ready'
+            : 'agy_checking',
+      ...(state.connected && !this.backendReady && !this.stopped
+        ? {
+            message: this.backendFailed
+              ? 'Antigravity 会话列表验证失败，请检查远端登录状态和版本'
+              : 'Antigravity 已握手，正在验证会话列表',
+            ...(this.backendFailed ? { errorCode: 'AGY_PROTOCOL' } : {}),
+          }
+        : {}),
+    };
+  }
+
+  get capabilities(): Capabilities {
+    return {
+      ...this.codex.capabilities,
+      images: this.connection.connected && this.codex.capabilities.images,
+      liveControl: this.connection.connected && this.codex.capabilities.liveControl,
+    };
+  }
+
+  private changed(): void {
+    this.publishing = true;
+    try {
+      this.codex.emit('event', { type: 'connection', connection: this.connection });
+    } finally {
+      this.publishing = false;
+    }
+  }
+
+  private readonly onEvent = (event: GatewayEvent): void => {
+    if (event.type !== 'connection' || this.publishing) return;
+    const generation = ++this.generation;
+    this.backendReady = false;
+    this.backendFailed = false;
+    if (this.checking) clearTimeout(this.checking);
+    this.checking = undefined;
+    if (event.connection.connected && !this.stopped) void this.checkBackend(generation);
+  };
+
+  private async checkBackend(generation: number): Promise<void> {
+    try {
+      await this.codex.listThreads();
+      if (this.stopped || this.generation !== generation) return;
+      this.backendReady = true;
+      this.backendFailed = false;
+      this.changed();
+    } catch {
+      if (this.stopped || this.generation !== generation) return;
+      this.backendFailed = true;
+      this.changed();
+      this.checking = setTimeout(() => {
+        this.checking = undefined;
+        void this.checkBackend(generation);
+      }, 30_000);
+      this.checking.unref();
+    }
+  }
+
+  private async workspaceDirectory(path: string): Promise<boolean> {
+    if (this.stopped) throw new CodexError('BACKEND_UNAVAILABLE', 'Antigravity 连接已关闭');
+    return probeAgyDirectory(this.config, path, {
+      spawn: this.options.directorySpawner,
+      signal: this.directoryAbort.signal,
+    });
+  }
+
+  start(): void {
+    if (!this.stopped) return;
+    this.stopped = false;
+    void this.codex.connect().catch(() => {});
+  }
+
+  async prepareImages(ids: string[]): Promise<string[]> {
+    if (!ids.length) return [];
+    if (!this.connection.connected)
+      throw new CodexError('BACKEND_UNAVAILABLE', '该机器的 Antigravity 尚未连接');
+    if (!this.capabilities.images)
+      throw new CodexError('IMAGES_UNAVAILABLE', '该 Antigravity 后端不支持图片输入');
+    // ACP embeds only validated uploads in its prompt, so no SFTP staging is needed.
+    return this.uploads.attach(ids);
+  }
+
+  async close(): Promise<void> {
+    this.stopped = true;
+    ++this.generation;
+    if (this.checking) clearTimeout(this.checking);
+    this.checking = undefined;
+    this.codex.off('event', this.onEvent);
+    this.codex.close();
+    this.directoryAbort.abort();
+  }
+}
+
 export class TargetManager {
   private readonly targets = new Map<string, TargetRuntime>();
-  private readonly remotes: RemoteTarget[] = [];
+  private readonly remotes: (RemoteTarget | AgyRemoteTarget)[] = [];
   private started = false;
-  constructor(config: Config, localAdapter?: CodexAdapter, options: TargetManagerOptions = {}) {
+  constructor(config: Config, localAdapter?: BackendAdapter, options: TargetManagerOptions = {}) {
     const codex =
       localAdapter ??
       options.codexFactory?.(config.socketPath) ??
@@ -288,7 +640,10 @@ export class TargetManager {
       },
     });
     for (const target of config.sshTargets ?? []) {
-      const runtime = new RemoteTarget(target, config.dataDir, options);
+      const runtime =
+        target.backend === 'agy'
+          ? new AgyRemoteTarget(target, config.dataDir, options)
+          : new RemoteTarget(target, config.dataDir, options);
       this.remotes.push(runtime);
       this.targets.set(runtime.id, runtime);
     }

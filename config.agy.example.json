@@ -1,0 +1,21 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "publicUrl": "http://127.0.0.1:8787",
+  "allowedOrigins": [],
+  "projects": [{ "name": "CodexPhoneApp", "path": "." }],
+  "sshTargets": [
+    {
+      "id": "agy-remote",
+      "name": "Antigravity remote",
+      "backend": "agy",
+      "sshHost": "my-agy-host",
+      "agy": {
+        "executable": "/home/me/.local/bin/agy",
+        "cwd": "/home/me/Code"
+      },
+      "projects": [{ "name": "Code", "path": "/home/me/Code" }]
+    }
+  ],
+  "dataDir": ".codex-phone"
+}

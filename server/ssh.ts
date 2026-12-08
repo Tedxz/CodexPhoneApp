@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { mkdtempSync, chmodSync, lstatSync, rmSync } from 'node:fs';
 import { basename, join, posix } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { SshTargetConfig } from './config.js';
+import type { SshTargetConfig, SshCodexTargetConfig } from './config.js';
 
 export type CommandSpawner = (command: string, args: string[]) => ChildProcess;
 
@@ -111,7 +111,7 @@ export class SshTunnel extends EventEmitter {
   private generation = 0;
   private stateValue: TunnelState = { ready: false, stage: 'stopped', message: 'SSH 尚未连接' };
   constructor(
-    readonly target: SshTargetConfig,
+    readonly target: SshCodexTargetConfig,
     private readonly options: TunnelOptions = {},
   ) {
     super();

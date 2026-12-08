@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import WebSocket from 'ws';
 import { loadConfig } from '../server/config.js';
 import { SftpTransfer, SshTunnel } from '../server/ssh.js';
+import { AgyAdapter } from '../server/agy.js';
+import { agyLaunchOptions, probeAgyDirectory } from '../server/targets.js';
 
 const execFileAsync = promisify(execFile);
 let failures = 0;
@@ -105,7 +107,7 @@ async function probe(socketPath: string) {
 }
 
 async function main() {
-  console.log('Codex Phone 只读诊断（不启动后端、不恢复会话、不修改系统配置）');
+  console.log('Codex Phone 只读诊断（不创建或恢复会话，不修改系统配置）');
   const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
   report(major > 22 || (major === 22 && minor >= 13) ? 'OK' : 'FAIL', 'Node.js', process.version);
   const config = await loadConfig();
@@ -178,6 +180,28 @@ async function main() {
     }
   for (const target of config.sshTargets ?? []) {
     if (targetId && targetId !== target.id) continue;
+    if (target.backend === 'agy') {
+      console.log(`\n机器 ${target.name} (${target.id})：启动临时 ACP 进程，仅握手与查询列表`);
+      const adapter = new AgyAdapter(agyLaunchOptions(target));
+      try {
+        await adapter.connect();
+        const result = await adapter.listThreads();
+        report('OK', `${target.id} ACP`, `握手成功，会话列表返回 ${result.data.length} 条`);
+        report('OK', `${target.id} 会话控制`, '使用网关托管的 ACP 进程；未接管其他终端的活跃任务');
+        for (const project of target.projects) {
+          report(
+            (await probeAgyDirectory(target, project.path)) ? 'OK' : 'FAIL',
+            `${target.id} 项目目录`,
+            project.path,
+          );
+        }
+      } catch (error) {
+        report('FAIL', `${target.id} ACP`, error instanceof Error ? error.message : '连接失败');
+      } finally {
+        adapter.close();
+      }
+      continue;
+    }
     console.log(`\n机器 ${target.name} (${target.id})：仅检查已有 SSH 与 Codex，不创建远端文件`);
     const tunnel = new SshTunnel(target);
     const transfer = new SftpTransfer(target);

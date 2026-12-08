@@ -1,16 +1,16 @@
 # 网关接口 v1
 
-网页与 HarmonyOS 原生客户端使用同一网关。接口类型以 [`shared/protocol.ts`](../shared/protocol.ts) 为准；客户端不直接连接 Codex control socket，也不接收电脑端 Codex 登录凭据。
+网页与 HarmonyOS 原生客户端使用同一网关。接口类型以 [`shared/protocol.ts`](../shared/protocol.ts) 为准；客户端不直接连接 Codex control socket 或 agy ACP，也不接收后端登录凭据。
 
 ## Server 与目标机器
 
 一个 Server 是一个已配对的网关入口，它可以管理本机和多个 SSH 目标。配对、设备授权、退出登录属于 Server；项目、会话、模型、图片和实时连接属于目标机器。已配对客户端可以访问该 Server 显式配置的全部目标。
 
-`GET /api/v1/targets` 需要认证，返回 `{ data: TargetSummary[] }`。每个摘要包含 `id`、`name`、`kind`（`local` 或 `ssh`）、`connection`、`capabilities`。本机目标的 `name` 使用网关所在计算机的系统主机名，省略末尾的 `.local`；SSH 目标保留配置中的名称，目标 ID 不受显示名称影响。离线目标仍在列表中；`connection.stage`、`errorCode` 可用于区分 SSH 与 Codex 的连接问题，目录查询不等待全部目标上线。
+`GET /api/v1/targets` 需要认证，返回 `{ data: TargetSummary[] }`。每个摘要包含 `id`、`name`、`kind`（`local` 或 `ssh`）、`connection`、`capabilities`。本机目标的 `name` 使用网关所在计算机的系统主机名，省略末尾的 `.local`；SSH 目标保留配置中的名称，目标 ID 不受显示名称影响。离线目标仍在列表中；`connection.stage`、`errorCode` 可用于区分 SSH、Codex 或 agy 的连接问题，目录查询不等待全部目标上线。
 
 新客户端使用 `/api/v1/targets/:targetId` 作为会话接口前缀：
 
-`Bootstrap.projects` 默认合并该目标的配置项目与后端已有会话的有效工作路径，按路径去重并保留配置项目的 ID 与名称。`projectsWarning` 为可选的目录发现失败或后端离线说明，此时仍返回配置项目。`thread.create` 接收互斥的 `projectId` 或 `cwd`。选择已有项目时，服务端重新核验其属于该目标的配置或发现目录；手动路径须为目标机器上的绝对路径，去除首尾空白后不超过 4096 字符，不含 C0 或 DEL 控制字符，不展开 `~` 或环境变量。网关确认手动路径存在且为目录：本机使用文件元数据，远端调用该目标的 `fs/getMetadata`；验证失败、不支持或目标离线均不创建会话。前端打开新建页面时刷新选项，旧请求不能覆盖切换机器后的列表，也不覆盖手动输入。
+`Bootstrap.projects` 默认合并该目标的配置项目与后端已有会话的有效工作路径，按路径去重并保留配置项目的 ID 与名称。`projectsWarning` 为可选的目录发现失败或后端离线说明，此时仍返回配置项目。`thread.create` 接收互斥的 `projectId` 或 `cwd`。选择已有项目时，服务端重新核验其属于该目标的配置或发现目录；手动路径须为目标机器上的绝对路径，去除首尾空白后不超过 4096 字符，不含 C0 或 DEL 控制字符，不展开 `~` 或环境变量。网关确认手动路径存在且为目录：本机使用文件元数据，远端 Codex 调用该目标的 `fs/getMetadata`，agy 通过安全转义的 SSH `test -d` 检查；验证失败、不支持或目标离线均不创建会话。前端打开新建页面时刷新选项，旧请求不能覆盖切换机器后的列表，也不覆盖手动输入。
 
 `GET /api/v1/targets/:targetId/bootstrap?projects=0` 使用轻量模式，仅在 `projects` 中返回该目标的配置项目，直接返回设备、连接、能力及目标摘要，不调用或等待工作路径扫描。主动省略目录发现不产生 `projectsWarning`；离线状态仍由 `connection` 返回。该参数也适用于旧路径 `/api/v1/bootstrap`。只有显式 `projects=0` 跳过发现，省略参数或使用其他值保留默认的完整发现及失败、离线提示。浏览会话和恢复连接可使用轻量模式，打开新建页面时使用默认请求获取完整工作区选项。
 
@@ -33,6 +33,22 @@
 旧会话接口及 `/api/v1/ws` 始终指向 `local`，不会随其他客户端选择而改变。目标不存在返回 `404 TARGET_NOT_FOUND`，目标不可用不回退到本机。新客户端只有在旧网关的 `/targets` 明确返回 404 时才使用单机兼容模式；认证、网络或其他错误不触发回退。
 
 同一会话 ID、审批 ID、上传 ID 在不同目标间不互通。事件 `epoch/seq`、发送锁及请求去重均按目标隔离。客户端使用 `(serverId, targetId, threadId)` 隔离草稿、附件与缓存，切换目标后丢弃旧上下文的迟到响应。实际部署见 [多 Server 与 SSH 机器配置](MULTI-SERVER.md)。
+
+## Antigravity ACP 适配
+
+配置为 `backend: "agy"` 的 SSH 目标沿用上述 HTTP/WS 接口。网关把 ACP 的 `session/list`、`session/load`、`session/new` 和 `session/prompt` 映射为会话列表、历史、新建及发送，把 `session/update` 转成统一的消息、工具与会话事件。历史加载使用 ACP 回放，回放阶段不发出完成或待处理系统提醒；分页游标属于当前适配器历史视图，失效时应重新同步。
+
+模型与思考选项优先使用 ACP 返回的 `configOptions`；尚未打开会话时，通过只读 `agy models` 读取目录，最多缓存 60 秒，不为获取目录创建会话。实际发送前仍按当前会话的 ACP 选项核验。运行中追加指令和取消分别通过 ACP 提示与 `session/cancel` 完成。客户端不能将某一账户或编辑器的模型列表当作其他目标的可用列表，也不能把缺少的用量字段补成 0。当前适配的手动重命名返回 `RENAME_UNAVAILABLE`；账户周额度及重置次数返回 `status: "unavailable"`；权限配置列表同样返回 `unavailable`，不会把 Codex 权限配置用于 agy。Plan 模式与单次批准分别按已提供的 ACP 能力处理。
+
+ACP 没有独立的提示接收确认。适配器只在完整纯文本用户消息回显或对应 `session/prompt` 响应后确认发送；带图片的提示须等待对应响应。普通助手输出、工具事件和 SSH 写入成功均不能单独证明接收。等待期间使用没有用户角色的「消息待确认」条目，不参与客户端的已发送消息核对；后端确认后原位替换为用户消息。默认等待 30 秒仍无确认时返回 `OUTCOME_UNKNOWN`，保留结果待确认状态，继续接收流式输出且不会自动重发；前一条提示尚未确认时阻止再次发送或追加，仍可停止当前任务。若期间收到审批或表单请求，提前结束发送等待并保留结果待确认状态，让客户端可以处理待办。空闲会话刷新会重新加载历史，正在运行的会话使用当前实时状态，旧版本分页游标不能用于新历史。
+
+ACP 的 `session/request_permission` 映射为 `PendingRequest`。仅将后端明确提供的 `allow_once`、`reject_once` 选项映射为允许本次或拒绝，取消使用 ACP 的取消结果；不把永久允许选项替换成单次允许。请求 ID 与 ACP 连接代次绑定，断线、取消或已处理的请求不能重放。支持的 `elicitation/create` 表单转成问题；未知或无法安全映射的表单保留拒绝/取消，不自动授权。
+
+服务端支持表单的回答、拒绝和取消；现有只显示「提交回答」的手机客户端可填答，取消需使用停止任务，完整表单操作入口依赖客户端后续适配。审批回复只确认已发出，不把断线或请求消失当作操作执行成功。
+
+ACP `usage_update` 的 `used` 和 `size` 用于会话上下文读数，`session/prompt` 完成响应中的 `usage` 映射到统一 Token 字段；未提供的数据保持未知。下文的 Codex `thread/tokenUsage/updated`、`account/rateLimits/read`、`permissionProfile/list` 等方法只说明 Codex 适配，不是 agy 的后端请求。
+
+`connection.sharedBackend` 对 agy 为 `false`：它表示网关托管的 ACP 进程，不表示无法由多个已配对手机客户端共同访问该网关。手机断线不关闭这个进程；网关停止或 SSH 中断可能中止其任务。加载已保存会话不保证接管其他 CLI、桌面或 IDE 进程的实时任务。仅检查列表或额度不会启动模型轮次；读取正文可能加载会话到 ACP，但不会发送提示或自动回答审批。
 
 ## 身份与 HTTP
 
@@ -88,7 +104,7 @@
 
 图片支持 PNG、JPEG、WebP，单张上限 10 MiB；服务端核对文件签名与 MIME。每次发送最多 8 张。API 不接受任意本地文件路径；上传返回的 ID 用于后续发送。未被消息引用的过期上传在网关启动时清理，已引用图片保留。
 
-SSH 目标发送图片前，网关先经 SFTP 上传到配置的私有目录，成功后才向 Codex 提交远端路径。图片记录绑定目标，远端路径映射持久保存，历史回显使用网关保留的原文件。传输失败不会启动任务，发送结果不明时不会重放。未配置或无法使用 SFTP 时，目标可报告 `images: false`，其他能力独立可用；网关不会按历史内容任意读取远端文件。
+Codex SSH 目标发送图片前，网关先经 SFTP 上传到配置的私有目录，成功后才向 Codex 提交远端路径。图片记录绑定目标，远端路径映射持久保存，历史回显使用网关保留的原文件。传输失败不会启动任务，发送结果不明时不会重放。未配置或无法使用 SFTP 时，目标可报告 `images: false`，其他能力独立可用；网关不会按历史内容任意读取远端文件。agy 目标根据 ACP 图片能力发送经过同样校验的图片内容块，不使用 SFTP 或 `uploadDir`，也不接受客户端传入任意本地路径。
 
 错误响应为 `{ error: { code, message } }`。常见状态码：`400` 无效输入、`401` 未配对或凭据失效、`403` 来源不允许、`409` 身份冲突、`413` 内容过大、`429` 限流、`503` 后端不可用。后端离线时页面仍可显示连接状态。
 
@@ -219,7 +235,7 @@ Guardian 请求只来自网关当前后端连接实际收到的通知，最多�
 
 事件包含连接变化、会话变化、会话用量/权限元数据、账户额度、消息更新/增量、轮次结束、待审批/审批完成与 resync，具体字段见共享类型。`epoch` 随网关重启改变，`seq` 在当前实例中递增。会话快照附带 `eventCursor`，用于与正在接收的事件对齐。事件是实时通知，不是持久事件日志；客户端重连、发现序号缺口或收到 resync 时，重新获取会话快照与待处理请求。
 
-`turn.completed` 携带 `{ threadId, turnId, status: 'completed' | 'failed' | 'interrupted' }`，只由后端实际 `turn/completed` 通知产生。客户端可据成功完成状态发送系统提醒，不能把 `thread.changed` 的空闲状态、重命名或读取历史当作回复完成。问题提醒来自包含异步问题的 `item.updated` 或 `request.pending`，批准提醒也使用 `request.pending`。通知去重按 Server、目标机器、会话和稳定的轮次/消息/请求 ID 隔离，快照只用于记录已见状态，不触发历史通知。客户端通知不更改任务、问题和批准的实际状态，也不保证 App 被挂起或关闭后的推送送达。
+`turn.completed` 携带 `{ threadId, turnId, status: 'completed' | 'failed' | 'interrupted' }`，来自 Codex 实际 `turn/completed` 通知或 ACP 当前提示的完成/取消结果。客户端可据成功完成状态发送系统提醒，不能把 `thread.changed` 的空闲状态、重命名或读取历史当作回复完成。问题提醒来自包含异步问题的 `item.updated` 或 `request.pending`，批准提醒也使用 `request.pending`。通知去重按 Server、目标机器、会话和稳定的轮次/消息/请求 ID 隔离，快照只用于记录已见状态，不触发历史通知。客户端通知不更改任务、问题和批准的实际状态，也不保证 App 被挂起或关闭后的推送送达。
 
 `ThreadSummary.isSubagent` 按后端 `parentThreadId` 或 `source.subAgent` 元数据标记自动派生会话；手动 fork 不因此视为子代理。上述提醒事件另带 `notificationEligible`：仅来源已确认的主会话为 `true`，子代理或来源尚未确定为 `false`，不会删除或阻止实时消息本身。客户端对静默事件仍消费去重键，避免稍后补发；旧网关可回退使用 `isSubagent` / `source: 'subAgent'`。打开且实际显示会话时清除同 Server、机器、会话的全部系统提醒；前台正在查看的会话保持静默，后台仍按正常规则提醒。
 
@@ -227,7 +243,7 @@ Guardian 请求只来自网关当前后端连接实际收到的通知，最多�
 
 每个操作使用随机唯一 ID。网关在当前进程内按设备、目标机器和请求 ID 缓存一小时的操作结果；相同作用域内的 ID 但不同参数会拒绝。这不提供跨网关重启的持久去重保证。发送后掉线且未收到确认时，客户端先核对历史，不自动重发生成操作。
 
-手机断线不会停止电脑任务。WebSocket 重连后需重新订阅当前会话并同步快照。草稿由客户端保存；已发送消息以服务器历史和当前轮次为准。
+手机断线不会停止仍有后端进程持有的任务。WebSocket 重连后需重新订阅当前会话并同步快照。网关停止不影响独立的 Codex 后端，但会关闭其托管的 agy ACP 进程；SSH 中断也可能中止 agy 任务。草稿由客户端保存；已发送消息以服务器历史和当前轮次为准。
 
 ### 客户端同步状态
 
@@ -258,4 +274,4 @@ Web 和原生使用 [`shared/sync.ts`](../shared/sync.ts) 的同一套状态说�
 
 连接恢复不证明此前操作成功。结果未知的提示由用户核对后清除；确定的业务拒绝不会误报为未知。发送、停止、审批回复和新建会话都不会自动重放，新建结果未知时需先核对会话列表再确认是否重试。重连、事件重复/缺口、网关 epoch 变化、迟到快照及更早历史页面使用两端共用测试场景验证。
 
-`ConnectionState.connected` 只表示网关与后端连接状态；`sharedBackend: true` 表示使用既有 socket 的架构，不代表所有电脑客户端已经过共享控制验收。能力或版本不支持时，应保留明确限制。部署后的真实能力依照 [验收清单](ACCEPTANCE.md) 记录。
+`ConnectionState.connected` 只表示网关与后端连接状态；`sharedBackend` 是布尔值，Codex 的 `true` 表示连接既有 socket，agy 的 `false` 表示网关托管 ACP 子进程。该字段不能证明所有电脑客户端已经过共享控制验收。能力或版本不支持时，应保留明确限制。部署后的真实能力依照 [验收清单](ACCEPTANCE.md) 记录。

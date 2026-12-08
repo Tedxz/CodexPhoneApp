@@ -194,7 +194,8 @@ export interface ConnectionState {
   connected: boolean;
   message: string;
   serverVersion?: string;
-  sharedBackend: true;
+  /** Whether this backend supports attaching to a shared external runtime. */
+  sharedBackend: boolean;
   stage?: string;
   errorCode?: string;
 }

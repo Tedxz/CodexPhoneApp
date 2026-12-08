@@ -15,17 +15,27 @@ export interface Config {
   tls?: { cert: string; key: string };
   sshTargets?: SshTargetConfig[];
 }
-export interface SshTargetConfig {
+interface SshTargetBase {
   id: string;
   name: string;
   sshHost: string;
-  socketPath: string;
   projects: Project[];
+}
+export interface SshCodexTargetConfig extends SshTargetBase {
+  backend?: 'codex';
+  socketPath: string;
   /** A dedicated remote directory. Omit to disable remote image uploads. */
   uploadDir?: string;
 }
+export interface SshAgyTargetConfig extends SshTargetBase {
+  backend: 'agy';
+  agy: { executable: string; cwd: string };
+  socketPath?: never;
+  uploadDir?: never;
+}
+export type SshTargetConfig = SshCodexTargetConfig | SshAgyTargetConfig;
 export function remotePath(value: unknown, label: string): string {
-  if (typeof value !== 'string' || !value.startsWith('/') || /[\0\r\n]/.test(value))
+  if (typeof value !== 'string' || !value.startsWith('/') || /[\x00-\x1f\x7f]/.test(value))
     throw new Error(`${label}必须为无控制字符的远端绝对路径`);
   return posix.normalize(value);
 }
@@ -48,8 +58,8 @@ function sshTargets(value: unknown): SshTargetConfig[] {
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(target.sshHost)
     )
       throw new Error(`SSH 机器 ${id} 需要有效的 SSH Host 别名`);
-    const socketPath = remotePath(target.socketPath, `${id} socketPath`);
-    if (socketPath.includes(':')) throw new Error('SSH socketPath 不能包含冒号');
+    if (target.backend !== undefined && target.backend !== 'codex' && target.backend !== 'agy')
+      throw new Error(`SSH 机器 ${id} 的 backend 必须为 codex 或 agy`);
     if (!Array.isArray(target.projects)) throw new Error(`SSH 机器 ${id} 的 projects 必须为数组`);
     const projects = target.projects.map((raw: unknown) => {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw))
@@ -64,15 +74,28 @@ function sshTargets(value: unknown): SshTargetConfig[] {
         path,
       };
     });
+    const common = { id, name: target.name.trim(), sshHost: target.sshHost, projects };
+    if (target.backend === 'agy') {
+      if (!target.agy || typeof target.agy !== 'object' || Array.isArray(target.agy))
+        throw new Error(`SSH 机器 ${id} 需要 agy.executable 和 agy.cwd`);
+      if (target.socketPath !== undefined || target.uploadDir !== undefined)
+        throw new Error('agy 使用 SSH stdio，不接受 socketPath 或 uploadDir');
+      const agy = target.agy as Record<string, unknown>;
+      const executable = remotePath(agy.executable, `${id} agy.executable`);
+      if (executable === '/') throw new Error('agy.executable 必须为可执行文件路径');
+      const cwd = remotePath(agy.cwd, `${id} agy.cwd`);
+      return { ...common, backend: 'agy', agy: { executable, cwd } };
+    }
+    if (target.agy !== undefined) throw new Error('agy 配置需要 backend 为 agy');
+    const socketPath = remotePath(target.socketPath, `${id} socketPath`);
+    if (socketPath.includes(':')) throw new Error('SSH socketPath 不能包含冒号');
     const uploadDir =
       target.uploadDir === undefined ? undefined : remotePath(target.uploadDir, '远端图片目录');
     if (uploadDir === '/') throw new Error('远端图片目录必须为专用目录，不能为根目录');
     return {
-      id,
-      name: target.name.trim(),
-      sshHost: target.sshHost,
+      ...common,
+      ...(target.backend === 'codex' ? { backend: 'codex' as const } : {}),
       socketPath,
-      projects,
       uploadDir,
     };
   });

@@ -35,9 +35,35 @@
 
 示例路径必须替换为真实路径。`id` 是稳定的小写标识，使用字母、数字、下划线和连字符，不得重复或使用保留值 `local`。客户端缓存与上传记录按此标识隔离；同一标识应始终指向同一机器和 SSH 用户，换目标时使用新标识。
 
-`sshHost` 引用运行网关的用户的 SSH 配置别名。目标路径为目标机上的 POSIX 绝对路径，不是网关路径，不使用 `~`。远端目录不可用只影响对应目标。新建会话可选择该目标的 `projects` 与后端已有会话的工作路径，也可手动输入该目标上的绝对目录。创建时按所选目标重新核验；远端手动路径通过远端 Codex 的 `fs/getMetadata` 确认目录存在，不会把本机目录检查结果用于远程目标，也不会自动创建目录。旧远端不支持此接口时提示改选已有工作区。
+`sshHost` 引用运行网关的用户的 SSH 配置别名。目标路径为目标机上的 POSIX 绝对路径，不是网关路径，不使用 `~`。远端目录不可用只影响对应目标。新建会话可选择该目标的 `projects` 与后端已有会话的工作路径，也可手动输入该目标上的绝对目录。创建时按所选目标重新核验；Codex 目标通过远端 `fs/getMetadata` 确认目录存在，Antigravity 目标通过参数安全转义后的 SSH `test -d` 检查，不会把本机目录检查结果用于远程目标，也不会自动创建目录。旧 Codex 后端不支持目录接口时提示改选已有工作区。
 
-修改配置后重新加载网关；本机 LaunchAgent 的启停命令见 [Funnel 服务维护](FUNNEL-SERVICE.md)。网关会独立维护各目标连接，手机断线或网关停止不会停止 Codex 任务。
+修改配置后重新加载网关；本机 LaunchAgent 的启停命令见 [Funnel 服务维护](FUNNEL-SERVICE.md)。网关会独立维护各目标连接。手机断线不会停止仍由网关持有的任务；网关停止不影响独立的 Codex 后端，但会关闭网关托管的 Antigravity ACP 进程。
+
+## Antigravity 子节点
+
+`sshTargets` 的 `backend` 缺省为 `codex`。设置为 `agy` 时，网关通过 SSH 启动目标用户的 `agy acp --stdio`，使用官方 ACP 协议提供会话、消息、工具过程和单次审批。该目标与同一 Server 下的 Codex 目标并列，沿用已有配对和目标隔离，不需要在远端开放网关端口。
+
+```json
+{
+  "id": "agy-remote",
+  "name": "Antigravity 开发机",
+  "backend": "agy",
+  "sshHost": "my-agy-host",
+  "agy": {
+    "executable": "/home/me/.local/bin/agy",
+    "cwd": "/home/me/Code"
+  },
+  "projects": [{ "name": "项目", "path": "/home/me/Code/project" }]
+}
+```
+
+将这一项加入网关的 `sshTargets`；完整示例见 [`config.agy.example.json`](../config.agy.example.json)。`agy.executable` 与 `agy.cwd` 都必须是远端绝对路径。使用可执行文件的绝对路径，避免 SSH 非登录环境没有加载交互终端的 PATH。`agy.cwd` 是 ACP 进程启动目录，`projects` 提供新建会话的常用工作区。`agy` 目标不接受 Codex 专用的 `socketPath` 或 `uploadDir`。
+
+目标用户须已安装支持 ACP 的 agy，并在目标机完成登录。可先执行 `ssh my-agy-host '/home/me/.local/bin/agy acp --help'` 核对版本能力；登录需要交互时在目标终端运行 agy，网关不复制其他机器的登录凭据。网关启动后先验证 ACP 握手与会话列表，认证或协议失败只使该目标不可用。
+
+网关持续持有自己的 ACP 子进程，手机与网页通过网关共享它。手机断线、关闭页面不结束该进程；网关停止、重启或 SSH 连接中断可能中止其运行任务，重连不会自动重发提示或审批。更新服务前应先检查该目标的运行任务。保存会话可由 ACP 加载，但这不保证接管独立 CLI、桌面 App 或 IDE 已在运行的会话，也不代表多个独立进程可以同时写入同一会话。
+
+模型、推理强度和 Plan 按 ACP 实际返回的选项提供。当前适配不提供手动重命名、账户周额度及重置次数，也不把 Codex 的权限配置套用到 agy；支持的单次审批仍可在手机处理。已保存会话的来源元数据不足时，不根据标题猜测子代理身份或补发历史通知。
 
 ## SSH 前提
 
@@ -59,17 +85,19 @@ Host workstation
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes workstation 'uname -s; id -un'
 ```
 
-目标机必须已经运行可提供共享 control socket 的 Codex。SSH 登录成功、安装了 Codex CLI、存在历史文件，都不能单独证明共享后端可用。网关通过 SSH 转发现有 Unix socket，完成协议握手和只读会话列表验证后，才将该目标标记为可用；每次后端重连都会重新验证。它不会启动独立 Codex 后端或以历史文件替代实时连接。
+对于 Codex 目标，目标机必须已经运行可提供共享 control socket 的 Codex。SSH 登录成功、安装了 Codex CLI、存在历史文件，都不能单独证明共享后端可用。网关通过 SSH 转发现有 Unix socket，完成协议握手和只读会话列表验证后，才将该目标标记为可用；每次后端重连都会重新验证。它不会启动独立 Codex 后端或以历史文件替代实时连接。
 
-首版支持 macOS、Linux 的 Unix socket。目标 SSH 服务需要允许 Unix socket 转发。连接失败时按机器状态区分 SSH 不可达、认证失败、转发失败和 Codex 后端不可用。
+Codex 接入支持 macOS、Linux 的 Unix socket，目标 SSH 服务需要允许 Unix socket 转发。Antigravity 接入使用 SSH stdio，无需 socket 转发。连接失败时按机器状态区分 SSH 不可达、认证失败、转发失败和后端不可用。
 
 ## 图片
 
-`uploadDir` 是专用于该网关上传图片的远端目录。SSH 用户需要创建或写入该目录的权限，目标需提供 SFTP 子系统。首次上传会逐级创建缺失目录，只将专用上传目录设置为 `0700`，不修改已有父目录的权限。图片先在网关校验并保存，再以临时文件传输，设置为 `0600` 并重命名后交给 Codex。
+Codex 目标的 `uploadDir` 是专用于该网关上传图片的远端目录。SSH 用户需要创建或写入该目录的权限，目标需提供 SFTP 子系统。首次上传会逐级创建缺失目录，只将专用上传目录设置为 `0700`，不修改已有父目录的权限。图片先在网关校验并保存，再以临时文件传输，设置为 `0600` 并重命名后交给 Codex。
 
 不要把此目录配置为共享文件根目录。已引用图片保留，消息历史通过网关保存的图片和远端路径映射回显；只清理本项目记录的过期未引用文件。网关不读取其他客户端图片对应的任意远端文件。
 
 未配置图片目录或 SFTP 不可用时，文字、历史与实时控制仍可工作，图片不可用原因在客户端显示。SFTP 就绪探测仅执行只读操作，目录的实际写入权限在首次上传时验证。一次发送的全部图片准备最多等待 30 秒；失败或超时后不会继续提交对话，网关会暂时禁用该目标的图片功能并在 30 秒后重新探测。恢复后可核对草稿并重试。设备连接中断导致发送结果未知时，先查看会话确认是否已经发送。
+
+Antigravity 目标使用 ACP 图片内容块发送经过网关校验的上传文件，不使用 SFTP 或远端 `uploadDir`。只有后端声明支持图片输入时才启用。客户端仍只提交当前目标的上传 ID，不能指定任意网关文件路径。
 
 ## 手机操作与迁移
 
@@ -83,15 +111,16 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes workstation 'uname -s; id -un'
 
 ## 诊断与维护
 
-`npm run doctor` 检查本机与已配置目标；检查单一目标时使用 `npm run doctor -- --target workstation`，检查本机时使用 `npm run doctor -- --target local`。诊断只进行连接、握手和只读查询，不创建会话、启动 Codex、创建远端目录或上传图片。
+`npm run doctor` 检查本机与已配置目标；检查单一目标时使用 `npm run doctor -- --target workstation`，检查本机时使用 `npm run doctor -- --target local`。诊断只进行连接、握手和只读查询，不创建会话、启动 Codex、创建远端工作区或上传图片。对 `agy` 目标会启动一个临时 ACP 进程，检查握手与列表后关闭；不会加载、发送或接管用户会话。agy 自身可能按其正常行为写入运行日志。
 
 | 现象                     | 处理                                                                   |
 | ------------------------ | ---------------------------------------------------------------------- |
 | Server 无法访问          | 先检查网关服务和 Funnel，与该 Server 下单台机器故障分别处理            |
 | SSH 失败                 | 在运行网关的同一用户下验证非交互 SSH、密钥、主机指纹、跳板和网络       |
 | SSH 正常但 Codex 不可用  | 核对目标用户、socket 绝对路径与 Codex 运行状态，检查是否允许转发       |
+| SSH 正常但 agy 不可用    | 核对 `agy.executable`、`agy.cwd`、ACP 版本和该远端用户的登录状态       |
 | 能读历史但当前任务不可控 | 验证是否连接同一个共享后端，检查会话执行器能力；不要据历史可读判定成功 |
-| 文字正常但图片不可用     | 检查 `uploadDir`、SFTP 子系统、目录权限和可用空间                      |
+| 文字正常但图片不可用     | Codex 检查 `uploadDir`、SFTP 和目录权限；agy 检查后端图片能力          |
 | 某个 Server 登录失效     | 只对该 Server 重新配对，其他 Server 登录继续保留                       |
 
 配置与设备认证数据属于本机文件，不提交 Git。复制部署时保留网关数据目录以及稳定的目标标识，才能保留设备授权和历史图片映射。

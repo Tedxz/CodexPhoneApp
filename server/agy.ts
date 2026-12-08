@@ -1,0 +1,1445 @@
+import { EventEmitter } from 'node:events';
+import { randomUUID } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
+import type { BackendAdapter } from './backend.js';
+import { StdioAcpTransport, type AcpTransport } from './acp.js';
+import { CodexError } from './codex.js';
+import type {
+  Capabilities,
+  ConnectionState,
+  ConversationItem,
+  CreateThreadInput,
+  GatewayEvent,
+  InputQuestion,
+  ModelOption,
+  PendingRequest,
+  PermissionOptions,
+  RateLimitsSnapshot,
+  RequestAnswer,
+  SendInput,
+  SessionSettings,
+  ThreadMetadata,
+  ThreadSnapshot,
+  ThreadSummary,
+  WorkspaceSummary,
+} from '../shared/protocol.js';
+
+type Obj = Record<string, unknown>;
+type WireId = string | number;
+const obj = (v: unknown): Obj =>
+  v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : {};
+const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const arr = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+const num = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined;
+const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : 'agy 操作失败');
+const textContent = (value: unknown): string => {
+  const c = obj(value);
+  if (c.type === 'text') return str(c.text);
+  if (c.type === 'resource') return str(obj(c.resource).text);
+  if (c.type === 'resource_link') return `${str(c.name)} ${str(c.uri)}`.trim();
+  if (c.type === 'image') return '[图片]';
+  return '';
+};
+const printable = (value: unknown): string =>
+  value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
+interface Flight {
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+  mutation: boolean;
+  timer?: NodeJS.Timeout;
+}
+interface Session {
+  thread: ThreadSummary;
+  items: Map<string, ConversationItem>;
+  tools: Map<string, Obj>;
+  bytes: number;
+  order: string[];
+  loaded: boolean;
+  writable: boolean;
+  loading: boolean;
+  sequence: number;
+  historyTurn: number;
+  historyVersion: number;
+  mutating: boolean;
+  streamKey?: string;
+  streamType?: string;
+  config: Obj[];
+  modes: Obj[];
+  currentMode?: string;
+  settings: SessionSettings;
+  metadata?: ThreadMetadata;
+  warning?: string;
+  promptCount: number;
+  echo: { text: string; offset: number }[];
+  prompts: PromptReceipt[];
+}
+interface PromptReceipt {
+  item: ConversationItem;
+  text: string;
+  confirmed: boolean;
+  offset: number;
+  hasImages: boolean;
+  echoMessageId?: string;
+  resolve(): void;
+  reject(error: Error): void;
+  timer?: NodeJS.Timeout;
+}
+interface Approval {
+  wireId: WireId;
+  generation: number;
+  method: 'session/request_permission' | 'elicitation/create';
+  request: PendingRequest;
+  params: Obj;
+  allow?: string;
+  reject?: string;
+}
+export interface AgyAdapterOptions {
+  command: string;
+  args?: string[];
+  /** Default workspace; SSH callers set the subprocess directory in their remote command. */
+  cwd?: string;
+  workspaceDirectory?: (path: string) => Promise<boolean>;
+  loadModels?: () => Promise<ModelOption[]>;
+  transportFactory?: () => AcpTransport;
+  requestTimeoutMs?: number;
+  reconnectDelayMs?: number;
+}
+
+/** Official Antigravity ACP v1. One gateway owns the process and fans out its events. */
+export class AgyAdapter extends EventEmitter implements BackendAdapter {
+  private transport?: AcpTransport;
+  private stopped = true;
+  private generation = 0;
+  private opening?: Promise<void>;
+  private retry?: NodeJS.Timeout;
+  private nextId = 0;
+  private flights = new Map<WireId, Flight>();
+  private sessions = new Map<string, Session>();
+  private transcriptBytes = 0;
+  private loads = new Map<string, Promise<Session>>();
+  private approvals = new Map<string, Approval>();
+  private agentCapabilities: Obj = {};
+  private modelCache?: { at: number; value: ModelOption[] };
+  private modelRead?: Promise<ModelOption[]>;
+  private _connection: ConnectionState = {
+    connected: false,
+    message: 'agy ACP 尚未连接',
+    sharedBackend: false,
+  };
+  constructor(private readonly options: AgyAdapterOptions) {
+    super();
+  }
+  get connection(): ConnectionState {
+    return { ...this._connection };
+  }
+  get capabilities(): Capabilities {
+    return {
+      images:
+        this._connection.connected && obj(this.agentCapabilities.promptCapabilities).image === true,
+      planMode: this._connection.connected,
+      liveControl: this._connection.connected,
+    };
+  }
+  private event(event: GatewayEvent, session?: Session): void {
+    this.emit('event', {
+      ...event,
+      notificationEligible: !!session && !session.loading && session.thread.isSubagent === false,
+    });
+  }
+  connect(): Promise<void> {
+    this.stopped = false;
+    if (this._connection.connected) return Promise.resolve();
+    if (this.opening) return this.opening;
+    if (this.retry) clearTimeout(this.retry);
+    const generation = ++this.generation;
+    const promise = this.open(generation).finally(() => {
+      if (this.opening === promise) this.opening = undefined;
+    });
+    this.opening = promise;
+    return promise;
+  }
+  private async open(generation: number): Promise<void> {
+    try {
+      const transport = this.options.transportFactory?.() ?? new StdioAcpTransport(this.options);
+      this.transport = transport;
+      transport.on('message', (message) => {
+        if (generation === this.generation) this.receive(obj(message));
+      });
+      transport.on('close', (error) => {
+        if (generation === this.generation) this.disconnected(error);
+      });
+      const result = obj(
+        await this.rpc('initialize', {
+          protocolVersion: 1,
+          clientInfo: { name: 'codex-phone', title: 'Codex Phone', version: '0.1.0' },
+          clientCapabilities: {
+            fs: { readTextFile: false, writeTextFile: false },
+            terminal: false,
+            elicitation: { form: {} },
+          },
+        }),
+      );
+      if (generation !== this.generation || this.stopped)
+        throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+      if (result.protocolVersion !== 1)
+        throw new CodexError('AGY_PROTOCOL', 'agy ACP 协议版本不兼容');
+      this.agentCapabilities = obj(result.agentCapabilities);
+      this._connection = {
+        connected: true,
+        sharedBackend: false,
+        serverVersion: str(obj(result.agentInfo).version),
+        message: 'Antigravity ACP 已连接',
+      };
+      this.event({ type: 'connection', connection: this.connection });
+    } catch (error) {
+      if (generation === this.generation) this.disconnected(error);
+      throw error;
+    }
+  }
+  private disconnected(error: unknown): void {
+    ++this.generation;
+    this.transport?.close();
+    this.transport = undefined;
+    this.opening = undefined;
+    for (const pending of this.flights.values()) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.reject(
+        new CodexError(
+          pending.mutation ? 'OUTCOME_UNKNOWN' : 'DISCONNECTED',
+          pending.mutation
+            ? '连接中断，操作结果待确认，请同步后核对，不会自动重发'
+            : 'agy ACP 连接已中断',
+        ),
+      );
+    }
+    this.flights.clear();
+    for (const approval of this.approvals.values())
+      this.event({
+        type: 'request.resolved',
+        threadId: approval.request.threadId,
+        requestId: approval.request.id,
+        reason: 'expired',
+      });
+    this.approvals.clear();
+    this.loads.clear();
+    this.modelCache = undefined;
+    this.modelRead = undefined;
+    for (const session of this.sessions.values()) {
+      session.loaded = false;
+      session.writable = false;
+      session.loading = false;
+      session.promptCount = 0;
+      session.echo = [];
+      for (const prompt of session.prompts) {
+        if (prompt.timer) clearTimeout(prompt.timer);
+        prompt.reject(
+          new CodexError('OUTCOME_UNKNOWN', 'agy 连接中断，消息是否接收尚未确认，请先同步核对'),
+        );
+      }
+      session.prompts = [];
+      if (session.thread.status === 'active') {
+        session.thread.status = 'notLoaded';
+        delete session.thread.activeTurnId;
+        session.warning = 'agy 连接中断，任务结果尚未确认；同步会话后核对，不会重发消息';
+      }
+    }
+    this._connection = {
+      connected: false,
+      sharedBackend: false,
+      message:
+        error instanceof CodexError && !['OUTCOME_UNKNOWN', 'DISCONNECTED'].includes(error.code)
+          ? error.message
+          : 'agy ACP 连接已中断',
+      errorCode: error instanceof CodexError ? error.code : 'AGY_UNAVAILABLE',
+    };
+    this.event({ type: 'connection', connection: this.connection });
+    if (!this.stopped && !this.retry) {
+      this.retry = setTimeout(() => {
+        this.retry = undefined;
+        void this.connect().catch(() => {});
+      }, this.options.reconnectDelayMs ?? 3000);
+      this.retry.unref();
+    }
+  }
+  close(): void {
+    this.stopped = true;
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = undefined;
+    this.disconnected(new CodexError('DISCONNECTED', 'agy ACP 已关闭'));
+  }
+  private request(
+    method: string,
+    params: Obj,
+    mutation = false,
+    timeout = this.options.requestTimeoutMs ?? 30_000,
+  ): { result: Promise<unknown>; written: Promise<void> } {
+    const transport = this.transport;
+    if (!transport) throw new CodexError('BACKEND_UNAVAILABLE', 'agy ACP 尚未连接');
+    const generation = this.generation;
+    const id = ++this.nextId;
+    const result = new Promise<unknown>((resolve, reject) => {
+      const pending: Flight = { resolve, reject, mutation };
+      if (timeout > 0) {
+        pending.timer = setTimeout(() => {
+          this.flights.delete(id);
+          reject(
+            new CodexError(
+              mutation ? 'OUTCOME_UNKNOWN' : 'TIMEOUT',
+              mutation
+                ? 'agy 操作未及时确认，请同步后核对，不会自动重发'
+                : 'agy 请求超时，请稍后重试',
+            ),
+          );
+        }, timeout);
+        pending.timer.unref();
+      }
+      this.flights.set(id, pending);
+    });
+    void result.catch(() => {});
+    const written = transport.send({ jsonrpc: '2.0', id, method, params }).catch((error) => {
+      const pending = this.flights.get(id);
+      if (pending?.timer) clearTimeout(pending.timer);
+      this.flights.delete(id);
+      const failure = mutation
+        ? new CodexError('OUTCOME_UNKNOWN', 'agy 写入连接中断，操作结果待确认，请先同步核对')
+        : error;
+      pending?.reject(failure);
+      if (generation === this.generation) this.disconnected(failure);
+      throw failure;
+    });
+    void written.catch(() => {});
+    return { result, written };
+  }
+  private async rpc(
+    method: string,
+    params: Obj,
+    mutation = false,
+    timeout?: number,
+  ): Promise<unknown> {
+    const request = this.request(method, params, mutation, timeout);
+    await request.written;
+    return request.result;
+  }
+  private receive(message: Obj): void {
+    if (typeof message.method === 'string') {
+      if (typeof message.id === 'number' || typeof message.id === 'string')
+        this.reverse(message.id, message.method, obj(message.params));
+      else if (message.method === 'session/update') this.update(obj(message.params));
+      return;
+    }
+    if (typeof message.id !== 'number' && typeof message.id !== 'string') return;
+    const pending = this.flights.get(message.id);
+    if (!pending) return;
+    this.flights.delete(message.id);
+    if (pending.timer) clearTimeout(pending.timer);
+    if (message.error) {
+      const error = obj(message.error);
+      pending.reject(
+        new CodexError(`AGY_${String(error.code)}`, str(error.message, 'agy 请求失败')),
+      );
+    } else pending.resolve(message.result);
+  }
+  private session(id: string, raw: Obj = {}): Session {
+    let session = this.sessions.get(id);
+    if (!session) {
+      if (this.sessions.size >= 20_000)
+        throw new CodexError('AGY_SESSION_LIMIT', 'agy 会话索引超过容量限制，请缩小目标范围后重试');
+      session = {
+        thread: {
+          id,
+          title: str(raw.title, 'Antigravity 会话'),
+          preview: '',
+          cwd: str(raw.cwd),
+          status: 'notLoaded',
+          updatedAt: 0,
+          source: 'antigravity',
+          canAcceptDirectInput: true,
+        },
+        items: new Map(),
+        tools: new Map(),
+        bytes: 0,
+        order: [],
+        loaded: false,
+        writable: false,
+        loading: false,
+        sequence: 0,
+        historyTurn: 0,
+        historyVersion: 0,
+        mutating: false,
+        config: [],
+        modes: [],
+        settings: {},
+        promptCount: 0,
+        echo: [],
+        prompts: [],
+      };
+      this.sessions.set(id, session);
+    }
+    if (typeof raw.title === 'string') session.thread.title = raw.title;
+    if (typeof raw.cwd === 'string') session.thread.cwd = raw.cwd;
+    const updated =
+      typeof raw.updatedAt === 'string' ? Date.parse(raw.updatedAt) : num(raw.updatedAt);
+    if (updated && Number.isFinite(updated))
+      session.thread.updatedAt = Math.max(session.thread.updatedAt, updated);
+    const meta = obj(raw._meta);
+    if (raw.parentSessionId || meta.parentSessionId) session.thread.isSubagent = true;
+    return session;
+  }
+  private async catalog(): Promise<Session[]> {
+    await this.connect();
+    const generation = this.generation;
+    const found: Session[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < 100; page++) {
+      const result = obj(await this.rpc('session/list', cursor ? { cursor } : {}));
+      if (!Array.isArray(result.sessions))
+        throw new CodexError('AGY_PROTOCOL', 'agy 会话列表格式不正确');
+      if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+      for (const raw of result.sessions) {
+        const row = obj(raw);
+        if (str(row.sessionId)) found.push(this.session(str(row.sessionId), row));
+      }
+      cursor = str(result.nextCursor) || undefined;
+      if (!cursor) return found;
+      if (seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+    throw new CodexError('AGY_LIST_INCOMPLETE', 'agy 会话列表未能完整加载，请稍后重试');
+  }
+  async listThreads(
+    options: { cursor?: string; search?: string; cwd?: string; indexed?: boolean } = {},
+  ): Promise<{ data: ThreadSummary[]; nextCursor: string | null }> {
+    const all = (await this.catalog())
+      .map((s) => s.thread)
+      .filter(
+        (t) =>
+          (options.cwd === undefined || options.cwd === t.cwd) &&
+          (!options.search ||
+            `${t.title}\n${t.cwd}\n${t.preview}`
+              .toLowerCase()
+              .includes(options.search.toLowerCase())),
+      )
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+    const offset = this.offset(options.cursor, 'agy-list:');
+    return {
+      data: all.slice(offset, offset + 100).map((t) => ({ ...t })),
+      nextCursor: offset + 100 < all.length ? `agy-list:${offset + 100}` : null,
+    };
+  }
+  async listWorkspaces(_indexed = false): Promise<WorkspaceSummary[]> {
+    const groups = new Map<string, WorkspaceSummary>();
+    for (const { thread: t } of await this.catalog()) {
+      let group = groups.get(t.cwd);
+      if (!group) {
+        group = { cwd: t.cwd, threadCount: 0, activeCount: 0, updatedAt: 0, visibilityThreads: [] };
+        groups.set(t.cwd, group);
+      }
+      group.threadCount++;
+      if (t.status === 'active') group.activeCount++;
+      group.updatedAt = Math.max(group.updatedAt, t.updatedAt);
+      group.visibilityThreads!.push({
+        id: t.id,
+        status: t.status,
+        updatedAt: t.updatedAt,
+        ...(t.activeTurnId ? { activeTurnId: t.activeTurnId } : {}),
+      });
+    }
+    return [...groups.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+  async workspaceDirectory(path: string): Promise<boolean> {
+    if (!path.startsWith('/') || /[\0\r\n]/.test(path)) return false;
+    if (this.options.workspaceDirectory) return this.options.workspaceDirectory(path);
+    try {
+      return (await stat(path)).isDirectory();
+    } catch {
+      return false;
+    }
+  }
+  private offset(cursor: string | undefined, prefix: string): number {
+    if (!cursor) return 0;
+    if (!cursor.startsWith(prefix) || !/^\d+$/.test(cursor.slice(prefix.length)))
+      throw new CodexError('INVALID_CURSOR', '会话分页已失效，请重新同步');
+    const n = Number(cursor.slice(prefix.length));
+    if (!Number.isSafeInteger(n)) throw new CodexError('INVALID_CURSOR', '分页信息无效');
+    return n;
+  }
+  private async load(id: string, refresh = false): Promise<Session> {
+    await this.connect();
+    const existing = this.sessions.get(id);
+    const pending = this.loads.get(id);
+    if (pending) return pending;
+    if (existing?.loaded && (!refresh || existing.promptCount > 0 || existing.mutating))
+      return existing;
+    const generation = this.generation;
+    const task = (async () => {
+      if (!existing?.thread.cwd) await this.catalog();
+      const session = this.sessions.get(id);
+      if (!session?.thread.cwd)
+        throw new CodexError('THREAD_NOT_FOUND', '未找到该 agy 会话或其工作目录');
+      if (this.agentCapabilities.loadSession !== true)
+        throw new CodexError('HISTORY_UNAVAILABLE', '当前 agy 未提供会话历史加载能力');
+      const previousItems = session.items,
+        previousOrder = session.order,
+        previousTools = session.tools,
+        previousBytes = session.bytes;
+      this.transcriptBytes -= session.bytes;
+      session.bytes = 0;
+      session.items = new Map();
+      session.tools = new Map();
+      session.order = [];
+      const loadingItems = session.items;
+      session.sequence = 0;
+      session.historyTurn = 0;
+      session.streamKey = undefined;
+      session.streamType = undefined;
+      session.loading = true;
+      try {
+        const result = obj(
+          await this.rpc(
+            'session/load',
+            { sessionId: id, cwd: session.thread.cwd, mcpServers: [] },
+            false,
+            this.options.requestTimeoutMs ?? 120_000,
+          ),
+        );
+        if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+        session.loaded = true;
+        session.historyVersion++;
+        session.thread.status = 'idle';
+        session.warning = undefined;
+        this.configuration(session, result);
+        return session;
+      } catch (error) {
+        if (session.items === loadingItems) {
+          this.transcriptBytes += previousBytes - session.bytes;
+          session.bytes = previousBytes;
+          session.items = previousItems;
+          session.order = previousOrder;
+          session.tools = previousTools;
+        }
+        // ACP load replays through untagged notifications. After a timeout there
+        // is no safe way to distinguish late replay from the next load.
+        if (
+          generation === this.generation &&
+          error instanceof CodexError &&
+          error.code === 'TIMEOUT'
+        )
+          this.disconnected(
+            new CodexError('AGY_HISTORY_TIMEOUT', 'agy 历史载入超时，已重建连接以避免混入迟到消息'),
+          );
+        throw error;
+      } finally {
+        if (generation === this.generation) {
+          session.loading = false;
+          session.streamKey = undefined;
+          session.streamType = undefined;
+        }
+      }
+    })().finally(() => {
+      if (this.loads.get(id) === task) this.loads.delete(id);
+    });
+    this.loads.set(id, task);
+    return task;
+  }
+  private view(session: Session, cursor?: string): ThreadSnapshot {
+    const end = cursor
+      ? this.offset(cursor, `agy-history:${session.thread.id}:${session.historyVersion}:`)
+      : session.order.length;
+    if (end > session.order.length)
+      throw new CodexError('INVALID_CURSOR', '会话历史已变化，请重新同步');
+    const start = Math.max(0, end - 80);
+    const items = session.order.slice(start, end).map((id) => ({ ...session.items.get(id)! }));
+    let contextUser: ConversationItem | undefined;
+    for (let index = start - 1; index >= 0; index--) {
+      const item = session.items.get(session.order[index])!;
+      if (item.role === 'user') {
+        contextUser = { ...item };
+        break;
+      }
+    }
+    return {
+      thread: { ...session.thread },
+      readOnly: !session.writable || !this._connection.connected,
+      items,
+      ...(contextUser ? { contextUser } : {}),
+      pendingRequests: [...this.approvals.values()]
+        .filter((a) => a.request.threadId === session.thread.id)
+        .map((a) => ({ ...a.request })),
+      nextCursor: start
+        ? `agy-history:${session.thread.id}:${session.historyVersion}:${start}`
+        : null,
+      settings: { ...session.settings },
+      ...(session.metadata ? { metadata: structuredClone(session.metadata) } : {}),
+      ...(session.warning ? { warning: session.warning } : {}),
+    };
+  }
+  async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
+    return this.view(await this.load(threadId, !cursor), cursor);
+  }
+  async subscribe(threadId: string, _retryWrite = false): Promise<ThreadSnapshot> {
+    const session = await this.load(threadId, true);
+    session.writable = true;
+    return this.view(session);
+  }
+  async createThread(
+    input: CreateThreadInput,
+    assertAuthorized?: () => void,
+  ): Promise<ThreadSnapshot> {
+    await this.connect();
+    assertAuthorized?.();
+    const result = obj(await this.rpc('session/new', { cwd: input.cwd, mcpServers: [] }, true));
+    const id = str(result.sessionId);
+    if (!id) throw new CodexError('AGY_PROTOCOL', 'agy 未返回新会话 ID，请先核对会话列表');
+    const session = this.session(id, {
+      cwd: input.cwd,
+      title: '新 Antigravity 会话',
+      updatedAt: Date.now(),
+    });
+    session.thread.isSubagent = false;
+    session.thread.status = 'idle';
+    session.loaded = true;
+    session.writable = true;
+    this.configuration(session, result);
+    try {
+      await this.settings(session, input, assertAuthorized);
+    } catch (error) {
+      session.warning = `会话已创建，但所选设置未生效：${errorMessage(error)}。请核对当前模型和模式后发送。`;
+      if (error instanceof CodexError && error.code === 'OUTCOME_UNKNOWN') session.writable = false;
+    }
+    this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
+    return this.view(session);
+  }
+  async renameThread(
+    _threadId: string,
+    _value: unknown,
+    _assertAuthorized?: () => void,
+  ): Promise<{ thread: ThreadSummary }> {
+    throw new CodexError('RENAME_UNAVAILABLE', '当前 agy ACP 不支持直接修改会话名称');
+  }
+  private configuration(session: Session, result: Obj): void {
+    if (Array.isArray(result.configOptions)) session.config = result.configOptions.map(obj);
+    const modes = obj(result.modes);
+    if (Array.isArray(modes.availableModes)) session.modes = modes.availableModes.map(obj);
+    if (typeof modes.currentModeId === 'string') session.currentMode = modes.currentModeId;
+    for (const option of session.config) {
+      if (typeof option.currentValue !== 'string') continue;
+      if (option.category === 'model' || option.id === 'model') {
+        session.settings.model = option.currentValue;
+        session.thread.model = option.currentValue;
+      }
+      if (
+        option.id === 'thought_level' ||
+        option.id === 'thinking_level' ||
+        option.id === 'thinkingLevel' ||
+        option.id === 'effort' ||
+        option.id === 'reasoning_effort'
+      )
+        session.settings.effort = option.currentValue;
+      if (option.category === 'mode' || option.id === 'mode')
+        session.currentMode = option.currentValue;
+    }
+    if (session.currentMode)
+      session.settings.mode = session.currentMode === 'plan' ? 'plan' : 'default';
+  }
+  private choices(option: Obj): Obj[] {
+    return arr(option.options).flatMap((v) => {
+      const o = obj(v);
+      return Array.isArray(o.options) ? o.options.map(obj) : [o];
+    });
+  }
+  private async settings(
+    session: Session,
+    input: SessionSettings,
+    assertAuthorized?: () => void,
+  ): Promise<void> {
+    const generation = this.generation;
+    for (const key of ['model', 'effort', 'mode'] as const) {
+      const value = input[key];
+      if (!value || value === session.settings[key]) continue;
+      if (session.promptCount)
+        throw new CodexError('TURN_ACTIVE', '运行中请先停止任务再调整模型或模式');
+      const option = session.config.find((o) =>
+        key === 'model'
+          ? o.category === 'model' || o.id === 'model'
+          : key === 'mode'
+            ? o.category === 'mode' || o.id === 'mode'
+            : [
+                'thought_level',
+                'thinking_level',
+                'thinkingLevel',
+                'effort',
+                'reasoning_effort',
+              ].includes(str(o.id)),
+      );
+      assertAuthorized?.();
+      if (generation !== this.generation)
+        throw new CodexError('OUTCOME_UNKNOWN', 'agy 连接已变化，请核对会话设置后重试');
+      if (option && this.choices(option).some((o) => o.value === value)) {
+        this.configuration(
+          session,
+          obj(
+            await this.rpc(
+              'session/set_config_option',
+              { sessionId: session.thread.id, configId: option.id, value },
+              true,
+            ),
+          ),
+        );
+      } else if (key === 'mode' && session.modes.some((m) => m.id === value)) {
+        await this.rpc('session/set_mode', { sessionId: session.thread.id, modeId: value }, true);
+        session.currentMode = value;
+        session.settings.mode = value as 'default' | 'plan';
+      } else
+        throw new CodexError(
+          'SETTING_UNAVAILABLE',
+          `当前 agy 会话未提供所选${key === 'model' ? '模型' : key === 'effort' ? '思考强度' : '模式'}`,
+        );
+      if (generation !== this.generation)
+        throw new CodexError('OUTCOME_UNKNOWN', 'agy 连接已变化，请核对会话设置后重试');
+    }
+  }
+  async models(): Promise<ModelOption[]> {
+    const result = new Map<string, ModelOption>();
+    for (const session of this.sessions.values()) {
+      if (!session.loaded) continue;
+      const model = session.config.find((o) => o.category === 'model' || o.id === 'model');
+      const effort = session.config.find((o) =>
+        ['thought_level', 'thinking_level', 'thinkingLevel', 'effort', 'reasoning_effort'].includes(
+          str(o.id),
+        ),
+      );
+      if (!model) continue;
+      for (const option of this.choices(model)) {
+        const id = str(option.value);
+        if (!id) continue;
+        result.set(id, {
+          id,
+          label: str(option.name, id),
+          efforts: effort
+            ? this.choices(effort)
+                .map((o) => str(o.value))
+                .filter(Boolean)
+            : [],
+          ...(id === model.currentValue ? { isDefault: true } : {}),
+          ...(effort && typeof effort.currentValue === 'string'
+            ? { defaultEffort: effort.currentValue }
+            : {}),
+        });
+      }
+    }
+    if (result.size) return [...result.values()];
+    if (!this.options.loadModels) return [];
+    if (this.modelCache && Date.now() - this.modelCache.at < 60_000)
+      return structuredClone(this.modelCache.value);
+    if (this.modelRead) return this.modelRead;
+    const generation = this.generation;
+    const pending = this.options
+      .loadModels()
+      .then((value) => {
+        if (generation !== this.generation)
+          throw new CodexError('DISCONNECTED', 'agy 连接已变化，模型列表待刷新');
+        this.modelCache = { at: Date.now(), value: structuredClone(value) };
+        return value;
+      })
+      .finally(() => {
+        if (this.modelRead === pending) this.modelRead = undefined;
+      });
+    this.modelRead = pending;
+    return pending;
+  }
+  async rateLimits(): Promise<RateLimitsSnapshot> {
+    return {
+      status: 'unavailable',
+      buckets: [],
+      message: 'Antigravity ACP 暂未提供账户周额度与重置次数',
+    };
+  }
+  async permissionOptions(_threadId: string): Promise<PermissionOptions> {
+    return {
+      status: 'unavailable',
+      profiles: [],
+      message: 'Antigravity 的权限模式请在电脑端设置；手机仍可处理单次审批',
+    };
+  }
+  async updatePermissions(
+    _threadId: string,
+    _profileId: string,
+    _assertAuthorized?: () => void,
+  ): Promise<{ metadata: ThreadMetadata }> {
+    throw new CodexError(
+      'PERMISSIONS_UNAVAILABLE',
+      '当前 agy ACP 未映射权限配置，不能切换 Codex 权限模式',
+    );
+  }
+  private put(session: Session, item: ConversationItem, broadcast = true): void {
+    const bytes = Buffer.byteLength(JSON.stringify(item));
+    const previousBytes = session.items.has(item.id)
+      ? Buffer.byteLength(JSON.stringify(session.items.get(item.id)))
+      : 0;
+    const delta = bytes - previousBytes;
+    // Fail visibly rather than silently dropping history or growing without bound.
+    if (
+      session.bytes + delta > 32 * 1024 * 1024 ||
+      this.transcriptBytes + delta > 96 * 1024 * 1024 ||
+      (!session.items.has(item.id) && session.items.size >= 20_000)
+    ) {
+      this.disconnected(
+        new CodexError(
+          'AGY_HISTORY_TOO_LARGE',
+          'agy 会话历史超过网关内存上限，请在电脑端压缩较长会话后重试',
+        ),
+      );
+      return;
+    }
+    session.bytes += delta;
+    this.transcriptBytes += delta;
+    if (!session.items.has(item.id)) session.order.push(item.id);
+    session.items.set(item.id, item);
+    if (broadcast && !session.loading)
+      this.event({ type: 'item.updated', threadId: session.thread.id, item: { ...item } }, session);
+  }
+  async send(input: SendInput, assertAuthorized?: () => void): Promise<unknown> {
+    if (!input.text.trim() && !input.imagePaths?.length)
+      throw new CodexError('INVALID_INPUT', '请输入消息或选择图片');
+    const session = await this.load(input.threadId);
+    const operationGeneration = this.generation;
+    if (session.mutating) throw new CodexError('SEND_PENDING', '该会话正在提交消息，请等待结果');
+    session.mutating = true;
+    try {
+      if (!session.writable) throw new CodexError('READ_ONLY', '请先接入该会话再发送消息');
+      if (session.prompts.some((prompt) => !prompt.confirmed))
+        throw new CodexError('OUTCOME_UNKNOWN', '上条消息尚未确认，请先同步核对，不会重复发送');
+      if (input.expectedTurnId && input.expectedTurnId !== session.thread.activeTurnId)
+        throw new CodexError('TURN_CHANGED', '当前任务已变化，请同步后重试');
+      await this.settings(session, input, assertAuthorized);
+      const prompt: Obj[] = input.text ? [{ type: 'text', text: input.text }] : [];
+      for (const path of input.imagePaths ?? []) {
+        if (!this.capabilities.images)
+          throw new CodexError('IMAGES_UNAVAILABLE', '当前 agy 不支持图片输入');
+        const info = await stat(path);
+        if (!info.isFile() || info.size > 12 * 1024 * 1024)
+          throw new CodexError('INVALID_IMAGE', '图片不可用或超过大小限制');
+        const data = await readFile(path);
+        const mimeType =
+          data[0] === 0x89 && data.toString('ascii', 1, 4) === 'PNG'
+            ? 'image/png'
+            : data[0] === 0xff && data[1] === 0xd8
+              ? 'image/jpeg'
+              : data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP'
+                ? 'image/webp'
+                : undefined;
+        if (!mimeType) throw new CodexError('INVALID_IMAGE', '仅支持 PNG、JPEG 或 WebP 图片');
+        prompt.push({ type: 'image', mimeType, data: data.toString('base64') });
+      }
+      assertAuthorized?.();
+      const generation = this.generation;
+      if (
+        operationGeneration !== this.generation ||
+        !this._connection.connected ||
+        !session.writable ||
+        !session.loaded
+      )
+        throw new CodexError('DISCONNECTED', 'agy 已断开，尚未发送');
+      const turnId = session.thread.activeTurnId ?? randomUUID();
+      session.thread.activeTurnId = turnId;
+      session.thread.status = 'active';
+      session.thread.updatedAt = Date.now();
+      session.promptCount++;
+      session.streamKey = undefined;
+      session.streamType = undefined;
+      const item: ConversationItem = {
+        id: randomUUID(),
+        turnId,
+        type: 'userMessage',
+        role: 'user',
+        text:
+          input.text +
+          (input.imagePaths?.length ? `\n[附加 ${input.imagePaths.length} 张图片]` : ''),
+        createdAt: Date.now(),
+      };
+      let receipt!: PromptReceipt;
+      const accepted = new Promise<void>((resolve, reject) => {
+        receipt = {
+          item,
+          text: input.text,
+          confirmed: false,
+          offset: 0,
+          hasImages: !!input.imagePaths?.length,
+          resolve,
+          reject,
+        };
+        receipt.timer = setTimeout(
+          () =>
+            reject(
+              new CodexError('OUTCOME_UNKNOWN', 'agy 尚未确认接收消息，请同步后核对，不会自动重发'),
+            ),
+          this.options.requestTimeoutMs ?? 30_000,
+        );
+        receipt.timer.unref();
+      });
+      void accepted.catch(() => {});
+      session.prompts.push(receipt);
+      this.put(session, {
+        id: item.id,
+        turnId,
+        type: 'turnStatus',
+        status: 'pending',
+        text: `消息待确认\n\n${item.text}`,
+        createdAt: item.createdAt,
+      });
+      this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
+      const call = this.request('session/prompt', { sessionId: input.threadId, prompt }, true, 0);
+      void call.result.then(
+        (result) => {
+          if (generation !== this.generation) return;
+          this.confirmPrompt(session, receipt);
+          const usage = obj(obj(result).usage);
+          const last = Object.fromEntries(
+            [
+              ['totalTokens', num(usage.totalTokens)],
+              ['inputTokens', num(usage.inputTokens)],
+              ['outputTokens', num(usage.outputTokens)],
+              ['cachedInputTokens', num(usage.cachedReadTokens)],
+              ['cacheWriteInputTokens', num(usage.cachedWriteTokens)],
+              ['reasoningOutputTokens', num(usage.thoughtTokens)],
+            ].filter((entry) => entry[1] !== undefined),
+          );
+          if (Object.keys(last).length) {
+            session.metadata = {
+              tokenUsage: { ...session.metadata?.tokenUsage, updatedAt: Date.now(), turnId, last },
+            };
+            this.event(
+              {
+                type: 'thread.metadata.updated',
+                threadId: session.thread.id,
+                metadata: session.metadata,
+              },
+              session,
+            );
+          }
+          session.promptCount = Math.max(0, session.promptCount - 1);
+          session.prompts = session.prompts.filter((p) => p !== receipt);
+          if (!session.promptCount)
+            this.finish(
+              session,
+              turnId,
+              str(obj(result).stopReason) === 'cancelled' ? 'interrupted' : 'completed',
+            );
+        },
+        (error) => {
+          if (generation !== this.generation) return;
+          if (!(error instanceof CodexError) || !/^AGY_-\d+$/.test(error.code)) {
+            // A failed write callback can mean partial delivery even when the
+            // transport has not emitted close. Retire this connection and force
+            // history reconciliation; never turn uncertainty into a rejection.
+            this.disconnected(
+              new CodexError('OUTCOME_UNKNOWN', 'agy 消息传输结果待确认，请重新同步后核对'),
+            );
+            return;
+          }
+          if (receipt.timer) clearTimeout(receipt.timer);
+          receipt.reject(error);
+          session.prompts = session.prompts.filter((p) => p !== receipt);
+          session.promptCount = Math.max(0, session.promptCount - 1);
+          this.put(session, {
+            id: receipt.confirmed ? randomUUID() : item.id,
+            turnId,
+            type: 'turnStatus',
+            text: `${receipt.confirmed ? '本轮执行失败' : '发送请求失败'}：${errorMessage(error)}；请核对结果${receipt.confirmed ? '' : `\n\n${item.text}`}`,
+            status: 'failed',
+            createdAt: Date.now(),
+          });
+          if (!session.promptCount) this.finish(session, turnId, 'failed');
+        },
+      );
+      await call.written;
+      await accepted;
+      return { turnId, status: session.promptCount ? 'inProgress' : 'completed' };
+    } finally {
+      session.mutating = false;
+    }
+  }
+  private confirmPrompt(session: Session, receipt: PromptReceipt): void {
+    if (receipt.confirmed) return;
+    receipt.confirmed = true;
+    if (receipt.timer) clearTimeout(receipt.timer);
+    this.put(session, receipt.item);
+    session.streamKey = undefined;
+    session.streamType = undefined;
+    receipt.resolve();
+  }
+  private finish(
+    session: Session,
+    turnId: string,
+    status: 'completed' | 'failed' | 'interrupted',
+  ): void {
+    session.thread.status = status === 'failed' ? 'systemError' : 'idle';
+    delete session.thread.activeTurnId;
+    session.thread.updatedAt = Date.now();
+    session.thread.lastActivityAt = Date.now();
+    session.streamKey = undefined;
+    session.streamType = undefined;
+    session.echo = [];
+    this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
+    this.event({ type: 'turn.completed', threadId: session.thread.id, turnId, status }, session);
+    for (const [id, approval] of this.approvals)
+      if (approval.request.threadId === session.thread.id) {
+        this.approvals.delete(id);
+        this.event(
+          {
+            type: 'request.resolved',
+            requestId: id,
+            threadId: session.thread.id,
+            reason: 'expired',
+          },
+          session,
+        );
+      }
+  }
+  async interrupt(threadId: string, turnId: string): Promise<unknown> {
+    const session = this.sessions.get(threadId);
+    if (
+      !session?.writable ||
+      !session.thread.activeTurnId ||
+      session.thread.activeTurnId !== turnId
+    )
+      throw new CodexError('TURN_CHANGED', '该任务已结束或发生变化，请同步后重试');
+    if (!this.transport || !this._connection.connected)
+      throw new CodexError('DISCONNECTED', 'agy 尚未连接');
+    await this.transport.send({
+      jsonrpc: '2.0',
+      method: 'session/cancel',
+      params: { sessionId: threadId },
+    });
+    for (const approval of [...this.approvals.values()])
+      if (approval.request.threadId === threadId && !approval.request.responding)
+        await this.respond(approval.request.id, { decision: 'cancel' });
+    for (const item of session.items.values())
+      if (item.turnId === turnId && ['pending', 'in_progress'].includes(item.status ?? ''))
+        this.put(session, { ...item, status: 'cancelled' });
+    return { turnId, status: 'interruptRequested' };
+  }
+  private update(params: Obj): void {
+    const id = str(params.sessionId);
+    if (!id) return;
+    // Unsolicited sessions are not implicitly editable or eligible for notifications.
+    const session = this.session(id),
+      update = obj(params.update),
+      kind = str(update.sessionUpdate);
+    if (kind === 'config_option_update') {
+      this.configuration(session, update);
+      return;
+    }
+    if (kind === 'current_mode_update') {
+      session.currentMode = str(update.currentModeId);
+      session.settings.mode = session.currentMode === 'plan' ? 'plan' : 'default';
+      return;
+    }
+    if (kind === 'session_info_update') {
+      this.session(id, update);
+      if (!session.loading)
+        this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
+      return;
+    }
+    if (kind === 'usage_update') {
+      const used = num(update.used),
+        size = num(update.size);
+      if (used !== undefined || size !== undefined) {
+        session.metadata = {
+          tokenUsage: {
+            ...session.metadata?.tokenUsage,
+            updatedAt: Date.now(),
+            ...(used !== undefined ? { contextUsedTokens: used } : {}),
+            ...(size !== undefined ? { contextWindow: size } : {}),
+            ...(used !== undefined && size !== undefined
+              ? { contextRemainingTokens: Math.max(0, size - used) }
+              : {}),
+          },
+        };
+        if (!session.loading)
+          this.event(
+            { type: 'thread.metadata.updated', threadId: id, metadata: session.metadata },
+            session,
+          );
+      }
+      return;
+    }
+    const turnId = session.thread.activeTurnId ?? `history-${session.historyTurn}`;
+    if (['user_message_chunk', 'agent_message_chunk', 'agent_thought_chunk'].includes(kind)) {
+      const text = textContent(update.content);
+      if (!text) return;
+      if (kind === 'user_message_chunk' && !session.loading) {
+        // A text echo cannot acknowledge the image part of a multimodal prompt.
+        if (session.prompts.some((p) => !p.confirmed && p.hasImages)) return;
+        const receipt = session.prompts.find((p) => !p.confirmed && p.text);
+        if (receipt) {
+          const messageId = str(update.messageId);
+          if (
+            receipt.offset &&
+            (!messageId ||
+              receipt.echoMessageId !== messageId ||
+              !receipt.text.slice(receipt.offset).startsWith(text))
+          ) {
+            receipt.offset = 0;
+            receipt.echoMessageId = undefined;
+          }
+          if (text === receipt.text) {
+            receipt.offset = text.length;
+            this.confirmPrompt(session, receipt);
+            return;
+          } else if (messageId && receipt.text.slice(receipt.offset).startsWith(text)) {
+            receipt.echoMessageId = messageId;
+            receipt.offset += text.length;
+            if (receipt.offset === receipt.text.length) this.confirmPrompt(session, receipt);
+            return;
+          } else if (receipt.text.startsWith(text)) {
+            // No message boundary, or a different message: do not splice pieces
+            // together into an invented acknowledgement of our prompt.
+            receipt.offset = 0;
+            receipt.echoMessageId = undefined;
+            return;
+          }
+        }
+      }
+      if (
+        kind !== session.streamType ||
+        (str(update.messageId) && update.messageId !== session.streamKey)
+      ) {
+        if (kind === 'user_message_chunk' && session.loading) session.historyTurn++;
+        session.streamKey = str(update.messageId) || `${id}:message:${++session.sequence}`;
+        session.streamType = kind;
+      }
+      const itemId = session.streamKey!,
+        prior = session.items.get(itemId);
+      const item: ConversationItem = {
+        id: itemId,
+        turnId: session.thread.activeTurnId ?? `history-${session.historyTurn}`,
+        type:
+          kind === 'agent_thought_chunk'
+            ? 'reasoning'
+            : kind === 'user_message_chunk'
+              ? 'userMessage'
+              : 'agentMessage',
+        ...(kind === 'agent_thought_chunk'
+          ? {}
+          : { role: kind === 'user_message_chunk' ? ('user' as const) : ('assistant' as const) }),
+        text: (prior?.text ?? '') + text,
+        ...(!session.loading ? { createdAt: prior?.createdAt ?? Date.now() } : {}),
+      };
+      this.put(session, item);
+      return;
+    }
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const toolId = str(update.toolCallId);
+      if (!toolId) return;
+      session.streamKey = undefined;
+      session.streamType = undefined;
+      const prior = session.items.get(toolId);
+      const tool = {
+        ...session.tools.get(toolId),
+        ...Object.fromEntries(Object.entries(update).filter(([, value]) => value != null)),
+      };
+      session.tools.set(toolId, tool);
+      const contents = arr(tool.content)
+        .map((c) => {
+          const content = obj(c);
+          return content.type === 'content'
+            ? textContent(content.content)
+            : content.type === 'diff'
+              ? `${str(content.path)}\n\n---\n${str(content.oldText)}\n+++\n${str(content.newText)}`
+              : '';
+        })
+        .filter(Boolean);
+      const detail = [
+        str(tool.title),
+        printable(tool.rawInput),
+        ...contents,
+        printable(tool.rawOutput),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      const type =
+        tool.kind === 'execute'
+          ? 'commandExecution'
+          : ['edit', 'delete', 'move'].includes(str(tool.kind))
+            ? 'fileChange'
+            : (prior?.type ?? 'toolCall');
+      this.put(session, {
+        id: toolId,
+        turnId: prior?.turnId ?? turnId,
+        type,
+        text: detail || prior?.text || '工具调用',
+        status: str(update.status, prior?.status ?? 'pending'),
+        ...(!session.loading ? { createdAt: prior?.createdAt ?? Date.now() } : {}),
+      });
+    } else if (kind === 'plan') {
+      session.streamKey = undefined;
+      session.streamType = undefined;
+      this.put(session, {
+        id: `${turnId}:plan`,
+        turnId,
+        type: 'plan',
+        text: arr(update.entries)
+          .map((v) => {
+            const e = obj(v);
+            return `${e.status === 'completed' ? '[x]' : '[ ]'} ${str(e.content)}`;
+          })
+          .join('\n'),
+      });
+    }
+  }
+  private reverse(wireId: WireId, method: string, params: Obj): void {
+    const session = this.sessions.get(str(params.sessionId));
+    const unsupported = (message: string) => {
+      void this.transport
+        ?.send({ jsonrpc: '2.0', id: wireId, error: { code: -32601, message } })
+        .catch(() => {});
+    };
+    if (!session || !session.writable || session.loading) {
+      unsupported('No active writable session for this client');
+      return;
+    }
+    if (method !== 'session/request_permission' && method !== 'elicitation/create') {
+      unsupported('Client capability not supported');
+      return;
+    }
+    if (
+      [...this.approvals.values()].some(
+        (a) => a.generation === this.generation && a.wireId === wireId,
+      )
+    )
+      return;
+    if (this.approvals.size >= 128) {
+      unsupported('Too many pending user requests');
+      return;
+    }
+    const id = `${this.generation}:${randomUUID()}`;
+    const request: PendingRequest = {
+      id,
+      threadId: session.thread.id,
+      kind: 'unsupported',
+      title: 'Antigravity 请求',
+      detail: '',
+      decisions: ['cancel'],
+    };
+    const approval: Approval = { wireId, generation: this.generation, method, request, params };
+    if (method === 'session/request_permission') {
+      const tool = {
+          ...session.tools.get(str(obj(params.toolCall).toolCallId)),
+          ...obj(params.toolCall),
+        },
+        options = arr(params.options).map(obj);
+      // Existing clients only expose single-use allow/deny. Never map “always” to “this time”.
+      approval.allow = str(options.find((o) => o.kind === 'allow_once')?.optionId) || undefined;
+      approval.reject = str(options.find((o) => o.kind === 'reject_once')?.optionId) || undefined;
+      if (!str(tool.title) && !tool.rawInput && !arr(tool.content).length)
+        approval.allow = undefined;
+      request.kind = tool.kind === 'edit' ? 'fileChange' : 'command';
+      request.title = str(tool.title, 'Antigravity 请求执行操作');
+      request.detail = [
+        str(tool.title),
+        printable(tool.rawInput),
+        arr(tool.content)
+          .map((c) => {
+            const v = obj(c);
+            return v.type === 'diff'
+              ? `${str(v.path)}\n---\n${str(v.oldText)}\n+++\n${str(v.newText)}`
+              : textContent(v.content);
+          })
+          .filter(Boolean)
+          .join('\n'),
+        arr(tool.locations)
+          .map((v) => str(obj(v).path))
+          .filter(Boolean)
+          .join('\n'),
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      request.decisions = [
+        ...(approval.allow ? ['accept'] : []),
+        ...(approval.reject ? ['decline'] : []),
+        'cancel',
+      ];
+    } else {
+      request.title = 'Antigravity 需要回答';
+      request.detail = str(params.message);
+      const questions = this.formQuestions(params);
+      if (questions) {
+        request.kind = questions.length ? 'userInput' : 'elicitation';
+        request.questions = questions;
+        request.decisions = ['accept', 'decline', 'cancel'];
+      } else {
+        request.detail += '\n\n当前表单类型暂不支持，请取消并在电脑端处理。';
+        request.decisions = ['decline', 'cancel'];
+      }
+    }
+    this.approvals.set(id, approval);
+    // Legacy clients disable approval/stop controls while turn.send is pending.
+    // Release that wait as uncertain, without claiming acceptance or allowing
+    // a retry, so the user can answer the very request blocking this turn.
+    for (const receipt of session.prompts)
+      if (!receipt.confirmed) {
+        if (receipt.timer) clearTimeout(receipt.timer);
+        receipt.reject(
+          new CodexError(
+            'OUTCOME_UNKNOWN',
+            'agy 需要先处理待办，消息结果待确认；请回答问题或处理审批，不要重复发送',
+          ),
+        );
+      }
+    this.event({ type: 'request.pending', request: { ...request } }, session);
+  }
+  private formQuestions(params: Obj): InputQuestion[] | undefined {
+    if (params.mode !== 'form') return undefined;
+    const schema = obj(params.requestedSchema);
+    if (
+      schema.type !== 'object' ||
+      !schema.properties ||
+      typeof schema.properties !== 'object' ||
+      Array.isArray(schema.properties)
+    )
+      return undefined;
+    const properties = obj(schema.properties),
+      required = arr(schema.required);
+    if (
+      Object.keys(properties).length > 30 ||
+      required.some((k) => typeof k !== 'string' || !Object.hasOwn(properties, k))
+    )
+      return undefined;
+    const questions: InputQuestion[] = [];
+    for (const [id, raw] of Object.entries(properties)) {
+      const p = obj(raw);
+      const supported = new Set([
+        'type',
+        'title',
+        'description',
+        'default',
+        'enum',
+        'enumNames',
+        'minLength',
+        'maxLength',
+        'minimum',
+        'maximum',
+      ]);
+      if (
+        Object.keys(p).some((key) => !supported.has(key)) ||
+        !['string', 'boolean', 'number', 'integer'].includes(str(p.type)) ||
+        p.format === 'password' ||
+        p.writeOnly === true ||
+        p.pattern !== undefined ||
+        p.oneOf !== undefined ||
+        p.anyOf !== undefined
+      )
+        return undefined;
+      if (
+        p.enum !== undefined &&
+        (!Array.isArray(p.enum) || p.enum.length > 50 || p.enum.some((v) => typeof v !== 'string'))
+      )
+        return undefined;
+      const options =
+        p.type === 'boolean'
+          ? [{ label: 'true' }, { label: 'false' }]
+          : arr(p.enum).map((value, index) => ({
+              label: String(value),
+              ...(typeof arr(p.enumNames)[index] === 'string'
+                ? { description: String(arr(p.enumNames)[index]) }
+                : {}),
+            }));
+      questions.push({
+        id,
+        question: str(p.title, id) + (p.description ? `\n${str(p.description)}` : ''),
+        ...(options.length ? { options } : {}),
+      });
+    }
+    return questions;
+  }
+  async respond(requestId: string, answer: RequestAnswer): Promise<unknown> {
+    const approval = this.approvals.get(requestId);
+    if (
+      !approval ||
+      approval.generation !== this.generation ||
+      approval.request.responding ||
+      !this.transport ||
+      !this._connection.connected
+    )
+      throw new CodexError('REQUEST_EXPIRED', '该请求已失效或已经处理，请同步后核对');
+    let result: Obj;
+    if (approval.method === 'session/request_permission') {
+      const optionId =
+        answer.decision === 'accept'
+          ? approval.allow
+          : answer.decision === 'decline'
+            ? approval.reject
+            : undefined;
+      if (answer.decision !== 'cancel' && !optionId)
+        throw new CodexError('INVALID_ANSWER', '该审批未提供所选的单次操作选项');
+      result = { outcome: optionId ? { outcome: 'selected', optionId } : { outcome: 'cancelled' } };
+    } else if (answer.decision === 'decline' || answer.decision === 'cancel')
+      result = { action: answer.decision };
+    else {
+      if (approval.request.kind === 'unsupported')
+        throw new CodexError('INVALID_ANSWER', '当前表单无法在手机端提交');
+      const schema = obj(approval.params.requestedSchema),
+        props = obj(schema.properties),
+        content: Obj = Object.create(null) as Obj;
+      if (Object.keys(answer.answers ?? {}).some((k) => !Object.hasOwn(props, k)))
+        throw new CodexError('INVALID_ANSWER', '回答包含未知问题');
+      for (const [id, raw] of Object.entries(props)) {
+        const p = obj(raw),
+          values = answer.answers?.[id];
+        if (!values?.length) {
+          if (arr(schema.required).includes(id))
+            throw new CodexError('INVALID_ANSWER', '请回答所有必填问题');
+          else continue;
+        }
+        if (values.length !== 1) throw new CodexError('INVALID_ANSWER', '每个问题只接受一个回答');
+        const v = values[0];
+        if (p.type === 'boolean') {
+          if (!['true', 'false'].includes(v))
+            throw new CodexError('INVALID_ANSWER', '布尔回答格式无效');
+          content[id] = v === 'true';
+        } else if (p.type === 'number' || p.type === 'integer') {
+          const number = Number(v);
+          if (
+            !v.trim() ||
+            !Number.isFinite(number) ||
+            (p.type === 'integer' && !Number.isInteger(number)) ||
+            (typeof p.minimum === 'number' && number < p.minimum) ||
+            (typeof p.maximum === 'number' && number > p.maximum)
+          )
+            throw new CodexError('INVALID_ANSWER', '数字回答超出允许范围');
+          content[id] = number;
+        } else {
+          if (
+            (Array.isArray(p.enum) && !p.enum.includes(v)) ||
+            (typeof p.minLength === 'number' && v.length < p.minLength) ||
+            (typeof p.maxLength === 'number' && v.length > p.maxLength)
+          )
+            throw new CodexError('INVALID_ANSWER', '回答不符合选项或长度要求');
+          content[id] = v;
+        }
+      }
+      result = { action: 'accept', content };
+    }
+    approval.request.responding = true;
+    this.event(
+      { type: 'request.pending', request: { ...approval.request } },
+      this.sessions.get(approval.request.threadId),
+    );
+    try {
+      await this.transport.send({ jsonrpc: '2.0', id: approval.wireId, result });
+      if (approval.generation !== this.generation)
+        throw new CodexError('OUTCOME_UNKNOWN', '审批连接已变化，请核对结果');
+      this.approvals.delete(requestId);
+      this.event(
+        { type: 'request.resolved', requestId, threadId: approval.request.threadId },
+        this.sessions.get(approval.request.threadId),
+      );
+      return { sent: true };
+    } catch {
+      throw new CodexError('OUTCOME_UNKNOWN', '审批回复传输中断，结果待确认，不会自动重发');
+    }
+  }
+}

@@ -1,13 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { execFileSync, type ChildProcess } from 'node:child_process';
+import { PassThrough } from 'node:stream';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { loadConfig, type Config, type SshTargetConfig } from '../server/config.js';
+import {
+  loadConfig,
+  type Config,
+  type SshTargetConfig,
+  type SshAgyTargetConfig,
+} from '../server/config.js';
 import type { CodexAdapter } from '../server/codex.js';
-import { TargetManager } from '../server/targets.js';
+import type { BackendAdapter } from '../server/backend.js';
+import type { AgyAdapterOptions } from '../server/agy.js';
+import { TargetManager, agySshArgs, probeAgyDirectory } from '../server/targets.js';
 import type { SftpTransfer, SshTunnel, TunnelState } from '../server/ssh.js';
 import { UploadStore } from '../server/uploads.js';
 
@@ -268,4 +277,248 @@ test('image preparation deadline aborts staging before images can become attache
   } finally {
     await f.close();
   }
+});
+
+const agyRemote: SshAgyTargetConfig = {
+  id: 'agy-remote',
+  name: 'Antigravity remote',
+  sshHost: 'agy-host',
+  backend: 'agy',
+  agy: { executable: '/home/test/.local/bin/agy', cwd: '/home/test/workspace' },
+  projects: [{ id: 'agy-project', name: 'Workspace', path: '/home/test/workspace' }],
+};
+
+function agyFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-agy-target-'));
+  const local = new FakeAdapter();
+  const adapter = new FakeAdapter();
+  let adapterOptions!: AgyAdapterOptions;
+  let tunnelCalls = 0;
+  let transferCalls = 0;
+  let directoryExit = 0;
+  const directoryCalls: string[][] = [];
+  const manager = new TargetManager(
+    {
+      host: '127.0.0.1',
+      port: 8787,
+      publicUrl: 'http://localhost:8787',
+      allowedOrigins: [],
+      socketPath: '/local',
+      projects: [],
+      dataDir: dir,
+      sshTargets: [agyRemote],
+    },
+    local as unknown as CodexAdapter,
+    {
+      agyFactory(options) {
+        adapterOptions = options;
+        return adapter as unknown as BackendAdapter;
+      },
+      tunnelFactory() {
+        tunnelCalls++;
+        throw new Error('agy must not create a Codex socket tunnel');
+      },
+      transferFactory() {
+        transferCalls++;
+        throw new Error('agy must not require SFTP');
+      },
+      directorySpawner(command, args) {
+        assert.equal(command, 'ssh');
+        directoryCalls.push(args);
+        const child = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(),
+          stdout: new PassThrough(),
+          stderr: new PassThrough(),
+          kill() {
+            queueMicrotask(() => child.emit('exit', null));
+            return true;
+          },
+        });
+        queueMicrotask(() => child.emit('exit', directoryExit));
+        return child as unknown as ChildProcess;
+      },
+    },
+  );
+  return {
+    dir,
+    local,
+    adapter,
+    manager,
+    adapterOptions,
+    directoryCalls,
+    setDirectoryExit(code: number) {
+      directoryExit = code;
+    },
+    get tunnelCalls() {
+      return tunnelCalls;
+    },
+    get transferCalls() {
+      return transferCalls;
+    },
+    async close() {
+      await manager.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test('agy SSH targets use stdio, validate session listing, and reconnect independently', async () => {
+  const f = agyFixture();
+  let release!: () => void;
+  f.adapter.listGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    f.manager.start();
+    f.manager.start();
+    const target = f.manager.get(agyRemote.id)!;
+    assert.equal(f.adapterOptions.command, 'ssh');
+    assert.deepEqual(f.adapterOptions.args, agySshArgs(agyRemote));
+    assert.equal(f.tunnelCalls, 0);
+    assert.equal(f.transferCalls, 0);
+    assert.equal(target.connection.sharedBackend, false);
+    assert.equal(target.connection.connected, false);
+    assert.equal(target.connection.stage, 'agy_checking');
+    assert.equal(target.capabilities.liveControl, false);
+    assert.equal(f.local.connection.connected, true);
+    release();
+    await delay(0);
+    assert.equal(target.connection.connected, true);
+    assert.equal(target.capabilities.liveControl, true);
+    assert.equal(f.adapter.lists, 1);
+    f.adapter.close();
+    assert.equal(target.connection.connected, false);
+    assert.equal(target.capabilities.images, false);
+    await f.adapter.connect();
+    await delay(0);
+    assert.equal(target.connection.connected, true);
+    assert.equal(f.adapter.lists, 2);
+    assert.equal(f.local.connection.connected, true);
+    await f.manager.close();
+    assert.equal(target.connection.connected, false);
+    assert.equal(target.connection.stage, 'stopped');
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy readiness ignores stale list replies after reconnect and shutdown', async () => {
+  const f = agyFixture();
+  let release!: () => void;
+  f.adapter.listGate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  try {
+    f.manager.start();
+    const target = f.manager.get(agyRemote.id)!;
+    f.adapter.close();
+    release();
+    await delay(0);
+    assert.equal(target.connection.connected, false);
+    f.adapter.listGate = Promise.resolve();
+    await f.adapter.connect();
+    await delay(0);
+    assert.equal(target.connection.connected, true);
+    await f.manager.close();
+    await f.adapter.connect();
+    await delay(0);
+    assert.equal(target.connection.connected, false);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy passes only target-scoped uploads to ACP without SFTP and honors image capabilities', async () => {
+  const f = agyFixture();
+  try {
+    f.manager.start();
+    await delay(0);
+    const target = f.manager.get(agyRemote.id)!;
+    const saved = target.uploads.save(png, 'image/png');
+    const local = f.manager.get('local')!.uploads.save(png, 'image/png');
+    await assert.rejects(target.prepareImages([local.id]), /其他机器/);
+    assert.deepEqual(await target.prepareImages([saved.id]), [target.uploads.get(saved.id)!.path]);
+    assert.equal(target.uploads.get(saved.id)!.attached, true);
+    assert.equal(f.transferCalls, 0);
+    assert.equal(target.uploads.urlForPath(target.uploads.get(saved.id)!.path), saved.url);
+    f.adapter.capabilities.images = false;
+    await assert.rejects(target.prepareImages([saved.id]), /不支持图片/);
+    f.adapter.close();
+    await assert.rejects(target.prepareImages([saved.id]), /尚未连接/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy workspace checks distinguish missing directories from SSH failure and reject unsafe paths', async () => {
+  const f = agyFixture();
+  try {
+    f.manager.start();
+    await delay(0);
+    const check = f.adapterOptions.workspaceDirectory!;
+    assert.equal(await check('/home/test/a b'), true);
+    assert.equal(f.directoryCalls[0].at(-1), "test -d '/home/test/a b'");
+    f.setDirectoryExit(1);
+    assert.equal(await check('/missing'), false);
+    f.setDirectoryExit(255);
+    await assert.rejects(check('/home/test'), /核验失败/);
+    await assert.rejects(check('relative'), /绝对路径/);
+    await assert.rejects(check('/bad\ncommand'), /控制字符/);
+    await f.manager.close();
+    await assert.rejects(check('/home/test'), /已关闭/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy SSH launch quotes literal executable and working directory through a real shell', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-agy-quote-'));
+  const cwd = join(dir, "workspace ' ; touch INJECTED ; # $() `x`");
+  const executable = join(dir, "agy ' $() `x`");
+  try {
+    mkdirSync(cwd);
+    writeFileSync(executable, '#!/bin/sh\nprintf "%s\\n" "$PWD" "$@"\n', { mode: 0o700 });
+    const args = agySshArgs({ ...agyRemote, agy: { executable, cwd } });
+    assert.ok(args.includes('BatchMode=yes'));
+    assert.ok(args.includes('StrictHostKeyChecking=yes'));
+    assert.ok(args.includes('ServerAliveInterval=15'));
+    assert.ok(args.includes('ClearAllForwardings=yes'));
+    assert.equal(args.at(-2), agyRemote.sshHost);
+    const output = execFileSync('/bin/sh', ['-c', args.at(-1)!], { cwd: dir, encoding: 'utf8' });
+    assert.deepEqual(output.trimEnd().split('\n'), [cwd, 'acp', '--stdio']);
+    assert.equal(existsSync(join(dir, 'INJECTED')), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('agy directory probes abort on target shutdown without waiting for SSH timeout', async () => {
+  const controller = new AbortController();
+  let killed = 0;
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill() {
+      killed++;
+      return true;
+    },
+  });
+  const pending = probeAgyDirectory(agyRemote, '/workspace', {
+    signal: controller.signal,
+    spawn: () => child as unknown as ChildProcess,
+  });
+  controller.abort();
+  await assert.rejects(pending, /已关闭/);
+  assert.equal(killed, 1);
+  child.emit('exit', 0);
+  await assert.rejects(
+    probeAgyDirectory(agyRemote, '/workspace', {
+      signal: controller.signal,
+      spawn: () => {
+        throw new Error('must not spawn after shutdown');
+      },
+    }),
+    /已关闭/,
+  );
 });

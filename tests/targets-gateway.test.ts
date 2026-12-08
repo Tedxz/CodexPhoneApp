@@ -252,6 +252,64 @@ test('target catalog is authenticated and independent; legacy routes remain loca
   }
 });
 
+test('non-shared agent runtimes keep target isolation and can serve existing mobile clients', async () => {
+  const f = await fixture();
+  try {
+    f.remote.connection = {
+      connected: true,
+      sharedBackend: false,
+      message: 'Antigravity ACP',
+      serverVersion: '1.5.26',
+    };
+    const catalog = await (await f.request('/api/v1/targets')).json();
+    assert.equal(
+      catalog.data.find((target: any) => target.id === 'local').connection.sharedBackend,
+      true,
+    );
+    assert.equal(
+      catalog.data.find((target: any) => target.id === 'remote').connection.sharedBackend,
+      false,
+    );
+    const boot = await (await f.request('/api/v1/targets/remote/bootstrap')).json();
+    assert.equal(boot.connection.sharedBackend, false);
+    assert.equal(boot.capabilities.liveControl, true);
+    const client = await f.connect('/api/v1/targets/remote/ws');
+    client.ws.send(
+      JSON.stringify({
+        id: 'agy-subscribe',
+        method: 'thread.subscribe',
+        params: { threadId: 'same-thread' },
+      }),
+    );
+    const reply = await client.reply('agy-subscribe');
+    assert.equal(reply.result.thread.id, 'same-thread');
+    assert.equal(typeof reply.result.eventCursor.epoch, 'string');
+    f.remote.emit('event', {
+      type: 'request.pending',
+      request: {
+        id: 'agy-permission',
+        threadId: 'same-thread',
+        kind: 'command',
+        title: '允许执行命令',
+        detail: 'printf marker',
+        decisions: ['accept', 'decline'],
+      },
+    });
+    client.ws.send(
+      JSON.stringify({
+        id: 'agy-approve',
+        method: 'request.respond',
+        params: { requestId: 'agy-permission', decision: 'accept' },
+      }),
+    );
+    assert.equal((await client.reply('agy-approve')).error, undefined);
+    assert.deepEqual(f.remote.approvals, ['agy-permission']);
+    assert.deepEqual(f.local.approvals, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('bootstrap discovers creation workspaces from each target and keeps configured projects first', async () => {
   const f = await fixture();
   const workspace = (cwd: string) => ({ cwd, threadCount: 1, activeCount: 0, updatedAt: 1 });
