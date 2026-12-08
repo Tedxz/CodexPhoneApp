@@ -9,6 +9,7 @@ export interface ThreadVisibilitySummary {
 }
 export interface ThreadSummary extends ThreadVisibilitySummary {
   title: string;
+  /** Compact text of the last confirmed user message; empty while unavailable. */
   preview: string;
   cwd: string;
   model?: string;

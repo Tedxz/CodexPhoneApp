@@ -5,6 +5,8 @@ import type { BackendAdapter } from './backend.js';
 import { StdioAcpTransport, type AcpTransport } from './acp.js';
 import { CodexError } from './codex.js';
 import { associateAgyQuota } from './agy-quota.js';
+import { isAgyPreviewSessionId } from './agy-previews.js';
+import { userMessagePreview } from './thread-preview.js';
 import type {
   Capabilities,
   ConnectionState,
@@ -74,6 +76,9 @@ interface Session {
   promptCount: number;
   echo: { text: string; offset: number }[];
   prompts: PromptReceipt[];
+  previewRevision: number;
+  previewReadAt: number;
+  catalogUpdatedAt: number;
 }
 interface PromptReceipt {
   item: ConversationItem;
@@ -103,6 +108,7 @@ export interface AgyAdapterOptions {
   workspaceDirectory?: (path: string) => Promise<boolean>;
   loadModels?: () => Promise<ModelOption[]>;
   loadRateLimits?: () => Promise<RateLimitsSnapshot>;
+  loadPreviews?: (threadIds: string[]) => Promise<Record<string, string>>;
   /** HTTP callers must finish before the existing phone's five-second deadline. */
   rateLimitWaitMs?: number;
   transportFactory?: () => AcpTransport;
@@ -126,12 +132,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private agentCapabilities: Obj = {};
   private modelCache?: { at: number; value: ModelOption[] };
   private modelRead?: Promise<ModelOption[]>;
+  private catalogRead?: { generation: number; promise: Promise<Session[]> };
   private rateLimitCache?: {
     at: number;
     data: RateLimitsSnapshot;
     models: ModelOption[];
   };
   private rateLimitRead?: Promise<RateLimitsSnapshot>;
+  private previewQueue = new Map<string, { session: Session; revision: number }>();
+  private previewRead?: Promise<void>;
   private _connection: ConnectionState = {
     connected: false,
     message: 'agy ACP 尚未连接',
@@ -237,9 +246,14 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     this.loads.clear();
     this.modelCache = undefined;
     this.modelRead = undefined;
+    this.catalogRead = undefined;
     this.rateLimitCache = undefined;
     this.rateLimitRead = undefined;
+    this.previewQueue.clear();
+    this.previewRead = undefined;
     for (const session of this.sessions.values()) {
+      session.previewRevision++;
+      session.previewReadAt = 0;
       session.loaded = false;
       session.writable = false;
       session.loading = false;
@@ -387,6 +401,9 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         promptCount: 0,
         echo: [],
         prompts: [],
+        previewRevision: 0,
+        previewReadAt: 0,
+        catalogUpdatedAt: 0,
       };
       this.sessions.set(id, session);
     }
@@ -394,8 +411,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     if (typeof raw.cwd === 'string') session.thread.cwd = raw.cwd;
     const updated =
       typeof raw.updatedAt === 'string' ? Date.parse(raw.updatedAt) : num(raw.updatedAt);
-    if (updated && Number.isFinite(updated))
+    if (updated && Number.isFinite(updated)) {
+      if (updated > session.catalogUpdatedAt) {
+        session.previewRevision++;
+        session.catalogUpdatedAt = updated;
+        // A local confirmed prompt may be newer than a delayed catalog row.
+        if (updated > session.thread.updatedAt) session.previewReadAt = 0;
+      }
       session.thread.updatedAt = Math.max(session.thread.updatedAt, updated);
+    }
     const meta = obj(raw._meta);
     if (raw.parentSessionId || meta.parentSessionId) session.thread.isSubagent = true;
     return session;
@@ -403,6 +427,14 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private async catalog(): Promise<Session[]> {
     await this.connect();
     const generation = this.generation;
+    if (this.catalogRead?.generation === generation) return this.catalogRead.promise;
+    const promise = this.readCatalog(generation).finally(() => {
+      if (this.catalogRead?.promise === promise) this.catalogRead = undefined;
+    });
+    this.catalogRead = { generation, promise };
+    return promise;
+  }
+  private async readCatalog(generation: number): Promise<Session[]> {
     const found: Session[] = [];
     const seen = new Set<string>();
     let cursor: string | undefined;
@@ -423,24 +455,100 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     throw new CodexError('AGY_LIST_INCOMPLETE', 'agy 会话列表未能完整加载，请稍后重试');
   }
   async listThreads(
-    options: { cursor?: string; search?: string; cwd?: string; indexed?: boolean } = {},
+    options: {
+      cursor?: string;
+      search?: string;
+      cwd?: string;
+      indexed?: boolean;
+      includePreviews?: boolean;
+    } = {},
   ): Promise<{ data: ThreadSummary[]; nextCursor: string | null }> {
-    const all = (await this.catalog())
+    const catalog = await this.catalog();
+    const all = catalog
       .map((s) => s.thread)
       .filter(
         (t) =>
           (options.cwd === undefined || options.cwd === t.cwd) &&
-          (!options.search ||
-            `${t.title}\n${t.cwd}\n${t.preview}`
-              .toLowerCase()
-              .includes(options.search.toLowerCase())),
+          (!options.search || t.title.toLowerCase().includes(options.search.toLowerCase())),
       )
       .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
     const offset = this.offset(options.cursor, 'agy-list:');
+    const page = all.slice(offset, offset + 100);
+    if (options.includePreviews !== false)
+      this.queuePreviews(page.map((thread) => this.sessions.get(thread.id)!));
     return {
-      data: all.slice(offset, offset + 100).map((t) => ({ ...t })),
+      data: page.map((t) => ({ ...t })),
       nextCursor: offset + 100 < all.length ? `agy-list:${offset + 100}` : null,
     };
+  }
+  private setPreview(session: Session, text: string): void {
+    const preview = userMessagePreview(/^(?:\s*\[图片\])+\s*$/.test(text) ? '[图片]' : text);
+    session.previewRevision++;
+    session.previewReadAt = Date.now();
+    this.previewQueue.delete(session.thread.id);
+    if (preview === session.thread.preview) return;
+    session.thread.preview = preview;
+    // Preview enrichment is not new conversation activity or a system reminder.
+    this.event({ type: 'thread.changed', thread: { ...session.thread } });
+  }
+  private historyPreview(session: Session): void {
+    for (let index = session.order.length - 1; index >= 0; index--) {
+      const item = session.items.get(session.order[index])!;
+      if (item.role === 'user') {
+        this.setPreview(session, item.text || (item.images?.length ? '[图片]' : ''));
+        return;
+      }
+    }
+    this.setPreview(session, '');
+  }
+  private queuePreviews(sessions: Session[]): void {
+    if (!this.options.loadPreviews || this.stopped || !this._connection.connected) return;
+    for (const session of [...sessions].sort((a, b) => a.previewReadAt - b.previewReadAt)) {
+      if (
+        !isAgyPreviewSessionId(session.thread.id) ||
+        session.loading ||
+        session.mutating ||
+        session.promptCount ||
+        Date.now() - session.previewReadAt < 30_000 ||
+        this.previewQueue.has(session.thread.id)
+      )
+        continue;
+      if (this.previewQueue.size >= 200) break;
+      session.previewReadAt = Date.now();
+      this.previewQueue.set(session.thread.id, { session, revision: session.previewRevision });
+    }
+    if (!this.previewQueue.size || this.previewRead) return;
+    const generation = this.generation;
+    const pending = this.readPreviews(generation).finally(() => {
+      if (this.previewRead === pending) this.previewRead = undefined;
+      if (generation === this.generation) this.queuePreviews([]);
+    });
+    this.previewRead = pending;
+  }
+  private async readPreviews(generation: number): Promise<void> {
+    const batch = [...this.previewQueue.values()].slice(0, 100);
+    for (const { session } of batch) this.previewQueue.delete(session.thread.id);
+    try {
+      const result = await this.options.loadPreviews!(
+        batch.map(({ session }) => session.thread.id),
+      );
+      if (generation !== this.generation || this.stopped || !this._connection.connected) return;
+      for (const { session, revision } of batch) {
+        if (
+          session.previewRevision !== revision ||
+          session.loading ||
+          session.mutating ||
+          session.promptCount
+        )
+          continue;
+        const value = Object.hasOwn(result, session.thread.id)
+          ? result[session.thread.id]
+          : undefined;
+        if (typeof value === 'string') this.setPreview(session, value);
+      }
+    } catch {
+      // Missing Python, unsupported layouts, and read errors must not block lists.
+    }
   }
   async listWorkspaces(_indexed = false): Promise<WorkspaceSummary[]> {
     const groups = new Map<string, WorkspaceSummary>();
@@ -494,6 +602,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         throw new CodexError('THREAD_NOT_FOUND', '未找到该 agy 会话或其工作目录');
       if (this.agentCapabilities.loadSession !== true)
         throw new CodexError('HISTORY_UNAVAILABLE', '当前 agy 未提供会话历史加载能力');
+      session.previewRevision++;
+      this.previewQueue.delete(id);
       const previousItems = session.items,
         previousOrder = session.order,
         previousTools = session.tools,
@@ -524,6 +634,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.thread.status = 'idle';
         session.warning = undefined;
         this.configuration(session, result);
+        this.historyPreview(session);
         return session;
       } catch (error) {
         if (session.items === loadingItems) {
@@ -1057,6 +1168,10 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     receipt.confirmed = true;
     if (receipt.timer) clearTimeout(receipt.timer);
     this.put(session, receipt.item);
+    this.setPreview(
+      session,
+      receipt.text.trim() ? receipt.text : receipt.hasImages ? '[图片]' : '',
+    );
     session.streamKey = undefined;
     session.streamType = undefined;
     receipt.resolve();
@@ -1220,6 +1335,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         ...(!session.loading ? { createdAt: prior?.createdAt ?? Date.now() } : {}),
       };
       this.put(session, item);
+      if (kind === 'user_message_chunk' && !session.loading) this.setPreview(session, item.text);
       return;
     }
     if (kind === 'tool_call' || kind === 'tool_call_update') {

@@ -37,13 +37,15 @@ class FakeAdapter extends EventEmitter {
   capabilities = { images: true, planMode: true, liveControl: true };
   listGate: Promise<void> = Promise.resolve();
   lists = 0;
+  listOptions: { includePreviews?: boolean }[] = [];
   closed = 0;
   async connect() {
     this.connection = { ...this.connection, connected: true };
     this.emit('event', { type: 'connection', connection: this.connection });
   }
-  async listThreads() {
+  async listThreads(options: { includePreviews?: boolean } = {}) {
     this.lists++;
+    this.listOptions.push(options);
     await this.listGate;
     return { data: [], nextCursor: null };
   }
@@ -165,6 +167,7 @@ test('SSH target is ready only after a real adapter list probe; disconnect is is
     await delay(0);
     assert.equal(f.manager.get('remote')?.connection.connected, true);
     assert.equal(f.adapter.lists, 1);
+    assert.deepEqual(f.adapter.listOptions, [{ includePreviews: false }]);
     f.tunnel.set({
       ready: false,
       stage: 'ssh_error',
@@ -288,7 +291,7 @@ const agyRemote: SshAgyTargetConfig = {
   projects: [{ id: 'agy-project', name: 'Workspace', path: '/home/test/workspace' }],
 };
 
-function agyFixture(quotaSpawner?: CommandSpawner) {
+function agyFixture(quotaSpawner?: CommandSpawner, previewSpawner?: CommandSpawner) {
   const dir = mkdtempSync(join(tmpdir(), 'phone-agy-target-'));
   const local = new FakeAdapter();
   const adapter = new FakeAdapter();
@@ -315,6 +318,7 @@ function agyFixture(quotaSpawner?: CommandSpawner) {
         return adapter as unknown as BackendAdapter;
       },
       quotaSpawner,
+      previewSpawner,
       tunnelFactory() {
         tunnelCalls++;
         throw new Error('agy must not create a Codex socket tunnel');
@@ -387,6 +391,7 @@ test('agy SSH targets use stdio, validate session listing, and reconnect indepen
     assert.equal(target.connection.connected, true);
     assert.equal(target.capabilities.liveControl, true);
     assert.equal(f.adapter.lists, 1);
+    assert.deepEqual(f.adapter.listOptions, [{ includePreviews: false }]);
     f.adapter.close();
     assert.equal(target.connection.connected, false);
     assert.equal(target.capabilities.images, false);
@@ -427,6 +432,34 @@ test('agy target quota queries use their SSH config and stop when the target clo
     await assertion;
     assert.equal(kills, 1);
     await assert.rejects(f.adapterOptions.loadRateLimits!(), /已取消/);
+    assert.equal(kills, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy target preview reads are scoped to the target and cancelled on shutdown', async () => {
+  let kills = 0;
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill() {
+      kills++;
+      return true;
+    },
+  });
+  const f = agyFixture(undefined, (command, args) => {
+    assert.equal(command, 'ssh');
+    assert.equal(args.at(-2), agyRemote.sshHost);
+    assert.ok(args.at(-1)!.startsWith('exec python3 -c '));
+    return child as unknown as ChildProcess;
+  });
+  try {
+    const reading = f.adapterOptions.loadPreviews!(['01234567-1234-1234-1234-0123456789ab']);
+    const assertion = assert.rejects(reading, /已取消/);
+    await f.manager.close();
+    await assertion;
     assert.equal(kills, 1);
   } finally {
     await f.close();

@@ -182,10 +182,14 @@ async function main() {
     if (targetId && targetId !== target.id) continue;
     if (target.backend === 'agy') {
       console.log(`\n机器 ${target.name} (${target.id})：启动临时 ACP 进程，仅握手与查询列表`);
-      const adapter = new AgyAdapter({ ...agyLaunchOptions(target), loadRateLimits: undefined });
+      const adapter = new AgyAdapter({
+        ...agyLaunchOptions(target),
+        loadRateLimits: undefined,
+        loadPreviews: undefined,
+      });
       try {
         await adapter.connect();
-        const result = await adapter.listThreads();
+        const result = await adapter.listThreads({ includePreviews: false });
         report('OK', `${target.id} ACP`, `握手成功，会话列表返回 ${result.data.length} 条`);
         report('OK', `${target.id} 会话控制`, '使用网关托管的 ACP 进程；未接管其他终端的活跃任务');
         for (const project of target.projects) {

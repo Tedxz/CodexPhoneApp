@@ -4161,6 +4161,95 @@ test('Harmony expanded workspaces show indexed rows immediately and share their 
   }
 });
 
+test('Harmony live last-user previews survive late lists and update expanded pages without changing activity', async () => {
+  const { store, activate, responses } = mockedStore();
+  activate();
+  store.mode = 'all';
+  store.expandedWorkspaces = ['/repo'];
+  const old = { ...snapshot('', 1).thread, cwd: '/repo', preview: '', isSubagent: true };
+  store.threads = [old];
+  const full = deferred<ThreadPageResult>();
+  const grouped = deferred<ThreadPageResult>();
+  responses.threads = (_search, cwd) => (cwd ? grouped.promise : full.promise);
+  responses.indexedThreads = async () => ({ data: [old], nextCursor: null });
+  const listing = store.loadList();
+  const expanding = store.loadWorkspaceThreads('/repo');
+  try {
+    await tick();
+    store.receive({
+      type: 'event',
+      epoch: 'preview',
+      seq: 1,
+      event: { type: 'thread.changed', thread: { ...old, preview: 'latest user request' } },
+    });
+    assert.equal(store.threads[0].preview, 'latest user request');
+    assert.equal(store.workspacePage('/repo').threads[0].preview, 'latest user request');
+    full.resolve({ data: [old], nextCursor: 'all-next' });
+    grouped.resolve({ data: [old], nextCursor: 'group-next' });
+    await Promise.all([listing, expanding]);
+    for (const row of [store.threads[0], store.workspacePage('/repo').threads[0]]) {
+      assert.equal(row.preview, 'latest user request');
+      assert.equal(row.updatedAt, old.updatedAt);
+      assert.equal(row.lastActivityAt, old.lastActivityAt);
+      assert.equal(row.isSubagent, true);
+    }
+    assert.equal(store.nextThreads, 'all-next');
+    assert.equal(store.workspacePage('/repo').cursor, 'group-next');
+    responses.threads = async () => ({ data: [old], nextCursor: null });
+    await store.loadList();
+    assert.equal(store.threads[0].preview, 'latest user request');
+    responses.threads = async () => ({
+      data: [{ ...old, updatedAt: old.updatedAt + 1 }],
+      nextCursor: null,
+    });
+    await store.loadList();
+    assert.equal(store.threads[0].preview, '');
+  } finally {
+    full.resolve({ data: [], nextCursor: null });
+    grouped.resolve({ data: [], nextCursor: null });
+    await Promise.all([listing, expanding]);
+    store.dispose();
+  }
+});
+
+test('Harmony explicit live preview clearing and target reset do not retain stale summary overlays', async () => {
+  const { store, activate, responses } = mockedStore();
+  activate();
+  store.mode = 'all';
+  const old = { ...snapshot('', 1).thread, preview: 'known user request' };
+  responses.threads = async () => ({ data: [{ ...old, preview: '' }], nextCursor: null });
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'preview',
+      seq: 1,
+      event: { type: 'thread.changed', thread: old },
+    });
+    store.receive({
+      type: 'event',
+      epoch: 'preview',
+      seq: 2,
+      event: { type: 'thread.changed', thread: { ...old, preview: '' } },
+    });
+    await store.loadList();
+    assert.equal(store.threads[0].preview, '');
+    store.receive({
+      type: 'event',
+      epoch: 'preview',
+      seq: 3,
+      event: { type: 'thread.changed', thread: old },
+    });
+    assert.equal(store.threads[0].preview, 'known user request');
+    await store.showServers();
+    activate();
+    store.mode = 'all';
+    await store.loadList();
+    assert.equal(store.threads[0].preview, '');
+  } finally {
+    store.dispose();
+  }
+});
+
 test('Harmony expanded previews preserve rows on complete failure and discard late or collapsed reads', async () => {
   const { store, activate, responses } = mockedStore();
   activate();

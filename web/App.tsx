@@ -450,9 +450,11 @@ function TargetWorkspace({
       if (next && !preview && !previewOnlyRef.current) {
         if (
           next.thread.id !== snapshotRef.current?.thread.id ||
-          next.thread.title !== snapshotRef.current?.thread.title
+          next.thread.title !== snapshotRef.current?.thread.title ||
+          next.thread.preview !== snapshotRef.current?.thread.preview
         ) {
-          threadNameTracker.current.record(next.thread);
+          // Snapshot reads may still be awaiting background preview enrichment.
+          threadNameTracker.current.reconcile([next.thread], threadNameTracker.current.revision);
           setThreadNames(threadNameTracker.current.values());
         }
         nameChanges.current.observe(next.thread.id, next.thread.title);

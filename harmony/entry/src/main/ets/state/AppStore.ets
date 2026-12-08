@@ -60,7 +60,10 @@ interface PermissionCommand { threadId: string; profileId: string }
 interface RenameCommand { threadId: string; name: string }
 interface RenameReply { thread: ThreadSummary }
 interface RenameSubmission { threadKey: string; name: string; status: string }
-interface ThreadNameUpdate { id: string; name: string; revision: number }
+interface ThreadNameUpdate {
+  id: string; name: string; revision: number;
+  preview?: string; previewAt?: number; previewRevision?: number;
+}
 
 export interface PendingAsyncQuestion {
   itemId: string;
@@ -472,15 +475,30 @@ export class AppStore {
     this.renameName = submission?.name || this.snapshot.thread.title;
     this.renameError = '';
   }
-  private threadWithName(thread: ThreadSummary, name: string): ThreadSummary {
-    return { id: thread.id, title: name, preview: thread.preview, cwd: thread.cwd,
+  private threadWithName(thread: ThreadSummary, name: string, preview: string = thread.preview): ThreadSummary {
+    return { id: thread.id, title: name, preview: preview, cwd: thread.cwd,
       status: thread.status, activeTurnId: thread.activeTurnId, updatedAt: thread.updatedAt,
       lastActivityAt: thread.lastActivityAt, model: thread.model, source: thread.source,
-      canAcceptDirectInput: thread.canAcceptDirectInput };
+      isSubagent: thread.isSubagent, canAcceptDirectInput: thread.canAcceptDirectInput };
   }
-  private rememberThreadName(id: string, name: string): void {
-    const update: ThreadNameUpdate = { id: id, name: name, revision: ++this.threadNameRevision };
+  private rememberThreadName(id: string, name: string, preview?: string, updatedAt?: number): void {
+    const previous = this.threadNameUpdates.find((entry: ThreadNameUpdate) => entry.id === id);
+    const revision = ++this.threadNameRevision;
+    const update: ThreadNameUpdate = { id: id, name: name, revision: revision,
+      preview: preview === undefined ? previous?.preview : preview,
+      previewAt: preview === undefined ? previous?.previewAt : updatedAt,
+      previewRevision: preview === undefined ? previous?.previewRevision : revision };
     this.threadNameUpdates = this.threadNameUpdates.filter((entry: ThreadNameUpdate) => entry.id !== id).concat([update]).slice(-500);
+  }
+  private rememberThreadPreview(thread: ThreadSummary): void {
+    const previous = this.threadNameUpdates.find((entry: ThreadNameUpdate) => entry.id === thread.id);
+    if (!previous) return;
+    const update: ThreadNameUpdate = { id: thread.id, name: previous.name,
+      revision: previous.revision, preview: thread.preview, previewAt: thread.updatedAt,
+      previewRevision: ++this.threadNameRevision };
+    // Ordinary HTTP rows must not evict the existing live rename protection.
+    this.threadNameUpdates = this.threadNameUpdates.map((entry: ThreadNameUpdate) =>
+      entry.id === thread.id ? update : entry);
   }
   private mergeThreadNames(incoming: ThreadSummary[], current: ThreadSummary[], startedAt: number): ThreadSummary[] {
     // Only updates observed after this HTTP read started can supersede its title.
@@ -488,6 +506,16 @@ export class AppStore {
     const updates = this.threadNameUpdates.filter((entry: ThreadNameUpdate) => entry.revision > startedAt);
     const merged = incoming.map((thread: ThreadSummary): ThreadSummary => {
       const update = updates.find((entry: ThreadNameUpdate) => entry.id === thread.id);
+      const latest = this.threadNameUpdates.find((entry: ThreadNameUpdate) => entry.id === thread.id);
+      // A background preview event may have the same activity time as this list.
+      // An unfilled HTTP row cannot clear it; a later activity or explicit event can.
+      if (latest?.preview !== undefined && ((latest.previewRevision ?? 0) > startedAt ||
+        (!thread.preview && thread.updatedAt <= (latest.previewAt ?? 0)))) {
+        const name = update?.name ?? thread.title;
+        return name === thread.title && latest.preview === thread.preview ? thread :
+          this.threadWithName(thread, name, latest.preview);
+      }
+      this.rememberThreadPreview(thread);
       return update ? this.threadWithName(thread, update.name) : thread;
     });
     for (const thread of current) {
@@ -1435,7 +1463,7 @@ export class AppStore {
     }
     if (event.type === 'thread.changed' && event.thread) {
       const thread = event.thread;
-      this.rememberThreadName(thread.id, thread.title);
+      this.rememberThreadName(thread.id, thread.title, thread.preview, thread.updatedAt);
       this.visibilityNow = Date.now();
       this.workspaceVisibility.record(thread);
       this.workspaces = this.workspaceVisibility.apply(this.workspaces);

@@ -46,6 +46,7 @@ const configOptions = () => [
 class FakeAcp extends EventEmitter implements AcpTransport {
   sent: Message[] = [];
   closed = false;
+  sessionId = 'saved';
   options = configOptions();
   history: Message[] = [
     { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: '历史问题' } },
@@ -69,7 +70,7 @@ class FakeAcp extends EventEmitter implements AcpTransport {
         this.reply(message.id, {
           sessions: [
             {
-              sessionId: 'saved',
+              sessionId: this.sessionId,
               cwd: '/project',
               title: '保存的会话',
               updatedAt: '2026-12-08T10:00:00Z',
@@ -130,6 +131,325 @@ function fixture(
   return { adapter, transport, events };
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const previewId = '00000000-0000-4000-8000-000000000001';
+
+test('agy concurrent thread, workspace, and health lists share one complete catalog read without a time cache', async (t) => {
+  const { adapter, transport } = fixture(t);
+  transport.handler = (message) => message.method === 'session/list';
+  const threads = adapter.listThreads(),
+    workspaces = adapter.listWorkspaces(),
+    health = adapter.listThreads({ includePreviews: false });
+  await tick();
+  assert.equal(transport.methods('session/list').length, 1);
+  transport.reply(transport.methods('session/list')[0].id, {
+    sessions: [{ sessionId: 'first', title: 'First', cwd: '/first' }],
+    nextCursor: 'page-two',
+  });
+  await tick();
+  assert.equal(transport.methods('session/list').length, 2);
+  assert.deepEqual(transport.methods('session/list')[1].params, { cursor: 'page-two' });
+  const late = adapter.listThreads({ cwd: '/second' });
+  await tick();
+  assert.equal(transport.methods('session/list').length, 2);
+  transport.reply(transport.methods('session/list')[1].id, {
+    sessions: [{ sessionId: 'second', title: 'Second', cwd: '/second' }],
+  });
+  const [listed, folders, checked, filtered] = await Promise.all([
+    threads,
+    workspaces,
+    health,
+    late,
+  ]);
+  assert.deepEqual(
+    listed.data.map((thread) => thread.id),
+    ['first', 'second'],
+  );
+  assert.equal(folders.length, 2);
+  assert.deepEqual(checked, listed);
+  assert.deepEqual(
+    filtered.data.map((thread) => thread.id),
+    ['second'],
+  );
+  const fresh = adapter.listThreads();
+  await tick();
+  assert.equal(transport.methods('session/list').length, 3);
+  transport.reply(transport.methods('session/list')[2].id, { sessions: [] });
+  assert.equal((await fresh).data.length, 0);
+});
+
+test('agy a shared catalog failure releases all callers and the next request retries', async (t) => {
+  const { adapter, transport } = fixture(t);
+  transport.handler = (message) => message.method === 'session/list';
+  const first = adapter.listThreads(),
+    second = adapter.listWorkspaces();
+  const rejected = Promise.all([assert.rejects(first), assert.rejects(second)]);
+  await tick();
+  assert.equal(transport.methods('session/list').length, 1);
+  transport.fail(transport.methods('session/list')[0].id, -32000, 'catalog unavailable');
+  await rejected;
+  const retry = adapter.listThreads();
+  await tick();
+  assert.equal(transport.methods('session/list').length, 2);
+  transport.reply(transport.methods('session/list')[1].id, {
+    sessions: [{ sessionId: 'recovered', title: 'Recovered', cwd: '/project' }],
+  });
+  assert.equal((await retry).data[0].id, 'recovered');
+});
+
+test('agy reconnect separates catalog flights and ignores old responses and cleanup', async (t) => {
+  const first = new FakeAcp(),
+    second = new FakeAcp();
+  first.handler = second.handler = (message) => message.method === 'session/list';
+  let connections = 0;
+  const { adapter } = fixture(t, {
+    transportFactory: () => (++connections === 1 ? first : second),
+  });
+  const original = adapter.listThreads();
+  const rejected = assert.rejects(original);
+  await tick();
+  const originalId = first.methods('session/list')[0].id;
+  first.emit('close', new Error('replaced'));
+  const replacement = adapter.listThreads();
+  await rejected;
+  await tick();
+  const shared = adapter.listWorkspaces();
+  await tick();
+  assert.equal(second.methods('session/list').length, 1);
+  first.reply(originalId, { sessions: [{ sessionId: 'stale', title: 'Stale', cwd: '/stale' }] });
+  second.reply(second.methods('session/list')[0].id, {
+    sessions: [{ sessionId: 'current', title: 'Current', cwd: '/current' }],
+  });
+  assert.deepEqual(
+    (await replacement).data.map((thread) => thread.id),
+    ['current'],
+  );
+  assert.equal((await shared)[0].cwd, '/current');
+  assert.equal(second.methods('session/list').length, 1);
+});
+
+test('agy list previews enrich in the background without loading history or changing title/recency', async (t) => {
+  let release!: (previews: Record<string, string>) => void;
+  let reads = 0;
+  const gate = new Promise<Record<string, string>>((resolve) => {
+    release = resolve;
+  });
+  const { adapter, transport, events } = fixture(t, {
+    loadPreviews: async (ids) => {
+      reads++;
+      assert.deepEqual(ids, [previewId]);
+      return gate;
+    },
+  });
+  transport.sessionId = previewId;
+  const first = await adapter.listThreads();
+  assert.equal(first.data[0].preview, '');
+  assert.equal(transport.methods('session/load').length, 0);
+  release({ [previewId]: '  最后一条\n用户消息  ' });
+  await tick();
+  const next = await adapter.listThreads();
+  assert.equal(next.data[0].preview, '最后一条 用户消息');
+  assert.equal(next.data[0].title, first.data[0].title);
+  assert.equal(next.data[0].updatedAt, first.data[0].updatedAt);
+  assert.equal(reads, 1);
+  assert.ok(
+    events.some(
+      (e) =>
+        e.type === 'thread.changed' &&
+        e.thread.preview === '最后一条 用户消息' &&
+        e.notificationEligible === false,
+    ),
+  );
+  transport.update(previewId, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '最新助手回答' },
+  });
+  assert.equal((await adapter.listThreads()).data[0].preview, '最后一条 用户消息');
+});
+
+test('agy pending and rejected prompts keep the previous preview, and a confirmed user replaces it', async (t) => {
+  const { adapter, transport } = fixture(t);
+  await adapter.subscribe('saved');
+  assert.equal((await adapter.listThreads()).data[0].preview, '历史问题');
+  const rejected = adapter.send({ threadId: 'saved', text: '尚未接收的消息' });
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, '历史问题');
+  transport.fail(transport.methods('session/prompt')[0].id, -32602, 'not accepted');
+  await assert.rejects(rejected);
+  assert.equal((await adapter.listThreads()).data[0].preview, '历史问题');
+  const accepted = adapter.send({ threadId: 'saved', text: '最终  用户\n提问' });
+  await tick();
+  transport.update('saved', {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '助手输出不能确认发送' },
+  });
+  assert.equal((await adapter.listThreads()).data[0].preview, '历史问题');
+  transport.reply(transport.methods('session/prompt')[1].id, { stopReason: 'end_turn' });
+  await accepted;
+  assert.equal((await adapter.listThreads()).data[0].preview, '最终 用户 提问');
+});
+
+test('agy health checks can list catalog metadata without fetching previews', async (t) => {
+  let reads = 0;
+  const { adapter, transport } = fixture(t, {
+    loadPreviews: async () => {
+      reads++;
+      return { [previewId]: '用户问题' };
+    },
+  });
+  transport.sessionId = previewId;
+  const health = await adapter.listThreads({ includePreviews: false });
+  assert.equal(health.data.length, 1);
+  assert.equal(health.data[0].preview, '');
+  assert.equal(reads, 0);
+  assert.equal(transport.methods('session/load').length, 0);
+  await adapter.listThreads();
+  await tick();
+  assert.equal(reads, 1);
+  assert.equal((await adapter.listThreads({ includePreviews: false })).data[0].preview, '用户问题');
+  assert.equal(reads, 1);
+});
+
+test('agy preview batches skip unknown catalog IDs and list search continues to match titles only', async (t) => {
+  const batches: string[][] = [];
+  const { adapter, transport } = fixture(t, {
+    loadPreviews: async (ids) => {
+      batches.push(ids);
+      return { [previewId]: 'preview-only-match' };
+    },
+  });
+  transport.handler = (message) => {
+    if (message.method !== 'session/list') return false;
+    queueMicrotask(() =>
+      transport.reply(message.id, {
+        sessions: [
+          { sessionId: 'unknown-layout', title: 'Other session' },
+          { sessionId: previewId, title: 'Known session', cwd: '/cwd-only-match' },
+        ],
+      }),
+    );
+    return true;
+  };
+  assert.equal((await adapter.listThreads()).data.length, 2);
+  await tick();
+  assert.deepEqual(batches, [[previewId]]);
+  assert.equal((await adapter.listThreads({ search: 'KNOWN session' })).data.length, 1);
+  assert.equal((await adapter.listThreads({ search: 'preview-only-match' })).data.length, 0);
+  assert.equal((await adapter.listThreads({ search: 'cwd-only-match' })).data.length, 0);
+});
+
+test('agy replay publishes only the final user preview and defeats a delayed disk preview', async (t) => {
+  let release!: (previews: Record<string, string>) => void;
+  const gate = new Promise<Record<string, string>>((resolve) => {
+    release = resolve;
+  });
+  const { adapter, transport, events } = fixture(t, { loadPreviews: () => gate });
+  transport.sessionId = previewId;
+  await adapter.listThreads();
+  transport.holdLoad = true;
+  const loading = adapter.subscribe(previewId);
+  await tick();
+  transport.update(previewId, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '第一条用户' },
+  });
+  transport.update(previewId, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '助手' },
+  });
+  transport.update(previewId, {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: '最后用户' },
+  });
+  assert.equal(events.filter((e) => e.type === 'thread.changed').length, 0);
+  transport.reply(transport.methods('session/load')[0].id, { configOptions: configOptions() });
+  assert.equal((await loading).thread.preview, '最后用户');
+  release({ [previewId]: '迟到的旧缓存' });
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, '最后用户');
+  const changes = events.filter((e) => e.type === 'thread.changed');
+  assert.equal(changes.length, 1);
+  assert.equal(changes[0].type === 'thread.changed' && changes[0].thread.preview, '最后用户');
+});
+
+test('agy external catalog updates invalidate previews and a failed read does not break listing', async (t) => {
+  let stamp = '2026-12-08T10:00:00Z',
+    text = '旧的最后提问',
+    reads = 0;
+  const { adapter, transport } = fixture(t, {
+    loadPreviews: async () => {
+      reads++;
+      if (reads === 3) throw new Error('private database detail');
+      return { [previewId]: text };
+    },
+  });
+  transport.handler = (message) => {
+    if (message.method !== 'session/list') return false;
+    queueMicrotask(() =>
+      transport.reply(message.id, {
+        sessions: [{ sessionId: previewId, cwd: '/project', title: 'title', updatedAt: stamp }],
+      }),
+    );
+    return true;
+  };
+  await adapter.listThreads();
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, text);
+  text = '外部客户端的新提问';
+  stamp = '2026-12-09T10:00:00Z';
+  await adapter.listThreads();
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, text);
+  stamp = '2026-12-10T10:00:00Z';
+  await adapter.listThreads();
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, text);
+  assert.equal(adapter.connection.connected, true);
+  assert.equal(reads, 3);
+});
+
+test('agy reconnect discards delayed preview data and permits a new independent read', async (t) => {
+  const first = new FakeAcp(),
+    second = new FakeAcp();
+  first.sessionId = second.sessionId = previewId;
+  let count = 0,
+    reads = 0;
+  let release!: (value: Record<string, string>) => void;
+  const gate = new Promise<Record<string, string>>((resolve) => {
+    release = resolve;
+  });
+  const { adapter, events } = fixture(t, {
+    transportFactory: () => (++count === 1 ? first : second),
+    loadPreviews: async () => (++reads === 1 ? gate : { [previewId]: '新连接的预览' }),
+  });
+  await adapter.listThreads();
+  first.emit('close', new Error('connection replaced'));
+  await adapter.listThreads();
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, '新连接的预览');
+  release({ [previewId]: '旧连接迟到' });
+  await tick();
+  assert.equal((await adapter.listThreads()).data[0].preview, '新连接的预览');
+  assert.equal(
+    events.some((e) => e.type === 'thread.changed' && e.thread.preview === '旧连接迟到'),
+    false,
+  );
+});
+
+test('agy image-only confirmed messages use the same concise preview as stored history', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'agy-image-preview-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'image.png');
+  await writeFile(path, Buffer.from('89504e470d0a1a0a00000000', 'hex'));
+  const { adapter, transport } = fixture(t);
+  await adapter.subscribe('saved');
+  const sending = adapter.send({ threadId: 'saved', text: '', imagePaths: [path] });
+  await tick();
+  await tick();
+  while (!transport.methods('session/prompt').length) await tick();
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await sending;
+  assert.equal((await adapter.listThreads()).data[0].preview, '[图片]');
+});
 
 const quota = (remainingPercent = 75): RateLimitsSnapshot => ({
   status: 'ready',

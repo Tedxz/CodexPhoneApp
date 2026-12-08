@@ -198,6 +198,495 @@ const pending = (events: GatewayEvent[]) =>
     (e): e is Extract<GatewayEvent, { type: 'request.pending' }> => e.type === 'request.pending',
   );
 
+test('Codex list previews use the last accepted user, cache stable metadata, and refresh changed histories', async (t) => {
+  let answer = ' 最后的\n用户消息 ',
+    reads = 0;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      reads++;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 'turn',
+            item: { id: 'assistant', type: 'agentMessage', text: 'not the preview' },
+          },
+          {
+            turnId: 'turn',
+            item: {
+              id: 'pending',
+              type: 'steeringUserMessage',
+              status: 'pending',
+              input: [{ type: 'text', text: 'not accepted' }],
+            },
+          },
+          {
+            turnId: 'turn',
+            item: {
+              id: 'latest',
+              type: 'steeringUserMessage',
+              status: 'accepted',
+              input: [{ type: 'text', text: answer }],
+            },
+          },
+          {
+            turnId: 'turn',
+            item: {
+              id: 'first',
+              type: 'userMessage',
+              content: [{ type: 'text', text: 'first user' }],
+            },
+          },
+        ],
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  const first = (await f.adapter.listThreads()).data[0];
+  assert.equal(first.preview, '最后的 用户消息');
+  assert.equal(first.title, '测试会话');
+  assert.equal(first.updatedAt, f.state.thread.updatedAt * 1000);
+  assert.equal((await f.adapter.listThreads({ indexed: true })).data[0].preview, first.preview);
+  assert.equal(reads, 1);
+  answer = 'newest confirmed input';
+  f.state.thread.updatedAt++;
+  assert.equal((await f.adapter.listThreads()).data[0].preview, answer);
+  assert.equal(reads, 2);
+  assert.equal(requests(f.socket, 'thread/resume').length, 0);
+  assert.equal(requests(f.socket, 'turn/start').length, 0);
+});
+
+test('Codex health-check lists skip history reads for normal and empty-workspace lists', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/list') return false;
+      socket.reply(message, { data: [baseThread({ cwd: '' })], nextCursor: null });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  for (const indexed of [false, true])
+    for (const cwd of [undefined, '']) {
+      const result = await f.adapter.listThreads({ cwd, indexed, includePreviews: false });
+      assert.equal(result.data.length, 1);
+      assert.equal(result.data[0].preview, '');
+    }
+  assert.equal(requests(f.socket, 'thread/items/list').length, 0);
+  assert.equal(requests(f.socket, 'thread/turns/list').length, 0);
+  assert.equal(requests(f.socket, 'thread/read').length, 0);
+  assert.ok(
+    requests(f.socket, 'thread/list').every((request) => !('includePreviews' in request.params)),
+  );
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'question [图片]');
+  assert.equal(requests(f.socket, 'thread/items/list').length, 1);
+});
+
+test('Codex preview scans descending pages and normalizes async answers and image-only messages', async (t) => {
+  let image = false;
+  const reply =
+    '<send_user_message_question_reply>' +
+    JSON.stringify([
+      {
+        questionItemId: JSON.stringify(['request_user_input_async', 'q', 0]),
+        question: '选择颜色？',
+        answer: '紫色',
+      },
+    ]) +
+    '</send_user_message_question_reply>';
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      socket.reply(
+        message,
+        message.params.cursor
+          ? {
+              data: [
+                {
+                  turnId: 't',
+                  item: {
+                    id: 'user',
+                    type: 'userMessage',
+                    content: image
+                      ? [
+                          { type: 'image', url: 'data:image/png;base64,AAAA' },
+                          { type: 'text', text: '  ' },
+                          { type: 'localImage', path: '/second.png' },
+                        ]
+                      : [{ type: 'text', text: reply }],
+                  },
+                },
+              ],
+              nextCursor: null,
+            }
+          : {
+              data: [
+                {
+                  turnId: 't',
+                  item: {
+                    id: 'tool',
+                    type: 'commandExecution',
+                    command: 'sleep',
+                    status: 'completed',
+                  },
+                },
+              ],
+              nextCursor: 'older',
+            },
+      );
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  assert.equal((await f.adapter.listThreads()).data[0].preview, '选择颜色？ 紫色');
+  assert.equal(requests(f.socket, 'thread/items/list').length, 2);
+  image = true;
+  f.state.thread.updatedAt++;
+  assert.equal((await f.adapter.listThreads()).data[0].preview, '[图片]');
+});
+
+test('Codex slow preview reads do not block lists and later publish a same-time preview event', async (t) => {
+  let held!: Message;
+  const f = fixture(t, {
+    handler(message) {
+      if (message.method !== 'thread/items/list') return false;
+      held = message;
+      return true;
+    },
+    timeout: 1000,
+  });
+  await f.adapter.connect();
+  const started = Date.now();
+  const page = await f.adapter.listThreads();
+  assert.ok(Date.now() - started < 400);
+  assert.equal(page.data[0].preview, '');
+  f.socket.reply(held, {
+    data: [
+      {
+        turnId: 't',
+        item: {
+          id: 'u',
+          type: 'userMessage',
+          content: [{ type: 'text', text: 'confirmed later' }],
+        },
+      },
+    ],
+    nextCursor: null,
+  });
+  await delay(0);
+  const event = f.events.find(
+    (e) => e.type === 'thread.changed' && e.thread.preview === 'confirmed later',
+  );
+  assert.ok(event && event.type === 'thread.changed');
+  assert.equal(event.thread.updatedAt, page.data[0].updatedAt);
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'confirmed later');
+});
+
+test('Codex live previews ignore pending sends, assistants, and old user completion replays', async (t) => {
+  const f = fixture(t);
+  await f.adapter.connect();
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'question [图片]');
+  const emit = (item: Record<string, unknown>) =>
+    f.socket.push({
+      method: 'item/completed',
+      params: { threadId: 'thread-1', turnId: 'turn-1', item },
+    });
+  emit({
+    id: 'steer',
+    type: 'steeringUserMessage',
+    status: 'pending',
+    input: [{ type: 'text', text: 'waiting' }],
+  });
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'question [图片]');
+  emit({
+    id: 'steer',
+    type: 'steeringUserMessage',
+    status: 'accepted',
+    input: [{ type: 'text', text: 'accepted newest' }],
+  });
+  emit({ id: 'assistant', type: 'agentMessage', text: 'assistant newest' });
+  emit({ id: 'user-0', type: 'userMessage', content: [{ type: 'text', text: 'old completion' }] });
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'accepted newest');
+  assert.ok(
+    f.events.some((e) => e.type === 'thread.changed' && e.thread.preview === 'accepted newest'),
+  );
+});
+
+test('Codex a delayed preview cannot replace a newer accepted message or resurrect an archived thread', async (t) => {
+  const held: Message[] = [];
+  const f = fixture(t, {
+    handler(message) {
+      if (message.method !== 'thread/items/list') return false;
+      held.push(message);
+      return true;
+    },
+    timeout: 1000,
+  });
+  await f.adapter.connect();
+  await f.adapter.listThreads();
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'live',
+      item: { id: 'new', type: 'userMessage', content: [{ type: 'text', text: 'new live' }] },
+    },
+  });
+  f.socket.reply(held[0], {
+    data: [
+      {
+        turnId: 'old',
+        item: { id: 'old', type: 'userMessage', content: [{ type: 'text', text: 'late old' }] },
+      },
+    ],
+    nextCursor: null,
+  });
+  await delay(0);
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'new live');
+  f.state.thread.updatedAt++;
+  await f.adapter.listThreads();
+  f.socket.push({ method: 'thread/archived', params: { threadId: 'thread-1' } });
+  const before = f.events.filter((e) => e.type === 'thread.changed').length;
+  f.socket.reply(held.at(-1)!, {
+    data: [
+      {
+        turnId: 't',
+        item: {
+          id: 'archived',
+          type: 'userMessage',
+          content: [{ type: 'text', text: 'must not return' }],
+        },
+      },
+    ],
+    nextCursor: null,
+  });
+  await delay(0);
+  assert.equal(f.events.filter((e) => e.type === 'thread.changed').length, before);
+});
+
+test('Codex live preview protection expires when external continuation compacts its anchor away', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let external = false;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (!external || message.method !== 'thread/items/list') return false;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 'external',
+            item: {
+              id: 'after-compaction',
+              type: 'userMessage',
+              content: [{ type: 'text', text: 'external latest user' }],
+            },
+          },
+        ],
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  await f.adapter.listThreads();
+  const accepted = {
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'live',
+      item: {
+        id: 'compacted-anchor',
+        type: 'userMessage',
+        content: [{ type: 'text', text: 'confirmed live user' }],
+      },
+    },
+  };
+  f.socket.push(accepted);
+  external = true;
+  f.state.thread.updatedAt++;
+  t.mock.timers.tick(29_000);
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'confirmed live user');
+  t.mock.timers.tick(20_000);
+  f.socket.push(accepted);
+  t.mock.timers.tick(11_001);
+  const refreshed = (await f.adapter.listThreads()).data[0];
+  assert.equal(refreshed.preview, 'external latest user');
+  assert.equal(refreshed.updatedAt, f.state.thread.updatedAt * 1000);
+  assert.ok(
+    f.events.some(
+      (event) =>
+        event.type === 'thread.changed' &&
+        event.thread.preview === 'external latest user' &&
+        event.thread.updatedAt === refreshed.updatedAt,
+    ),
+  );
+});
+
+test('Codex expired live previews survive failed and budget-limited reads until history confirms a replacement', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let mode = 'initial';
+  let limitedReads = 0;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (mode === 'initial' || message.method !== 'thread/items/list') return false;
+      if (mode === 'failure') {
+        socket.push({ id: message.id, error: { code: -32000, message: 'history unavailable' } });
+      } else if (mode === 'limited') {
+        limitedReads++;
+        socket.reply(message, {
+          data: [{ turnId: 't', item: { id: `tool-${limitedReads}`, type: 'reasoning' } }],
+          nextCursor: `page-${limitedReads}`,
+        });
+      } else {
+        socket.reply(message, {
+          data: [
+            {
+              turnId: 'new',
+              item: {
+                id: 'new-user',
+                type: 'userMessage',
+                content: [{ type: 'text', text: 'confirmed replacement' }],
+              },
+            },
+          ],
+          nextCursor: 'older-history-is-unnecessary',
+        });
+      }
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  await f.adapter.listThreads();
+  f.socket.push({
+    method: 'item/completed',
+    params: {
+      threadId: 'thread-1',
+      turnId: 'live',
+      item: {
+        id: 'anchor',
+        type: 'userMessage',
+        content: [{ type: 'text', text: 'known live user' }],
+      },
+    },
+  });
+  t.mock.timers.tick(60_001);
+  f.state.thread.updatedAt++;
+  mode = 'failure';
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'known live user');
+  t.mock.timers.tick(30_001);
+  mode = 'limited';
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'known live user');
+  assert.equal(limitedReads, 16);
+  t.mock.timers.tick(30_001);
+  mode = 'confirmed';
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'confirmed replacement');
+  f.state.thread.updatedAt++;
+  mode = 'failure';
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'confirmed replacement');
+});
+
+test('Codex preview hydration caps readers and queued work during rapid page changes', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method === 'thread/list') {
+        socket.reply(message, {
+          data: Array.from({ length: 40 }, (_, i) =>
+            baseThread({ id: `${message.params.cursor}-${i}` }),
+          ),
+          nextCursor: null,
+        });
+        return true;
+      }
+      return message.method === 'thread/items/list';
+    },
+    timeout: 1000,
+  });
+  await f.adapter.connect();
+  await Promise.all(
+    Array.from({ length: 6 }, (_, i) => f.adapter.listThreads({ cursor: String(i) })),
+  );
+  assert.equal(requests(f.socket, 'thread/items/list').length, 2);
+  assert.ok((f.adapter as unknown as { previewQueue: string[] }).previewQueue.length <= 128);
+  assert.ok(
+    (f.adapter as unknown as { previewReads: Map<string, unknown> }).previewReads.size <= 130,
+  );
+  f.adapter.close();
+});
+
+test('Codex preview caches recheck equal-second metadata and never retain results across reconnect', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let text = 'first',
+    reads = 0;
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list') return false;
+      reads++;
+      socket.reply(message, {
+        data: [
+          {
+            turnId: 't',
+            item: { id: text, type: 'userMessage', content: [{ type: 'text', text }] },
+          },
+        ],
+        nextCursor: null,
+      });
+      return true;
+    },
+  });
+  await f.adapter.connect();
+  assert.equal((await f.adapter.listThreads()).data[0].preview, 'first');
+  text = 'updated without metadata resolution';
+  t.mock.timers.tick(60_001);
+  assert.equal((await f.adapter.listThreads()).data[0].preview, text);
+  assert.equal(reads, 2);
+  text = 'after reconnect';
+  f.socket.terminate();
+  await f.adapter.connect();
+  assert.equal((await f.adapter.listThreads()).data[0].preview, text);
+  assert.equal(reads, 3);
+});
+
+test('Codex list previews never trigger unbounded full history on unsupported old backends', async (t) => {
+  const f = fixture(t, {
+    handler(message, socket) {
+      if (message.method !== 'thread/items/list' && message.method !== 'thread/turns/list')
+        return false;
+      socket.push({
+        id: message.id,
+        error: {
+          code: -32601,
+          message:
+            message.method === 'thread/items/list'
+              ? 'thread/items/list is not supported yet'
+              : 'list_turns is not supported yet',
+        },
+      });
+      return true;
+    },
+  });
+  f.state.thread.turns = [
+    {
+      id: 't',
+      itemsView: 'full',
+      items: [
+        { id: 'first', type: 'userMessage', content: [{ type: 'text', text: 'first' }] },
+        {
+          id: 'last',
+          type: 'steeringUserMessage',
+          status: 'accepted',
+          input: [{ type: 'text', text: 'last' }],
+        },
+        { id: 'assistant', type: 'agentMessage', text: 'final assistant' },
+      ],
+    },
+  ];
+  await f.adapter.connect();
+  assert.equal((await f.adapter.listThreads()).data[0].preview, '');
+  assert.equal(requests(f.socket, 'thread/read').length, 0);
+  assert.equal(requests(f.socket, 'thread/turns/list').at(-1)?.params.limit, 1);
+  assert.equal(requests(f.socket, 'thread/resume').length, 0);
+});
+
 test('reasoning keeps streamed summaries when completion and persisted history omit text', async (t) => {
   const f = fixture(t, {
     handler(message, socket) {
@@ -581,7 +1070,11 @@ test('rename rejects invalid names before contacting the backend and does not ch
   assert.equal(requests(f.socket, 'thread/read').length, 0);
   await assert.rejects(f.adapter.renameThread('thread-1', 'new'), { code: 'RENAME_UNAVAILABLE' });
   assert.equal((await f.adapter.listThreads()).data[0].title, '测试会话');
-  assert.equal(f.events.filter((event) => event.type === 'thread.changed').length, 0);
+  assert.equal(
+    f.events.filter((event) => event.type === 'thread.changed' && event.thread.title !== '测试会话')
+      .length,
+    0,
+  );
 });
 
 test('revocation during rename metadata lookup prevents the name write', async (t) => {
@@ -655,7 +1148,11 @@ test('rename timeout is an uncertain mutation and never retries or optimisticall
   await assert.rejects(f.adapter.renameThread('thread-1', 'new'), { code: 'OUTCOME_UNKNOWN' });
   assert.equal(requests(f.socket, 'thread/name/set').length, 1);
   assert.equal((await f.adapter.listThreads()).data[0].title, '测试会话');
-  assert.equal(f.events.filter((event) => event.type === 'thread.changed').length, 0);
+  assert.equal(
+    f.events.filter((event) => event.type === 'thread.changed' && event.thread.title !== '测试会话')
+      .length,
+    0,
+  );
   holdRename = false;
   assert.equal(
     (await f.adapter.renameThread('thread-1', 'after checking')).thread.title,

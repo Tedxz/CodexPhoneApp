@@ -4,6 +4,7 @@ import WebSocket from 'ws';
 import { normalizeRateLimits } from './rate-limits.js';
 import { guardianActionDetail, guardianDeniedEvent } from './guardian.js';
 import { isMcpConfirmation, mcpConfirmationDetail } from './mcp-elicitation.js';
+import { userMessagePreview } from './thread-preview.js';
 import {
   allowedPermissionProfiles,
   normalizePermissions,
@@ -111,6 +112,26 @@ interface PermissionChange {
   confirmed: boolean;
   confirm?: (metadata: ThreadMetadata) => void;
 }
+interface UserPreview {
+  text: string;
+  stamp: string;
+  revision: number;
+  itemId?: string;
+  turnId?: string;
+  createdAt?: number;
+  live?: boolean;
+  liveAt?: number;
+  retryAt?: number;
+  at?: number;
+}
+interface PreviewRead {
+  thread: ThreadSummary;
+  stamp: string;
+  generation: string;
+  revision: number;
+  promise: Promise<void>;
+  done(): void;
+}
 const record = (v: unknown): ObjectValue =>
   v && typeof v === 'object' && !Array.isArray(v) ? (v as ObjectValue) : {};
 const array = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
@@ -134,7 +155,7 @@ const itemTimestamp = (value: unknown): number | undefined =>
   value <= 8_640_000_000_000_000
     ? value
     : undefined;
-const isAcceptedUserItem = (raw: ObjectValue): boolean =>
+const isAcceptedUserItem = (raw: { type?: unknown; status?: unknown }): boolean =>
   raw.type === 'userMessage' || (raw.type === 'steeringUserMessage' && raw.status === 'accepted');
 
 const asyncQuestions = (raw: ObjectValue): InputQuestion[] | undefined => {
@@ -261,6 +282,12 @@ export class CodexAdapter extends EventEmitter {
   /** Catalog removals need protection only while a paginated scan is in flight. */
   private threadScanRemovals = new Set<Set<string>>();
   private itemsListSupported: boolean | undefined;
+  private userPreviews = new Map<string, UserPreview>();
+  private seenPreviewUsers = new Map<string, true>();
+  private previewReads = new Map<string, PreviewRead>();
+  private previewQueue: string[] = [];
+  private previewReaders = 0;
+  private previewRevision = 0;
   private _connection: ConnectionState = {
     connected: false,
     sharedBackend: true,
@@ -304,6 +331,7 @@ export class CodexAdapter extends EventEmitter {
           ? { ...event.item, text: previous.text }
           : event.item;
       event = { ...event, item: this.finishItem(event.threadId, item) };
+      this.observeUserPreview(event.threadId, event.item, previous);
       this.itemRevisions.set(key, ++this.revision);
       this.items.set(key, { ...event.item });
       this.liveItems.set(key, { item: { ...event.item }, revision: this.revision });
@@ -469,6 +497,11 @@ export class CodexAdapter extends EventEmitter {
     this.items.clear();
     this.itemContexts.clear();
     this.contextReads.clear();
+    this.userPreviews.clear();
+    this.seenPreviewUsers.clear();
+    for (const read of this.previewReads.values()) read.done();
+    this.previewReads.clear();
+    this.previewQueue = [];
     this.itemRevisions.clear();
     this.threadRevisions.clear();
     this.threadNameRevisions.clear();
@@ -632,7 +665,7 @@ export class CodexAdapter extends EventEmitter {
     const summary: ThreadSummary = {
       id,
       title: str(thread.name) || str(thread.preview).slice(0, 100) || '新会话',
-      preview: str(thread.preview),
+      preview: '',
       cwd: str(thread.cwd),
       updatedAt: Number(thread.updatedAt ?? 0) * 1000,
       ...(lastActivityAt !== undefined ? { lastActivityAt } : {}),
@@ -651,6 +684,9 @@ export class CodexAdapter extends EventEmitter {
         ? { activeTurnId: live?.turnId ?? (active ? str(active.id) : before!.activeTurnId) }
         : {}),
     };
+    const preview = this.userPreviews.get(id);
+    if (preview && (preview.live || preview.stamp === this.previewStamp(summary)))
+      summary.preview = preview.text;
     // A late index preview must not replace metadata repaired by a complete read.
     if (!cache) return summary;
     this.threads.set(id, summary);
@@ -727,18 +763,263 @@ export class CodexAdapter extends EventEmitter {
       }),
     );
   }
+  private previewStamp(thread: ThreadSummary): string {
+    return JSON.stringify([thread.updatedAt, thread.lastActivityAt ?? null]);
+  }
+  private cachePreview(threadId: string, value: UserPreview): void {
+    if (value.itemId) {
+      const key = JSON.stringify([threadId, value.itemId]);
+      this.seenPreviewUsers.delete(key);
+      this.seenPreviewUsers.set(key, true);
+      if (this.seenPreviewUsers.size > 8192)
+        this.seenPreviewUsers.delete(this.seenPreviewUsers.keys().next().value!);
+    }
+    this.userPreviews.delete(threadId);
+    this.userPreviews.set(threadId, { ...value, at: Date.now() });
+    if (this.userPreviews.size > 4096)
+      this.userPreviews.delete(this.userPreviews.keys().next().value!);
+  }
+  private forgetPreview(threadId: string): void {
+    this.userPreviews.delete(threadId);
+    const read = this.previewReads.get(threadId);
+    this.previewReads.delete(threadId);
+    read?.done();
+    this.previewQueue = this.previewQueue.filter((id) => id !== threadId);
+  }
+  private previewText(item: ConversationItem): string {
+    const text = item.text || (item.images?.length ? '[图片]' : '');
+    return userMessagePreview(/^(?:\s*\[图片\])+\s*$/.test(text) ? '[图片]' : text);
+  }
+  private previewIsProtected(preview: UserPreview | undefined): boolean {
+    return preview?.live === true && Date.now() - (preview.liveAt ?? 0) < 60_000;
+  }
+  private observeUserPreview(
+    threadId: string,
+    item: ConversationItem,
+    previous?: ConversationItem,
+  ): void {
+    if (!isAcceptedUserItem(item)) return;
+    const before = this.userPreviews.get(threadId);
+    // Completion replays must not promote an older, already accepted user item
+    // above a more recent steering message in the same turn.
+    if (
+      before &&
+      before.itemId !== item.id &&
+      ((previous && isAcceptedUserItem(previous)) ||
+        this.seenPreviewUsers.has(JSON.stringify([threadId, item.id])))
+    )
+      return;
+    if (
+      before?.createdAt !== undefined &&
+      item.createdAt !== undefined &&
+      item.createdAt < before.createdAt
+    )
+      return;
+    const thread = this.threads.get(threadId);
+    const text = this.previewText(item);
+    this.cachePreview(threadId, {
+      text,
+      itemId: item.id,
+      turnId: item.turnId,
+      ...(item.createdAt !== undefined ? { createdAt: item.createdAt } : {}),
+      stamp: thread ? this.previewStamp(thread) : '',
+      revision: ++this.previewRevision,
+      live: true,
+      // Completion replays and retry reads must not renew the protection. An
+      // external continuation can compact the anchor out of persisted history.
+      liveAt: before?.itemId === item.id ? (before.liveAt ?? Date.now()) : Date.now(),
+    });
+    if (thread && thread.preview !== text) {
+      thread.preview = text;
+      this.event({ type: 'thread.changed', thread: { ...thread } });
+    }
+  }
+  private async hydratePreviews(threads: ThreadSummary[]): Promise<void> {
+    const pending = threads.slice(0, 40).map((thread) => this.queuePreview(thread));
+    // Fast local history reads can fill the first response. Slow remote history
+    // never delays navigation; its confirmed result is sent as thread.changed.
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.all(pending),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, 100);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    for (const thread of threads) {
+      const cached = this.userPreviews.get(thread.id);
+      if (cached && (cached.live || cached.stamp === this.previewStamp(thread)))
+        thread.preview = cached.text;
+    }
+  }
+  private queuePreview(thread: ThreadSummary): Promise<void> {
+    const stamp = this.previewStamp(thread),
+      cached = this.userPreviews.get(thread.id);
+    if (
+      cached &&
+      cached.stamp === stamp &&
+      (cached.retryAt !== undefined
+        ? cached.retryAt > Date.now()
+        : Date.now() - ((cached.live ? cached.liveAt : cached.at) ?? 0) < 60_000)
+    )
+      return Promise.resolve();
+    const existing = this.previewReads.get(thread.id);
+    if (existing?.stamp === stamp && existing.generation === this.generation)
+      return existing.promise;
+    if (existing) existing.done();
+    let done!: () => void;
+    const promise = new Promise<void>((resolve) => {
+      done = resolve;
+    });
+    const read: PreviewRead = {
+      thread: { ...thread },
+      stamp,
+      generation: this.generation,
+      revision: this.previewRevision,
+      promise,
+      done,
+    };
+    this.previewReads.set(thread.id, read);
+    this.previewQueue = this.previewQueue.filter((id) => id !== thread.id);
+    this.previewQueue.push(thread.id);
+    // Rapid scrolling cannot enqueue an unbounded copy of the account history.
+    while (this.previewQueue.length > 128) {
+      const id = this.previewQueue.shift()!;
+      const discarded = this.previewReads.get(id);
+      if (discarded) {
+        this.previewReads.delete(id);
+        discarded.done();
+      }
+    }
+    this.drainPreviews();
+    return promise;
+  }
+  private drainPreviews(): void {
+    while (this.previewReaders < 2 && this.previewQueue.length && this._connection.connected) {
+      const id = this.previewQueue.shift()!,
+        read = this.previewReads.get(id);
+      if (!read) continue;
+      this.previewReaders++;
+      void this.readPreview(id, read).finally(() => {
+        this.previewReaders--;
+        if (this.previewReads.get(id) === read) this.previewReads.delete(id);
+        read.done();
+        this.drainPreviews();
+      });
+    }
+  }
+  private async readPreview(threadId: string, read: PreviewRead): Promise<void> {
+    const deadline = Date.now() + 3000,
+      seen = new Set<string>(),
+      cursors = new Set<string>();
+    let cursor: string | undefined,
+      bytes = 0;
+    let candidate: ConversationItem | undefined;
+    let complete = false;
+    try {
+      for (let count = 0; count < 16 && Date.now() < deadline; count++) {
+        let page: ObjectValue;
+        try {
+          page = await this.historyPage(threadId, cursor, deadline, 1);
+        } catch (error) {
+          // A list preview must never fall back to an unbounded full-thread
+          // read. User-initiated snapshots can still reuse their full fallback.
+          if (!cursor && this.isUnmaterialized(threadId, error)) {
+            complete = true;
+            page = { data: [], nextCursor: null };
+          } else throw error;
+        }
+        if (read.generation !== this.generation || this.previewReads.get(threadId) !== read) return;
+        bytes += Buffer.byteLength(JSON.stringify(page));
+        if (bytes > 8 * 1024 * 1024) break;
+        for (const value of array(page.data)) {
+          const entry = record(value),
+            raw = record(entry.item),
+            id = str(raw.id);
+          if (!id || seen.has(id)) continue;
+          seen.add(id);
+          if (!candidate && isAcceptedUserItem(raw)) candidate = this.historyItem(entry);
+        }
+        const current = this.userPreviews.get(threadId);
+        // An index can lag a just-accepted message. A different candidate is
+        // newer only if this descending history also contains that live anchor.
+        if (
+          candidate &&
+          (!this.previewIsProtected(current) ||
+            current?.itemId === candidate.id ||
+            seen.has(current?.itemId ?? ''))
+        ) {
+          complete = true;
+          break;
+        }
+        if (page.nextCursor == null) {
+          complete = true;
+          break;
+        }
+        if (typeof page.nextCursor !== 'string' || cursors.has(page.nextCursor)) break;
+        cursors.add(page.nextCursor);
+        cursor = page.nextCursor;
+      }
+    } catch {
+      /* Optional previews never turn a readable directory into a failed list. */
+    }
+    if (read.generation !== this.generation || this.previewReads.get(threadId) !== read) return;
+    const before = this.userPreviews.get(threadId);
+    if ((before?.revision ?? 0) > read.revision) return;
+    if (
+      before &&
+      (!complete ||
+        (this.previewIsProtected(before) &&
+          (!candidate || (candidate.id !== before.itemId && !seen.has(before.itemId ?? '')))))
+    ) {
+      this.cachePreview(threadId, { ...before, stamp: read.stamp, retryAt: Date.now() + 30_000 });
+      const thread = this.threads.get(threadId) ?? read.thread;
+      if (thread.preview !== before.text) {
+        thread.preview = before.text;
+        this.event({ type: 'thread.changed', thread: { ...thread } });
+      }
+      return;
+    }
+    const text = complete ? (candidate ? this.previewText(candidate) : '') : '';
+    this.cachePreview(threadId, {
+      text,
+      stamp: read.stamp,
+      revision: ++this.previewRevision,
+      ...(candidate && complete
+        ? { itemId: candidate.id, turnId: candidate.turnId, createdAt: candidate.createdAt }
+        : {}),
+      ...(!complete ? { retryAt: Date.now() + 30_000 } : {}),
+    });
+    const thread = this.threads.get(threadId) ?? read.thread;
+    if (thread.preview !== text) {
+      thread.preview = text;
+      this.event({ type: 'thread.changed', thread: { ...thread } });
+    }
+  }
   async listThreads(
-    options: { cursor?: string; search?: string; cwd?: string; indexed?: boolean } = {},
+    options: {
+      cursor?: string;
+      search?: string;
+      cwd?: string;
+      indexed?: boolean;
+      /** Internal health checks must not read conversation bodies. */
+      includePreviews?: boolean;
+    } = {},
   ): Promise<{ data: ThreadSummary[]; nextCursor: string | null }> {
     if (options.cwd === '') return this.listEmptyCwdThreads(options);
     if (options.cursor?.startsWith(emptyCwdCursorPrefix))
       throw new CodexError('INVALID_CURSOR', '工作路径已改变，请重新加载会话列表');
     const revision = this.revision;
     const r = await this.threadPage(options);
+    const data = array(r.data)
+      .map((t) => this.remember(t, revision, options.indexed !== true))
+      .filter((t) => options.cwd === undefined || t.cwd === options.cwd);
+    if (options.includePreviews !== false) await this.hydratePreviews(data);
     return {
-      data: array(r.data)
-        .map((t) => this.remember(t, revision, options.indexed !== true))
-        .filter((t) => options.cwd === undefined || t.cwd === options.cwd),
+      data,
       nextCursor: typeof r.nextCursor === 'string' ? r.nextCursor : null,
     };
   }
@@ -746,6 +1027,7 @@ export class CodexAdapter extends EventEmitter {
     cursor?: string;
     search?: string;
     indexed?: boolean;
+    includePreviews?: boolean;
   }): Promise<{
     data: ThreadSummary[];
     nextCursor: string | null;
@@ -788,6 +1070,7 @@ export class CodexAdapter extends EventEmitter {
       .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
     const data = threads.slice(0, 40),
       last = data.at(-1);
+    if (options.includePreviews !== false) await this.hydratePreviews(data);
     return {
       data,
       nextCursor:
@@ -896,6 +1179,7 @@ export class CodexAdapter extends EventEmitter {
     } finally {
       // Discard stale reads or status notifications that arrived after removal.
       for (const id of removals) {
+        this.forgetPreview(id);
         this.threads.delete(id);
         this.threadRevisions.delete(id);
         this.threadNameRevisions.delete(id);
@@ -938,6 +1222,7 @@ export class CodexAdapter extends EventEmitter {
     cursor: string | undefined,
   ): Promise<ThreadSnapshot> {
     const revision = this.revision,
+      previewRevision = this.previewRevision,
       generation = this.generation;
     let readResult: PromiseSettledResult<unknown>,
       pageResult: PromiseSettledResult<unknown>,
@@ -1091,6 +1376,33 @@ export class CodexAdapter extends EventEmitter {
           items.push({ ...item });
           ids.add(item.id);
         }
+    }
+    if (!cursor) {
+      const candidate =
+        [...items].reverse().find((item) => isAcceptedUserItem(item)) ?? contextUser;
+      const before = this.userPreviews.get(threadId);
+      if (
+        (candidate !== undefined || page.nextCursor == null) &&
+        (before?.revision ?? 0) <= previewRevision &&
+        (!this.previewIsProtected(before) ||
+          candidate?.id === before?.itemId ||
+          items.some((item) => item.id === before?.itemId))
+      ) {
+        const text = candidate ? this.previewText(candidate) : '';
+        this.cachePreview(threadId, {
+          text,
+          stamp: this.previewStamp(thread),
+          revision: ++this.previewRevision,
+          ...(candidate
+            ? { itemId: candidate.id, turnId: candidate.turnId, createdAt: candidate.createdAt }
+            : {}),
+          ...(!candidate && page.nextCursor != null ? { retryAt: Date.now() + 30_000 } : {}),
+        });
+        if (thread.preview !== text) {
+          thread.preview = text;
+          this.event({ type: 'thread.changed', thread: { ...thread } });
+        }
+      }
     }
     const readOnly = this.readOnly.has(threadId);
     const pendingRequests = readOnly
@@ -1434,7 +1746,12 @@ export class CodexAdapter extends EventEmitter {
           : null,
     };
   }
-  private historyPage(threadId: string, cursor?: string, deadline?: number): Promise<ObjectValue> {
+  private historyPage(
+    threadId: string,
+    cursor?: string,
+    deadline?: number,
+    turnLimit = 10,
+  ): Promise<ObjectValue> {
     const limit = deadline === undefined ? 60 : 100;
     const until = Math.min(deadline ?? Infinity, Date.now() + this.timeout);
     if (until <= Date.now())
@@ -1446,6 +1763,7 @@ export class CodexAdapter extends EventEmitter {
       threadId,
       cursor ?? null,
       limit,
+      turnLimit,
       this.itemsListSupported === false ? 'turns' : 'items',
     ]);
     let read = this.pendingHistory.get(key);
@@ -1455,7 +1773,13 @@ export class CodexAdapter extends EventEmitter {
         controller,
         consumers: 0,
         settled: false,
-        promise: this.readHistoryPage(threadId, cursor, limit, controller.signal).finally(() => {
+        promise: this.readHistoryPage(
+          threadId,
+          cursor,
+          limit,
+          controller.signal,
+          turnLimit,
+        ).finally(() => {
           created.settled = true;
           if (this.pendingHistory.get(key) === created) this.pendingHistory.delete(key);
         }),
@@ -1495,6 +1819,7 @@ export class CodexAdapter extends EventEmitter {
     cursor: string | undefined,
     limit: number,
     signal: AbortSignal,
+    turnLimit: number,
   ): Promise<ObjectValue> {
     const prefix = 'phone-turns-v1:';
     const turnCursor = cursor?.startsWith(prefix);
@@ -1544,7 +1869,7 @@ export class CodexAdapter extends EventEmitter {
         'thread/turns/list',
         {
           threadId,
-          limit: 10,
+          limit: turnLimit,
           sortDirection: 'desc',
           itemsView: 'full',
           ...(nativeCursor ? { cursor: nativeCursor } : {}),
@@ -2770,6 +3095,7 @@ export class CodexAdapter extends EventEmitter {
       case 'thread/closed':
       case 'thread/deleted':
       case 'thread/archived':
+        this.forgetPreview(threadId);
         if (method !== 'thread/closed') {
           for (const removals of this.threadScanRemovals) removals.add(threadId);
           this.threads.delete(threadId);

@@ -118,6 +118,44 @@ test('delayed list and workspace-page reads cannot undo a rename, while subseque
   assert.equal(names.values().length, 0);
 });
 
+test('live last-user previews update cached workspace rows and survive late lists at the same activity time', () => {
+  const names = new ThreadNameTracker();
+  const old = { ...thread('a'), preview: '', isSubagent: true };
+  const started = names.revision;
+  names.record({ ...old, preview: 'latest user request' });
+  const cached = applyThreadNames([old], names.values())[0];
+  assert.equal(cached.preview, 'latest user request');
+  assert.equal(cached.updatedAt, old.updatedAt);
+  assert.equal(cached.lastActivityAt, old.lastActivityAt);
+  assert.equal(cached.isSubagent, true);
+  const incoming = names.reconcile([old], started)[0];
+  assert.equal(incoming.preview, 'latest user request');
+  assert.equal(incoming.updatedAt, old.updatedAt);
+  assert.equal(names.reconcile([old], names.revision)[0].preview, 'latest user request');
+  // A genuinely newer activity may have no preview yet; do not invent one from an old turn.
+  const newer = { ...old, updatedAt: old.updatedAt + 1 };
+  assert.equal(names.reconcile([newer], names.revision)[0].preview, '');
+  assert.equal(applyThreadNames([newer], names.values())[0].preview, '');
+});
+
+test('rename-only updates do not renew preview authority and explicit empty live previews can clear it', () => {
+  const names = new ThreadNameTracker();
+  const old = thread('a');
+  names.record({ ...old, preview: 'previous user request' });
+  const started = names.revision;
+  names.record({ id: 'a', title: 'renamed' });
+  const fresh = names.reconcile([{ ...old, preview: 'new server preview' }], started)[0];
+  assert.equal(fresh.title, 'renamed');
+  assert.equal(fresh.preview, 'new server preview');
+  const late = names.revision;
+  names.record({ ...fresh, preview: '' });
+  assert.equal(names.reconcile([fresh], late)[0].preview, '');
+  assert.equal(applyThreadNames([fresh], names.values())[0].preview, '');
+  names.clear();
+  assert.equal(applyThreadNames([old], names.values())[0], old);
+  assert.equal(names.reconcile([{ ...old, preview: '' }], names.revision)[0].preview, '');
+});
+
 test('header exposes a named pencil button, escapes titles, and keeps the editor closed until requested', () => {
   const html = renderToStaticMarkup(
     createElement(ThreadNameEditor, {

@@ -6,44 +6,82 @@ export interface ThreadNameChange {
   state: 'sending' | 'unknown';
 }
 
-export type ThreadName = Pick<ThreadSummary, 'id' | 'title'>;
+export type ThreadName = Pick<ThreadSummary, 'id' | 'title'> &
+  Partial<Pick<ThreadSummary, 'preview'>>;
 
 /** Live titles also cover cached workspace pages; later reads can replace them. */
 export class ThreadNameTracker {
   private entries = new Map<string, ThreadName & { revision: number }>();
+  private previews = new Map<string, { value: string; updatedAt: number; revision: number }>();
   revision = 0;
 
-  record(thread: ThreadName): void {
+  private recordName(thread: ThreadName): void {
     this.entries.delete(thread.id);
     this.entries.set(thread.id, { id: thread.id, title: thread.title, revision: ++this.revision });
-    while (this.entries.size > 500) this.entries.delete(this.entries.keys().next().value!);
+    while (this.entries.size > 500) {
+      const id = this.entries.keys().next().value!;
+      this.entries.delete(id);
+      this.previews.delete(id);
+    }
+  }
+
+  /** An explicit live empty preview is authoritative; a rename-only reply is not. */
+  record(thread: ThreadName & Partial<Pick<ThreadSummary, 'updatedAt'>>): void {
+    this.recordName(thread);
+    if (thread.preview !== undefined)
+      this.previews.set(thread.id, {
+        value: thread.preview,
+        updatedAt: thread.updatedAt ?? this.previews.get(thread.id)?.updatedAt ?? 0,
+        revision: this.revision,
+      });
   }
 
   reconcile(threads: ThreadSummary[], started: number): ThreadSummary[] {
     return threads.map((thread) => {
       const latest = this.entries.get(thread.id);
-      if (latest && latest.revision > started) return { ...thread, title: latest.title };
-      this.record(thread);
-      return thread;
+      let next = thread;
+      if (latest && latest.revision > started) next = { ...thread, title: latest.title };
+      else this.recordName(thread);
+      const preview = this.previews.get(thread.id);
+      if (
+        preview &&
+        (preview.revision > started || (!thread.preview && thread.updatedAt <= preview.updatedAt))
+      )
+        return { ...next, preview: preview.value };
+      this.previews.set(thread.id, {
+        value: thread.preview,
+        updatedAt: thread.updatedAt,
+        revision: ++this.revision,
+      });
+      return next;
     });
   }
 
   values(): ThreadName[] {
-    return [...this.entries.values()].map(({ id, title }) => ({ id, title }));
+    return [...this.entries.values()].map(({ id, title }) => ({
+      id,
+      title,
+      ...(this.previews.has(id) ? { preview: this.previews.get(id)!.value } : {}),
+    }));
   }
 
   clear(): void {
     this.entries.clear();
+    this.previews.clear();
     this.revision++;
   }
 }
 
-/** Expanded workspace pages retain their pagination while live names are refreshed. */
+/** Expanded workspace pages retain their pagination while live summaries are refreshed. */
 export function applyThreadNames(threads: ThreadSummary[], latest: ThreadName[]): ThreadSummary[] {
-  const names = new Map(latest.map((thread) => [thread.id, thread.title]));
+  const names = new Map(latest.map((thread) => [thread.id, thread]));
   return threads.map((thread) => {
-    const title = names.get(thread.id);
-    return title === undefined || title === thread.title ? thread : { ...thread, title };
+    const summary = names.get(thread.id);
+    if (!summary) return thread;
+    const preview = summary.preview ?? thread.preview;
+    return summary.title === thread.title && preview === thread.preview
+      ? thread
+      : { ...thread, title: summary.title, preview };
   });
 }
 

@@ -19,6 +19,7 @@ import { CodexAdapter, CodexError } from './codex.js';
 import type { BackendAdapter } from './backend.js';
 import { AgyAdapter, type AgyAdapterOptions } from './agy.js';
 import { loadAgyRateLimits } from './agy-quota.js';
+import { loadAgyPreviews } from './agy-previews.js';
 import { UploadStore } from './uploads.js';
 import {
   SftpTransfer,
@@ -49,6 +50,8 @@ export interface TargetManagerOptions {
   catalogSpawner?: CommandSpawner;
   /** Test-only read-only account quota injection. */
   quotaSpawner?: CommandSpawner;
+  /** Test-only read-only conversation preview injection. */
+  previewSpawner?: CommandSpawner;
   tunnelFactory?: (target: SshCodexTargetConfig) => SshTunnel;
   transferFactory?: (target: SshTargetConfig) => SftpTransfer;
   /** Test-only deadline injection; no HTTP/config control. */
@@ -154,7 +157,7 @@ class RemoteTarget implements TargetRuntime {
   };
   private async checkBackend(generation: number): Promise<void> {
     try {
-      await this.codex.listThreads();
+      await this.codex.listThreads({ includePreviews: false });
       if (this.stopped || generation !== this.backendGeneration) return;
       this.backendReady = true;
       this.backendFailed = false;
@@ -317,6 +320,8 @@ export function agyLaunchOptions(
     probeAgyDirectory(config, path),
   loadModels: () => Promise<ModelOption[]> = () => loadAgyModels(config),
   loadRateLimits: () => Promise<RateLimitsSnapshot> = () => loadAgyRateLimits(config),
+  loadPreviews: (threadIds: string[]) => Promise<Record<string, string>> = (threadIds) =>
+    loadAgyPreviews(config, threadIds),
 ): AgyAdapterOptions {
   return {
     command: 'ssh',
@@ -325,6 +330,7 @@ export function agyLaunchOptions(
     workspaceDirectory,
     loadModels,
     loadRateLimits,
+    loadPreviews,
   };
 }
 
@@ -513,6 +519,11 @@ class AgyRemoteTarget implements TargetRuntime {
           spawn: options.quotaSpawner,
           signal: this.directoryAbort.signal,
         }),
+      (threadIds) =>
+        loadAgyPreviews(config, threadIds, {
+          spawn: options.previewSpawner,
+          signal: this.directoryAbort.signal,
+        }),
     );
     this.codex = options.agyFactory?.(adapterOptions) ?? new AgyAdapter(adapterOptions);
     this.codex.on('event', this.onEvent);
@@ -571,7 +582,7 @@ class AgyRemoteTarget implements TargetRuntime {
 
   private async checkBackend(generation: number): Promise<void> {
     try {
-      await this.codex.listThreads();
+      await this.codex.listThreads({ includePreviews: false });
       if (this.stopped || this.generation !== generation) return;
       this.backendReady = true;
       this.backendFailed = false;
