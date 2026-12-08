@@ -4,6 +4,7 @@ import { readFile, stat } from 'node:fs/promises';
 import type { BackendAdapter } from './backend.js';
 import { StdioAcpTransport, type AcpTransport } from './acp.js';
 import { CodexError } from './codex.js';
+import { associateAgyQuota } from './agy-quota.js';
 import type {
   Capabilities,
   ConnectionState,
@@ -101,6 +102,9 @@ export interface AgyAdapterOptions {
   cwd?: string;
   workspaceDirectory?: (path: string) => Promise<boolean>;
   loadModels?: () => Promise<ModelOption[]>;
+  loadRateLimits?: () => Promise<RateLimitsSnapshot>;
+  /** HTTP callers must finish before the existing phone's five-second deadline. */
+  rateLimitWaitMs?: number;
   transportFactory?: () => AcpTransport;
   requestTimeoutMs?: number;
   reconnectDelayMs?: number;
@@ -122,6 +126,12 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private agentCapabilities: Obj = {};
   private modelCache?: { at: number; value: ModelOption[] };
   private modelRead?: Promise<ModelOption[]>;
+  private rateLimitCache?: {
+    at: number;
+    data: RateLimitsSnapshot;
+    models: ModelOption[];
+  };
+  private rateLimitRead?: Promise<RateLimitsSnapshot>;
   private _connection: ConnectionState = {
     connected: false,
     message: 'agy ACP 尚未连接',
@@ -192,6 +202,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         message: 'Antigravity ACP 已连接',
       };
       this.event({ type: 'connection', connection: this.connection });
+      // Warm the independent read-only CLI query without delaying ACP readiness.
+      if (this.options.loadRateLimits) void this.rateLimits().catch(() => {});
     } catch (error) {
       if (generation === this.generation) this.disconnected(error);
       throw error;
@@ -225,6 +237,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     this.loads.clear();
     this.modelCache = undefined;
     this.modelRead = undefined;
+    this.rateLimitCache = undefined;
+    this.rateLimitRead = undefined;
     for (const session of this.sessions.values()) {
       session.loaded = false;
       session.writable = false;
@@ -576,11 +590,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     };
   }
   async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
-    return this.view(await this.load(threadId, !cursor), cursor);
+    const session = await this.load(threadId, !cursor);
+    // Existing clients refresh the usage sheet through a conversation reload.
+    if (!cursor && this.options.loadRateLimits) void this.rateLimits().catch(() => {});
+    return this.view(session, cursor);
   }
   async subscribe(threadId: string, _retryWrite = false): Promise<ThreadSnapshot> {
     const session = await this.load(threadId, true);
     session.writable = true;
+    if (this.options.loadRateLimits) void this.rateLimits().catch(() => {});
     return this.view(session);
   }
   async createThread(
@@ -700,7 +718,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         throw new CodexError('OUTCOME_UNKNOWN', 'agy 连接已变化，请核对会话设置后重试');
     }
   }
-  async models(): Promise<ModelOption[]> {
+  private sessionModels(): ModelOption[] {
     const result = new Map<string, ModelOption>();
     for (const session of this.sessions.values()) {
       if (!session.loaded) continue;
@@ -729,7 +747,11 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         });
       }
     }
-    if (result.size) return [...result.values()];
+    return [...result.values()];
+  }
+  async models(): Promise<ModelOption[]> {
+    const result = this.sessionModels();
+    if (result.length) return result;
     if (!this.options.loadModels) return [];
     if (this.modelCache && Date.now() - this.modelCache.at < 60_000)
       return structuredClone(this.modelCache.value);
@@ -750,11 +772,80 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     return pending;
   }
   async rateLimits(): Promise<RateLimitsSnapshot> {
-    return {
+    const unavailable = (message: string): RateLimitsSnapshot => ({
       status: 'unavailable',
       buckets: [],
-      message: 'Antigravity ACP 暂未提供账户周额度与重置次数',
-    };
+      message,
+    });
+    if (!this._connection.connected) return unavailable('连接已断开，Antigravity 周额度待刷新');
+    if (!this.options.loadRateLimits) return unavailable('当前 Antigravity 目标未配置周额度查询');
+    // Do not let an older CLI interpret an unknown subcommand as a prompt.
+    const version = /^v?(\d+)\.(\d+)\.(\d+)(?:$|[-+])/.exec(this._connection.serverVersion ?? '');
+    if (
+      !version ||
+      !(
+        Number(version[1]) > 1 ||
+        (Number(version[1]) === 1 &&
+          (Number(version[2]) > 5 || (Number(version[2]) === 5 && Number(version[3]) >= 22)))
+      )
+    )
+      return unavailable('周额度查询需要 agy v1.5.22 或更新版本，当前版本尚未确认支持');
+    const cached = this.rateLimitCache;
+    if (
+      cached &&
+      Date.now() - cached.at < 30_000 &&
+      !cached.data.buckets.some(
+        (b) => b.weekly?.resetsAt !== undefined && b.weekly.resetsAt <= Date.now(),
+      )
+    ) {
+      const snapshot = associateAgyQuota(cached.data, [...cached.models, ...this.sessionModels()]);
+      this.event({ type: 'rateLimits.updated', rateLimits: structuredClone(snapshot) });
+      return snapshot;
+    }
+    if (!this.rateLimitRead) {
+      const generation = this.generation;
+      const pending = (async (): Promise<RateLimitsSnapshot> => {
+        let data: RateLimitsSnapshot;
+        let models: ModelOption[] = [];
+        try {
+          [data, models] = await Promise.all([
+            this.options.loadRateLimits!(),
+            this.models().catch(() => []),
+          ]);
+        } catch {
+          data = unavailable(
+            '暂时无法读取 Antigravity 周额度，请确认远端 agy 版本和登录状态后刷新',
+          );
+        }
+        if (generation !== this.generation || !this._connection.connected)
+          return unavailable('连接已变化，Antigravity 周额度待刷新');
+        this.rateLimitCache = { at: Date.now(), data: structuredClone(data), models };
+        const snapshot = associateAgyQuota(data, [...models, ...this.sessionModels()]);
+        this.event({ type: 'rateLimits.updated', rateLimits: structuredClone(snapshot) });
+        return snapshot;
+      })().finally(() => {
+        if (this.rateLimitRead === pending) this.rateLimitRead = undefined;
+      });
+      this.rateLimitRead = pending;
+    }
+    const pending = this.rateLimitRead;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      return structuredClone(
+        await Promise.race([
+          pending,
+          new Promise<RateLimitsSnapshot>((resolve) => {
+            timer = setTimeout(
+              () => resolve(unavailable('正在读取 Antigravity 周额度，完成后会自动更新')),
+              this.options.rateLimitWaitMs ?? 2000,
+            );
+            timer.unref();
+          }),
+        ]),
+      );
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
   async permissionOptions(_threadId: string): Promise<PermissionOptions> {
     return {

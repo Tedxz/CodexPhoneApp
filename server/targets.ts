@@ -6,6 +6,7 @@ import type {
   GatewayEvent,
   ModelOption,
   Project,
+  RateLimitsSnapshot,
 } from '../shared/protocol.js';
 import {
   remotePath,
@@ -17,6 +18,7 @@ import {
 import { CodexAdapter, CodexError } from './codex.js';
 import type { BackendAdapter } from './backend.js';
 import { AgyAdapter, type AgyAdapterOptions } from './agy.js';
+import { loadAgyRateLimits } from './agy-quota.js';
 import { UploadStore } from './uploads.js';
 import {
   SftpTransfer,
@@ -45,6 +47,8 @@ export interface TargetManagerOptions {
   directorySpawner?: CommandSpawner;
   /** Test-only read-only model catalog injection. */
   catalogSpawner?: CommandSpawner;
+  /** Test-only read-only account quota injection. */
+  quotaSpawner?: CommandSpawner;
   tunnelFactory?: (target: SshCodexTargetConfig) => SshTunnel;
   transferFactory?: (target: SshTargetConfig) => SftpTransfer;
   /** Test-only deadline injection; no HTTP/config control. */
@@ -312,6 +316,7 @@ export function agyLaunchOptions(
   workspaceDirectory: (path: string) => Promise<boolean> = (path) =>
     probeAgyDirectory(config, path),
   loadModels: () => Promise<ModelOption[]> = () => loadAgyModels(config),
+  loadRateLimits: () => Promise<RateLimitsSnapshot> = () => loadAgyRateLimits(config),
 ): AgyAdapterOptions {
   return {
     command: 'ssh',
@@ -319,6 +324,7 @@ export function agyLaunchOptions(
     cwd: config.agy.cwd,
     workspaceDirectory,
     loadModels,
+    loadRateLimits,
   };
 }
 
@@ -500,6 +506,11 @@ class AgyRemoteTarget implements TargetRuntime {
       () =>
         loadAgyModels(config, {
           spawn: options.catalogSpawner,
+          signal: this.directoryAbort.signal,
+        }),
+      () =>
+        loadAgyRateLimits(config, {
+          spawn: options.quotaSpawner,
           signal: this.directoryAbort.signal,
         }),
     );

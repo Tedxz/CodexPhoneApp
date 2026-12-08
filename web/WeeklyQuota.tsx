@@ -56,7 +56,7 @@ export function weeklyQuotaView(
   return {
     label: `${Math.round(weekly.remainingPercent)}% left`,
     remaining: weekly.remainingPercent,
-    detail: '额度由当前连接的 Codex 账户提供。',
+    detail: '额度由当前连接的账户提供。',
     source: bucket.label,
     resetsAt: weekly.resetsAt,
   };

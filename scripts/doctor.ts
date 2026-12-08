@@ -182,7 +182,7 @@ async function main() {
     if (targetId && targetId !== target.id) continue;
     if (target.backend === 'agy') {
       console.log(`\n机器 ${target.name} (${target.id})：启动临时 ACP 进程，仅握手与查询列表`);
-      const adapter = new AgyAdapter(agyLaunchOptions(target));
+      const adapter = new AgyAdapter({ ...agyLaunchOptions(target), loadRateLimits: undefined });
       try {
         await adapter.connect();
         const result = await adapter.listThreads();

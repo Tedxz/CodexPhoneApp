@@ -38,13 +38,17 @@
 
 配置为 `backend: "agy"` 的 SSH 目标沿用上述 HTTP/WS 接口。网关把 ACP 的 `session/list`、`session/load`、`session/new` 和 `session/prompt` 映射为会话列表、历史、新建及发送，把 `session/update` 转成统一的消息、工具与会话事件。历史加载使用 ACP 回放，回放阶段不发出完成或待处理系统提醒；分页游标属于当前适配器历史视图，失效时应重新同步。
 
-模型与思考选项优先使用 ACP 返回的 `configOptions`；尚未打开会话时，通过只读 `agy models` 读取目录，最多缓存 60 秒，不为获取目录创建会话。实际发送前仍按当前会话的 ACP 选项核验。运行中追加指令和取消分别通过 ACP 提示与 `session/cancel` 完成。客户端不能将某一账户或编辑器的模型列表当作其他目标的可用列表，也不能把缺少的用量字段补成 0。当前适配的手动重命名返回 `RENAME_UNAVAILABLE`；账户周额度及重置次数返回 `status: "unavailable"`；权限配置列表同样返回 `unavailable`，不会把 Codex 权限配置用于 agy。Plan 模式与单次批准分别按已提供的 ACP 能力处理。
+模型与思考选项优先使用 ACP 返回的 `configOptions`；尚未打开会话时，通过只读 `agy models` 读取目录，最多缓存 60 秒，不为获取目录创建会话。实际发送前仍按当前会话的 ACP 选项核验。运行中追加指令和取消分别通过 ACP 提示与 `session/cancel` 完成。客户端不能将某一账户或编辑器的模型列表当作其他目标的可用列表，也不能把缺少的用量字段补成 0。当前适配的手动重命名返回 `RENAME_UNAVAILABLE`；使用限额重置次数未提供；权限配置列表返回 `unavailable`，不会把 Codex 权限配置用于 agy。Plan 模式与单次批准分别按已提供的 ACP 能力处理。
 
 ACP 没有独立的提示接收确认。适配器只在完整纯文本用户消息回显或对应 `session/prompt` 响应后确认发送；带图片的提示须等待对应响应。普通助手输出、工具事件和 SSH 写入成功均不能单独证明接收。等待期间使用没有用户角色的「消息待确认」条目，不参与客户端的已发送消息核对；后端确认后原位替换为用户消息。默认等待 30 秒仍无确认时返回 `OUTCOME_UNKNOWN`，保留结果待确认状态，继续接收流式输出且不会自动重发；前一条提示尚未确认时阻止再次发送或追加，仍可停止当前任务。若期间收到审批或表单请求，提前结束发送等待并保留结果待确认状态，让客户端可以处理待办。空闲会话刷新会重新加载历史，正在运行的会话使用当前实时状态，旧版本分页游标不能用于新历史。
 
 ACP 的 `session/request_permission` 映射为 `PendingRequest`。仅将后端明确提供的 `allow_once`、`reject_once` 选项映射为允许本次或拒绝，取消使用 ACP 的取消结果；不把永久允许选项替换成单次允许。请求 ID 与 ACP 连接代次绑定，断线、取消或已处理的请求不能重放。支持的 `elicitation/create` 表单转成问题；未知或无法安全映射的表单保留拒绝/取消，不自动授权。
 
 服务端支持表单的回答、拒绝和取消；现有只显示「提交回答」的手机客户端可填答，取消需使用停止任务，完整表单操作入口依赖客户端后续适配。审批回复只确认已发出，不把断线或请求消失当作操作执行成功。
+
+账户周额度独立通过 SSH 调用官方 `agy usage --json`（CLI v1.5.22+），不发送提示或读取会话正文。只采纳明确的 `weekly` 窗口，将合法的 `remaining_fraction` 转成百分比；5 小时窗口、付费积分和会话 Token 数不冒充周额度。`gemini-weekly` 与 `3p-weekly` 分别关联实际模型目录中的 `gemini-`、`claude-` / `gpt-` 模型；未知模型不借用其他组。有效重置时间转换为 Unix 毫秒，1970 年纪元占位不展示。返回数据只包含归一化字段，不透传 CLI 原始响应、账户身份或凭据。使用 Gemini API key 登录时，该命令不可用；参见[官方说明](https://antigravity.google/docs/cli/commands/usage/)。
+
+额度按目标缓存 30 秒、合并并发请求，连接变化时清空；已到重置时间的缓存会提前刷新。连接就绪后后台预热，读取/刷新会话也触发异步刷新，以兼容现有客户端的用量面板。单次 HTTP 最多等待约 2 秒，较慢时先返回正在读取的 `unavailable`，后台查询完成后用 `rateLimits.updated` 更新已连接客户端。SSH 查询本身有 30 秒超时和输出大小限制；失败不影响 ACP 会话，也不把旧数据伪装成新读数。
 
 ACP `usage_update` 的 `used` 和 `size` 用于会话上下文读数，`session/prompt` 完成响应中的 `usage` 映射到统一 Token 字段；未提供的数据保持未知。下文的 Codex `thread/tokenUsage/updated`、`account/rateLimits/read`、`permissionProfile/list` 等方法只说明 Codex 适配，不是 agy 的后端请求。
 
@@ -116,7 +120,7 @@ WebSocket `thread.rename` 接收 `{ threadId, name }`，成功返回 `{ thread: 
 
 ## 周剩余额度
 
-`GET /api/v1/targets/:targetId/rate-limits` 需要配对，读取该目标已有 Codex 后端的 `account/rateLimits/read`。返回 `RateLimitsSnapshot`，包含 `status: 'ready' | 'unavailable'`、可选的 `updatedAt`（Unix 毫秒）、`message` 和 `buckets`。每个桶包含 `id`、`label`、可选 `model`，以及可选 `weekly: { remainingPercent, resetsAt? }`；重置时间也是 Unix 毫秒。
+`GET /api/v1/targets/:targetId/rate-limits` 需要配对。Codex 目标读取已有后端的 `account/rateLimits/read`；Antigravity 目标使用上文的官方 CLI 查询。返回 `RateLimitsSnapshot`，包含 `status: 'ready' | 'unavailable'`、可选的 `updatedAt`（Unix 毫秒）、`message` 和 `buckets`。每个桶包含 `id`、`label`、可选 `model`，以及可选 `weekly: { remainingPercent, resetsAt? }`；重置时间也是 Unix 毫秒。
 
 仅将 `windowDurationMins: 10080` 识别为周窗口，可以位于后端的 `primary` 或 `secondary`。剩余百分比按 `100 - usedPercent` 计算；后端没有周窗口时省略 `weekly`，不得把未知额度显示为 100%。额度与所选目标绑定，客户端优先选择与模型精确对应的桶，再使用通用 Codex 桶。失联、数据过期或跨目标切换时不能沿用旧数据作为当前额度。
 

@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { AgyAdapter } from '../server/agy.js';
 import { CodexError } from '../server/codex.js';
 import type { AcpTransport } from '../server/acp.js';
-import type { GatewayEvent } from '../shared/protocol.js';
+import type { GatewayEvent, RateLimitsSnapshot } from '../shared/protocol.js';
 
 type Message = Record<string, any>;
 const configOptions = () => [
@@ -130,6 +130,166 @@ function fixture(
   return { adapter, transport, events };
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+const quota = (remainingPercent = 75): RateLimitsSnapshot => ({
+  status: 'ready',
+  updatedAt: Date.now(),
+  buckets: [{ id: 'gemini-weekly', label: 'Gemini Models', weekly: { remainingPercent } }],
+});
+
+test('agy quotas warm without prompts, share reads, cache safely, and map newly loaded models', async (t) => {
+  let reads = 0;
+  const { adapter, transport, events } = fixture(t, {
+    loadRateLimits: async () => {
+      reads++;
+      return quota();
+    },
+  });
+  await adapter.connect();
+  const [first, second] = await Promise.all([adapter.rateLimits(), adapter.rateLimits()]);
+  assert.equal(reads, 1);
+  assert.equal(first.status, 'ready');
+  first.buckets[0].weekly!.remainingPercent = 1;
+  assert.equal(second.buckets[0].weekly?.remainingPercent, 75);
+  assert.equal((await adapter.rateLimits()).buckets[0].weekly?.remainingPercent, 75);
+  assert.equal(transport.methods('session/new').length, 0);
+  assert.equal(transport.methods('session/prompt').length, 0);
+  await adapter.subscribe('saved');
+  await tick();
+  assert.equal(reads, 1);
+  const latest = events.filter((e) => e.type === 'rateLimits.updated').at(-1);
+  assert.equal(
+    latest?.type === 'rateLimits.updated' &&
+      latest.rateLimits.buckets.find((b) => b.model === 'gemini-test')?.weekly?.remainingPercent,
+    75,
+  );
+});
+
+test('agy never runs the usage subcommand for an old or unrecognized CLI version', async (t) => {
+  for (const version of ['1.5.21', 'unknown', '']) {
+    let reads = 0;
+    const { adapter, transport } = fixture(t, {
+      loadRateLimits: async () => {
+        reads++;
+        return quota();
+      },
+    });
+    transport.handler = (message) => {
+      if (message.method !== 'initialize') return false;
+      queueMicrotask(() =>
+        transport.reply(message.id, {
+          protocolVersion: 1,
+          agentCapabilities: {},
+          agentInfo: { version },
+        }),
+      );
+      return true;
+    };
+    await adapter.connect();
+    const result = await adapter.rateLimits();
+    assert.equal(result.status, 'unavailable');
+    assert.match(result.message!, /v1.5.22/);
+    assert.equal(reads, 0);
+    assert.equal(transport.methods('session/prompt').length, 0);
+  }
+});
+
+test('agy slow quota queries finish HTTP early and later push the result without another request', async (t) => {
+  let resolve!: (value: RateLimitsSnapshot) => void;
+  let reads = 0;
+  const gate = new Promise<RateLimitsSnapshot>((r) => {
+    resolve = r;
+  });
+  const { adapter, events } = fixture(t, {
+    loadRateLimits: () => {
+      reads++;
+      return gate;
+    },
+    rateLimitWaitMs: 5,
+  });
+  await adapter.connect();
+  const [early] = await Promise.all([adapter.rateLimits(), delay(15)]);
+  assert.equal(early.status, 'unavailable');
+  assert.match(early.message!, /正在读取/);
+  assert.equal(reads, 1);
+  resolve(quota(31));
+  await tick();
+  const updated = events.find(
+    (e) => e.type === 'rateLimits.updated' && e.rateLimits.status === 'ready',
+  );
+  assert.equal(
+    updated?.type === 'rateLimits.updated' &&
+      updated.rateLimits.buckets[0].weekly?.remainingPercent,
+    31,
+  );
+  assert.equal((await adapter.rateLimits()).status, 'ready');
+  assert.equal(reads, 1);
+});
+
+test('agy quota failure never exposes diagnostics or breaks ACP, and can recover after the cache expires', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let reads = 0;
+  const { adapter } = fixture(t, {
+    loadRateLimits: async () => {
+      if (++reads === 1) throw new Error('private-token remote account info');
+      return quota(60);
+    },
+  });
+  await adapter.connect();
+  const failed = await adapter.rateLimits();
+  assert.equal(failed.status, 'unavailable');
+  assert.deepEqual(failed.buckets, []);
+  assert.doesNotMatch(JSON.stringify(failed), /private-token|remote account info/);
+  assert.equal(adapter.connection.connected, true);
+  await adapter.rateLimits();
+  assert.equal(reads, 1);
+  t.mock.timers.tick(30_001);
+  const recovered = await adapter.rateLimits();
+  assert.equal(recovered.status, 'ready');
+  assert.equal(recovered.buckets[0].weekly?.remainingPercent, 60);
+  assert.equal(reads, 2);
+});
+
+test('agy quota windows refresh at reset even inside the normal cache lifetime', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  let reads = 0;
+  const { adapter } = fixture(t, {
+    loadRateLimits: async () => {
+      const result = quota(++reads === 1 ? 5 : 100);
+      result.buckets[0].weekly!.resetsAt = Date.now() + 1000;
+      return result;
+    },
+  });
+  await adapter.connect();
+  assert.equal((await adapter.rateLimits()).buckets[0].weekly?.remainingPercent, 5);
+  t.mock.timers.tick(1001);
+  assert.equal((await adapter.rateLimits()).buckets[0].weekly?.remainingPercent, 100);
+  assert.equal(reads, 2);
+});
+
+test('agy late quota results cannot overwrite a replacement connection or send stale events', async (t) => {
+  const transports = [new FakeAcp(), new FakeAcp()];
+  let connections = 0,
+    reads = 0;
+  let release!: (value: RateLimitsSnapshot) => void;
+  const first = new Promise<RateLimitsSnapshot>((r) => {
+    release = r;
+  });
+  const { adapter, events } = fixture(t, {
+    transportFactory: () => transports[connections++],
+    loadRateLimits: () => (++reads === 1 ? first : Promise.resolve(quota(99))),
+  });
+  await adapter.connect();
+  const stale = adapter.rateLimits();
+  adapter.close();
+  await adapter.connect();
+  assert.equal((await adapter.rateLimits()).buckets[0].weekly?.remainingPercent, 99);
+  const count = events.filter((e) => e.type === 'rateLimits.updated').length;
+  release(quota(1));
+  assert.equal((await stale).status, 'unavailable');
+  assert.equal(events.filter((e) => e.type === 'rateLimits.updated').length, count);
+  assert.equal((await adapter.rateLimits()).buckets[0].weekly?.remainingPercent, 99);
+});
 
 test('agy handshake and catalog preserve provider identity without inventing shared ownership or quota', async (t) => {
   const { adapter } = fixture(t);

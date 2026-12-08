@@ -17,7 +17,7 @@ import type { CodexAdapter } from '../server/codex.js';
 import type { BackendAdapter } from '../server/backend.js';
 import type { AgyAdapterOptions } from '../server/agy.js';
 import { TargetManager, agySshArgs, probeAgyDirectory } from '../server/targets.js';
-import type { SftpTransfer, SshTunnel, TunnelState } from '../server/ssh.js';
+import type { SftpTransfer, SshTunnel, TunnelState, CommandSpawner } from '../server/ssh.js';
 import { UploadStore } from '../server/uploads.js';
 
 const png = Buffer.from(
@@ -288,7 +288,7 @@ const agyRemote: SshAgyTargetConfig = {
   projects: [{ id: 'agy-project', name: 'Workspace', path: '/home/test/workspace' }],
 };
 
-function agyFixture() {
+function agyFixture(quotaSpawner?: CommandSpawner) {
   const dir = mkdtempSync(join(tmpdir(), 'phone-agy-target-'));
   const local = new FakeAdapter();
   const adapter = new FakeAdapter();
@@ -314,6 +314,7 @@ function agyFixture() {
         adapterOptions = options;
         return adapter as unknown as BackendAdapter;
       },
+      quotaSpawner,
       tunnelFactory() {
         tunnelCalls++;
         throw new Error('agy must not create a Codex socket tunnel');
@@ -397,6 +398,36 @@ test('agy SSH targets use stdio, validate session listing, and reconnect indepen
     await f.manager.close();
     assert.equal(target.connection.connected, false);
     assert.equal(target.connection.stage, 'stopped');
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy target quota queries use their SSH config and stop when the target closes', async () => {
+  let kills = 0;
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill() {
+      kills++;
+      return true;
+    },
+  });
+  const f = agyFixture((command, args) => {
+    assert.equal(command, 'ssh');
+    assert.equal(args.at(-2), agyRemote.sshHost);
+    assert.ok(args.at(-1)!.endsWith(' usage --json'));
+    return child as unknown as ChildProcess;
+  });
+  try {
+    const reading = f.adapterOptions.loadRateLimits!();
+    const assertion = assert.rejects(reading, /已取消/);
+    await f.manager.close();
+    await assertion;
+    assert.equal(kills, 1);
+    await assert.rejects(f.adapterOptions.loadRateLimits!(), /已取消/);
+    assert.equal(kills, 1);
   } finally {
     await f.close();
   }
