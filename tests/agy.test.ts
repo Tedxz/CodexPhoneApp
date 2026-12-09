@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgyAdapter } from '../server/agy.js';
 import { CodexError } from '../server/codex.js';
+import type { AgyMessageTimeHistory } from '../server/agy-message-time-match.js';
 import type { AcpTransport } from '../server/acp.js';
 import type { GatewayEvent, RateLimitsSnapshot } from '../shared/protocol.js';
 
@@ -132,6 +134,233 @@ function fixture(
 }
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 const previewId = '00000000-0000-4000-8000-000000000001';
+
+const recordedTimes = (
+  messages: { type: 'userMessage' | 'agentMessage'; text: string }[],
+): AgyMessageTimeHistory => ({
+  complete: true,
+  records: messages.map((message, stepIndex) => ({
+    stepIndex,
+    type: message.type,
+    textSha256: createHash('sha256').update(message.text).digest('hex'),
+    createdAt: 1_770_000_000_000 + stepIndex * 1000,
+  })),
+});
+
+test('agy restores original historical times in the background without delaying snapshots or producing activity', async (t) => {
+  let release!: (history: AgyMessageTimeHistory) => void;
+  const pending = new Promise<AgyMessageTimeHistory>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  const { adapter, events } = fixture(t, {
+    loadMessageTimes: async () => {
+      reads++;
+      return pending;
+    },
+  });
+  const snapshot = await adapter.snapshot('saved');
+  assert.ok(snapshot.items.every((item) => item.createdAt === undefined));
+  const eventStart = events.length;
+  release(
+    recordedTimes([
+      { type: 'userMessage', text: '历史问题' },
+      { type: 'agentMessage', text: '历史回复' },
+    ]),
+  );
+  await tick();
+  const updates = events.slice(eventStart).filter((event) => event.type === 'resync');
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].type === 'resync' && updates[0].threadId, 'saved');
+  assert.ok(!events.slice(eventStart).some((event) => event.type === 'item.updated'));
+  assert.ok(updates.every((event) => event.notificationEligible === false));
+  assert.ok(
+    !events
+      .slice(eventStart)
+      .some((event) => event.type === 'thread.changed' || event.type === 'turn.completed'),
+  );
+  const refreshed = await adapter.snapshot('saved');
+  assert.deepEqual(
+    refreshed.items.map((item) => item.createdAt),
+    [1_770_000_000_000, 1_770_000_001_000],
+  );
+  assert.equal(refreshed.thread.updatedAt, snapshot.thread.updatedAt);
+  assert.ok(reads >= 1);
+  await tick();
+  assert.equal(events.slice(eventStart).filter((event) => event.type === 'resync').length, 1);
+});
+
+test("agy time enrichment requests one refresh without injecting another reader's older page or contextUser", async (t) => {
+  let release!: (history: AgyMessageTimeHistory) => void;
+  const { adapter, transport, events } = fixture(t, {
+    loadMessageTimes: () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  });
+  const messages = Array.from({ length: 121 }, (_, index) => ({
+    type: (index % 2 ? 'agentMessage' : 'userMessage') as 'userMessage' | 'agentMessage',
+    text: `message ${index}`,
+  }));
+  transport.history = messages.map((message) => ({
+    sessionUpdate: message.type === 'userMessage' ? 'user_message_chunk' : 'agent_message_chunk',
+    content: { type: 'text', text: message.text },
+  }));
+  const snapshot = await adapter.snapshot('saved');
+  assert.ok(snapshot.nextCursor && snapshot.contextUser);
+  const oldPage = await adapter.snapshot('saved', snapshot.nextCursor);
+  assert.equal(oldPage.items.length, 41);
+  const eventStart = events.length;
+  release(recordedTimes(messages));
+  await tick();
+  const updates = events.slice(eventStart).filter((event) => event.type === 'item.updated');
+  assert.equal(updates.length, 0);
+  assert.equal(events.slice(eventStart).filter((event) => event.type === 'resync').length, 1);
+  const earlier = await adapter.snapshot('saved', snapshot.nextCursor);
+  assert.equal(earlier.items.length, 41);
+  assert.ok(earlier.items.every((item) => item.createdAt !== undefined));
+});
+
+test('agy shares pending time reads but rejects their obsolete history after another reload', async (t) => {
+  let release!: (history: AgyMessageTimeHistory) => void;
+  let reads = 0;
+  const pending = new Promise<AgyMessageTimeHistory>((resolve) => {
+    release = resolve;
+  });
+  const { adapter, transport, events } = fixture(t, {
+    loadMessageTimes: () => {
+      reads++;
+      return pending;
+    },
+  });
+  await adapter.snapshot('saved');
+  transport.history[0] = {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: 'edited history' },
+  };
+  const current = await adapter.snapshot('saved');
+  assert.equal(reads, 1);
+  const eventStart = events.length;
+  release(
+    recordedTimes([
+      { type: 'userMessage', text: '历史问题' },
+      { type: 'agentMessage', text: '历史回复' },
+    ]),
+  );
+  await tick();
+  assert.equal(
+    events
+      .slice(eventStart)
+      .filter((event) => event.type === 'item.updated' || event.type === 'resync').length,
+    0,
+  );
+  assert.ok(current.items.every((item) => item.createdAt === undefined));
+});
+
+test('agy bounds concurrent timestamp lookups and retries a skipped conversation on its next refresh', async (t) => {
+  const ids = ['one', 'two', 'three', 'four', 'five'];
+  const releases: (() => void)[] = [];
+  const requested: string[] = [];
+  const { adapter, transport } = fixture(t, {
+    loadMessageTimes: (id) => {
+      requested.push(id);
+      return new Promise((resolve) => {
+        releases.push(() => resolve({ complete: false, records: [] }));
+      });
+    },
+  });
+  transport.handler = (message) => {
+    if (message.method !== 'session/list') return false;
+    queueMicrotask(() =>
+      transport.reply(message.id, {
+        sessions: ids.map((sessionId) => ({ sessionId, title: sessionId, cwd: '/project' })),
+      }),
+    );
+    return true;
+  };
+  await Promise.all(ids.map((id) => adapter.snapshot(id)));
+  assert.equal(requested.length, 4);
+  const skipped = ids.find((id) => !requested.includes(id))!;
+  releases[0]();
+  await tick();
+  await adapter.snapshot(skipped);
+  assert.equal(requested.length, 5);
+  assert.equal(requested.at(-1), skipped);
+  for (const release of releases) release();
+  await tick();
+});
+
+test('agy metadata arriving after a new live message or close does not decorate an obsolete dialogue', async (t) => {
+  for (const close of [false, true]) {
+    let release!: (history: AgyMessageTimeHistory) => void;
+    const { adapter, transport, events } = fixture(t, {
+      loadMessageTimes: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    });
+    await adapter.snapshot('saved');
+    if (close) adapter.close();
+    else
+      transport.update('saved', {
+        sessionUpdate: 'user_message_chunk',
+        content: { type: 'text', text: 'newer question' },
+      });
+    const eventStart = events.length;
+    release(
+      recordedTimes([
+        { type: 'userMessage', text: '历史问题' },
+        { type: 'agentMessage', text: '历史回复' },
+      ]),
+    );
+    await tick();
+    assert.equal(
+      events
+        .slice(eventStart)
+        .filter((event) => event.type === 'item.updated' || event.type === 'resync').length,
+      0,
+    );
+  }
+});
+
+test('agy retains confirmed live message times across a complete identical replay despite generated IDs', async (t) => {
+  const { adapter, transport, events } = fixture(t, {
+    loadMessageTimes: async () => {
+      throw new Error('offline metadata');
+    },
+  });
+  await adapter.createThread({ cwd: '/project' });
+  const sending = adapter.send({ threadId: 'created', text: 'hello' });
+  await tick();
+  transport.update('created', {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: 'hello' },
+  });
+  await sending;
+  transport.update('created', {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'world' },
+  });
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await tick();
+  const live = events
+    .filter((event) => event.type === 'item.updated' && event.item.role)
+    .map((event) => event.type === 'item.updated' && event.item);
+  transport.history = [
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello' } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world' } },
+  ];
+  const refreshed = await adapter.snapshot('created');
+  for (const item of refreshed.items) {
+    const original = live.find(
+      (value) => value && value.type === item.type && value.text === item.text,
+    );
+    assert.ok(original && original.createdAt);
+    assert.equal(item.createdAt, original.createdAt);
+  }
+  await tick();
+  assert.ok(adapter.connection.connected);
+});
 
 test('agy concurrent thread, workspace, and health lists share one complete catalog read without a time cache', async (t) => {
   const { adapter, transport } = fixture(t);

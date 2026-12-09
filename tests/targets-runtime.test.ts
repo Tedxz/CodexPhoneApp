@@ -291,7 +291,11 @@ const agyRemote: SshAgyTargetConfig = {
   projects: [{ id: 'agy-project', name: 'Workspace', path: '/home/test/workspace' }],
 };
 
-function agyFixture(quotaSpawner?: CommandSpawner, previewSpawner?: CommandSpawner) {
+function agyFixture(
+  quotaSpawner?: CommandSpawner,
+  previewSpawner?: CommandSpawner,
+  messageTimeSpawner?: CommandSpawner,
+) {
   const dir = mkdtempSync(join(tmpdir(), 'phone-agy-target-'));
   const local = new FakeAdapter();
   const adapter = new FakeAdapter();
@@ -319,6 +323,7 @@ function agyFixture(quotaSpawner?: CommandSpawner, previewSpawner?: CommandSpawn
       },
       quotaSpawner,
       previewSpawner,
+      messageTimeSpawner,
       tunnelFactory() {
         tunnelCalls++;
         throw new Error('agy must not create a Codex socket tunnel');
@@ -460,6 +465,34 @@ test('agy target preview reads are scoped to the target and cancelled on shutdow
     const assertion = assert.rejects(reading, /已取消/);
     await f.manager.close();
     await assertion;
+    assert.equal(kills, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy target message-time reads use the selected SSH target and abort on shutdown', async () => {
+  let kills = 0;
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill() {
+      kills++;
+      return true;
+    },
+  });
+  const f = agyFixture(undefined, undefined, (command, args) => {
+    assert.equal(command, 'ssh');
+    assert.equal(args.at(-2), agyRemote.sshHost);
+    assert.ok(args.at(-1)!.startsWith('exec python3 -c '));
+    return child as unknown as ChildProcess;
+  });
+  try {
+    const reading = f.adapterOptions.loadMessageTimes!('01234567-1234-1234-1234-0123456789ab');
+    const rejected = assert.rejects(reading);
+    await f.manager.close();
+    await rejected;
     assert.equal(kills, 1);
   } finally {
     await f.close();

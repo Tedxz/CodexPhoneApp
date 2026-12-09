@@ -7,6 +7,7 @@ import { CodexError } from './codex.js';
 import { associateAgyQuota } from './agy-quota.js';
 import { isAgyPreviewSessionId } from './agy-previews.js';
 import { userMessagePreview } from './thread-preview.js';
+import { applyAgyMessageTimes, type AgyMessageTimeHistory } from './agy-message-time-match.js';
 import type {
   Capabilities,
   ConnectionState,
@@ -58,6 +59,7 @@ interface Session {
   tools: Map<string, Obj>;
   bytes: number;
   order: string[];
+  stableItemIds: Set<string>;
   loaded: boolean;
   writable: boolean;
   loading: boolean;
@@ -109,6 +111,7 @@ export interface AgyAdapterOptions {
   loadModels?: () => Promise<ModelOption[]>;
   loadRateLimits?: () => Promise<RateLimitsSnapshot>;
   loadPreviews?: (threadIds: string[]) => Promise<Record<string, string>>;
+  loadMessageTimes?: (threadId: string) => Promise<AgyMessageTimeHistory>;
   /** HTTP callers must finish before the existing phone's five-second deadline. */
   rateLimitWaitMs?: number;
   transportFactory?: () => AcpTransport;
@@ -141,6 +144,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private rateLimitRead?: Promise<RateLimitsSnapshot>;
   private previewQueue = new Map<string, { session: Session; revision: number }>();
   private previewRead?: Promise<void>;
+  private messageTimeReads = new Map<string, Promise<AgyMessageTimeHistory>>();
+  private messageTimeReadCount = 0;
   private _connection: ConnectionState = {
     connected: false,
     message: 'agy ACP 尚未连接',
@@ -251,6 +256,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     this.rateLimitRead = undefined;
     this.previewQueue.clear();
     this.previewRead = undefined;
+    this.messageTimeReads.clear();
     for (const session of this.sessions.values()) {
       session.previewRevision++;
       session.previewReadAt = 0;
@@ -388,6 +394,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         tools: new Map(),
         bytes: 0,
         order: [],
+        stableItemIds: new Set(),
         loaded: false,
         writable: false,
         loading: false,
@@ -607,12 +614,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       const previousItems = session.items,
         previousOrder = session.order,
         previousTools = session.tools,
+        previousStableIds = session.stableItemIds,
+        previousComplete = session.loaded,
         previousBytes = session.bytes;
       this.transcriptBytes -= session.bytes;
       session.bytes = 0;
       session.items = new Map();
       session.tools = new Map();
       session.order = [];
+      session.stableItemIds = new Set();
       const loadingItems = session.items;
       session.sequence = 0;
       session.historyTurn = 0;
@@ -634,6 +644,19 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.thread.status = 'idle';
         session.warning = undefined;
         this.configuration(session, result);
+        const restored = applyAgyMessageTimes(
+          session.order.map((itemId) => session.items.get(itemId)!),
+          {
+            previous: previousOrder.map((itemId) => previousItems.get(itemId)!),
+            previousComplete,
+            stableIds: session.stableItemIds,
+            previousStableIds,
+          },
+        );
+        for (const item of restored)
+          if (item !== session.items.get(item.id)) this.put(session, item, false);
+        if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+        this.hydrateMessageTimes(session, generation);
         this.historyPreview(session);
         return session;
       } catch (error) {
@@ -643,6 +666,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           session.items = previousItems;
           session.order = previousOrder;
           session.tools = previousTools;
+          session.stableItemIds = previousStableIds;
         }
         // ACP load replays through untagged notifications. After a timeout there
         // is no safe way to distinguish late replay from the next load.
@@ -667,6 +691,57 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     });
     this.loads.set(id, task);
     return task;
+  }
+  private hydrateMessageTimes(session: Session, generation: number): void {
+    if (!this.options.loadMessageTimes || this.stopped || !this._connection.connected) return;
+    const items = session.items;
+    const captured = session.order.map((id) => items.get(id)!);
+    if (!captured.some((item) => item.type === 'userMessage' || item.type === 'agentMessage'))
+      return;
+    let read = this.messageTimeReads.get(session.thread.id);
+    if (!read) {
+      // Navigating between many conversations must not spawn unbounded SSH reads.
+      // A skipped optional read is retried by the next explicit history refresh.
+      if (this.messageTimeReadCount >= 4) return;
+      this.messageTimeReadCount++;
+      const pending = Promise.resolve()
+        .then(() => this.options.loadMessageTimes!(session.thread.id))
+        .finally(() => {
+          this.messageTimeReadCount--;
+          if (this.messageTimeReads.get(session.thread.id) === pending)
+            this.messageTimeReads.delete(session.thread.id);
+        });
+      read = pending;
+      this.messageTimeReads.set(session.thread.id, read);
+    }
+    void read
+      .then((history) => {
+        if (
+          this.stopped ||
+          generation !== this.generation ||
+          session.items !== items ||
+          session.loading ||
+          !this._connection.connected
+        )
+          return;
+        const current = session.order.map((id) => items.get(id)!);
+        const currentById = new Map(current.map((item) => [item.id, item]));
+        let changed = false;
+        for (const item of applyAgyMessageTimes(current, { history })) {
+          const previous = currentById.get(item.id);
+          if (item === previous || items.get(item.id) !== previous) continue;
+          this.put(session, item, false);
+          if (generation !== this.generation) return;
+          changed = true;
+        }
+        // Old clients append unknown item.updated IDs. A single refresh keeps
+        // different clients' history pages intact and includes no old messages.
+        // Identical reloads preserve these times and do not repeat this event.
+        if (changed) this.event({ type: 'resync', threadId: session.thread.id });
+      })
+      .catch(() => {
+        // Optional metadata failures must not block or erase the actual history.
+      });
   }
   private view(session: Session, cursor?: string): ThreadSnapshot {
     const end = cursor
@@ -1319,6 +1394,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       }
       const itemId = session.streamKey!,
         prior = session.items.get(itemId);
+      if (str(update.messageId)) session.stableItemIds.add(itemId);
       const item: ConversationItem = {
         id: itemId,
         turnId: session.thread.activeTurnId ?? `history-${session.historyTurn}`,
@@ -1341,6 +1417,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     if (kind === 'tool_call' || kind === 'tool_call_update') {
       const toolId = str(update.toolCallId);
       if (!toolId) return;
+      session.stableItemIds.add(toolId);
       session.streamKey = undefined;
       session.streamType = undefined;
       const prior = session.items.get(toolId);

@@ -186,6 +186,7 @@ async function main() {
         ...agyLaunchOptions(target),
         loadRateLimits: undefined,
         loadPreviews: undefined,
+        loadMessageTimes: undefined,
       });
       try {
         await adapter.connect();

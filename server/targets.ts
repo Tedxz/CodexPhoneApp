@@ -20,6 +20,8 @@ import type { BackendAdapter } from './backend.js';
 import { AgyAdapter, type AgyAdapterOptions } from './agy.js';
 import { loadAgyRateLimits } from './agy-quota.js';
 import { loadAgyPreviews } from './agy-previews.js';
+import { loadAgyMessageTimes } from './agy-message-times.js';
+import type { AgyMessageTimeHistory } from './agy-message-time-match.js';
 import { UploadStore } from './uploads.js';
 import {
   SftpTransfer,
@@ -52,6 +54,8 @@ export interface TargetManagerOptions {
   quotaSpawner?: CommandSpawner;
   /** Test-only read-only conversation preview injection. */
   previewSpawner?: CommandSpawner;
+  /** Test-only read-only per-message timestamp injection. */
+  messageTimeSpawner?: CommandSpawner;
   tunnelFactory?: (target: SshCodexTargetConfig) => SshTunnel;
   transferFactory?: (target: SshTargetConfig) => SftpTransfer;
   /** Test-only deadline injection; no HTTP/config control. */
@@ -322,6 +326,8 @@ export function agyLaunchOptions(
   loadRateLimits: () => Promise<RateLimitsSnapshot> = () => loadAgyRateLimits(config),
   loadPreviews: (threadIds: string[]) => Promise<Record<string, string>> = (threadIds) =>
     loadAgyPreviews(config, threadIds),
+  loadMessageTimes: (threadId: string) => Promise<AgyMessageTimeHistory> = (threadId) =>
+    loadAgyMessageTimes(config, threadId),
 ): AgyAdapterOptions {
   return {
     command: 'ssh',
@@ -331,6 +337,7 @@ export function agyLaunchOptions(
     loadModels,
     loadRateLimits,
     loadPreviews,
+    loadMessageTimes,
   };
 }
 
@@ -522,6 +529,11 @@ class AgyRemoteTarget implements TargetRuntime {
       (threadIds) =>
         loadAgyPreviews(config, threadIds, {
           spawn: options.previewSpawner,
+          signal: this.directoryAbort.signal,
+        }),
+      (threadId) =>
+        loadAgyMessageTimes(config, threadId, {
+          spawn: options.messageTimeSpawner,
           signal: this.directoryAbort.signal,
         }),
     );
