@@ -660,6 +660,7 @@ test('agy SSH launch quotes literal executable and working directory through a r
     assert.ok(args.includes('StrictHostKeyChecking=yes'));
     assert.ok(args.includes('ServerAliveInterval=15'));
     assert.ok(args.includes('ClearAllForwardings=yes'));
+    assert.ok(args.includes('Compression=yes'), 'legacy ACP history must also use compression');
     assert.equal(args.at(-2), agyRemote.sshHost);
     const output = execFileSync('/bin/sh', ['-c', args.at(-1)!], { cwd: dir, encoding: 'utf8' });
     assert.deepEqual(output.trimEnd().split('\n'), [cwd, 'acp', '--stdio']);

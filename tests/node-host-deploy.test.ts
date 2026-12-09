@@ -127,6 +127,7 @@ test('Host deployment sends a verified artifact and keeps its transaction under 
     assert.ok(!script.includes('sudo'));
     assert.ok(!script.includes('curl'));
     const connect = nodeHostSshArgs(target, result);
+    assert.ok(connect.includes('Compression=yes'), 'large ACP history must use SSH compression');
     assert.ok(connect.at(-1)!.includes(' connect --state-dir '));
     assert.ok(connect.includes('ClearAllForwardings=yes'));
   } finally {

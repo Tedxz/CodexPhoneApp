@@ -91,10 +91,16 @@ export function nodeHostSshArgs(
 ): string[] {
   if (!installation.stateDir.startsWith('/') || !installation.executable.startsWith('/'))
     throw new NodeHostError('HOST_DEPLOY_FAILED');
-  return sshArgs(
-    config,
-    `exec ${quote(installation.executable)} connect --state-dir ${quote(installation.stateDir)}`,
-  );
+  // ACP replays complete histories as text. Compress the gateway-to-node stream,
+  // including across ProxyJump, so a slow link does not turn reads into timeouts.
+  return [
+    '-o',
+    'Compression=yes',
+    ...sshArgs(
+      config,
+      `exec ${quote(installation.executable)} connect --state-dir ${quote(installation.stateDir)}`,
+    ),
+  ];
 }
 
 async function remote(

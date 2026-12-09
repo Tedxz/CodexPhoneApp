@@ -320,6 +320,8 @@ export function agySshArgs(config: SshAgyTargetConfig): string[] {
     '-T',
     '-o',
     'ClearAllForwardings=yes',
+    '-o',
+    'Compression=yes',
     config.sshHost,
     `cd ${shellQuote(cwd)} && exec ${shellQuote(executable)} acp --stdio`,
   ];
