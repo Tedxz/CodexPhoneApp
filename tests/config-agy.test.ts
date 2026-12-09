@@ -53,6 +53,8 @@ test('agy configuration requires explicit remote executable and directory and re
   try {
     for (const override of [
       { backend: 'unknown' },
+      { transport: 'unknown' },
+      { transport: {} },
       { agy: undefined },
       { agy: [] },
       { agy: { executable: 'agy', cwd: '/workspace' } },
@@ -73,6 +75,39 @@ test('agy configuration requires explicit remote executable and directory and re
     }
     writeFileSync(file, JSON.stringify({ projects: [{ path: dir }], sshTargets: [agy, agy] }));
     assert.throws(() => loadConfig(file), /唯一/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AGY defaults to Node Host and allows only an explicit legacy fallback', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-agy-transport-'));
+  const file = join(dir, 'config.json');
+  try {
+    for (const transport of [undefined, 'node-host', 'ssh-stdio'] as const) {
+      writeFileSync(
+        file,
+        JSON.stringify({ projects: [{ path: dir }], sshTargets: [{ ...agy, transport }] }),
+      );
+      const target = loadConfig(file).sshTargets![0];
+      assert.equal(target.backend === 'agy' && target.transport, transport);
+    }
+    writeFileSync(
+      file,
+      JSON.stringify({
+        projects: [{ path: dir }],
+        sshTargets: [
+          {
+            ...agy,
+            backend: 'codex',
+            agy: undefined,
+            socketPath: '/codex.sock',
+            transport: 'node-host',
+          },
+        ],
+      }),
+    );
+    assert.throws(() => loadConfig(file), /直连/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

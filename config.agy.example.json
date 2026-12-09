@@ -9,6 +9,7 @@
       "id": "agy-remote",
       "name": "Antigravity remote",
       "backend": "agy",
+      "transport": "node-host",
       "sshHost": "my-agy-host",
       "agy": {
         "executable": "/home/me/.local/bin/agy",

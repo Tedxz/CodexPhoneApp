@@ -17,11 +17,11 @@
 | `dataDir`        | 当前工作目录下的 `.codex-phone`；存储设备认证与上传图片                  |
 | `tls`            | 可选 `{ "cert": "/绝对/证书.pem", "key": "/绝对/私钥.pem" }`             |
 
-SSH 目标通过 `sshTargets` 配置，字段及图片目录要求见[连接配置](MULTI-SERVER.md)。`backend` 缺省为 `codex`；`backend: "agy"` 使用远端 `agy.executable` 和 `agy.cwd` 启动 ACP 子进程，示例见 [`config.agy.example.json`](../config.agy.example.json)。默认 socket 路径会使用 `CODEX_HOME` 指定的 Codex 目录（如有设置），该字段仅用于 Codex。
+SSH 目标通过 `sshTargets` 配置，字段及图片目录要求见[连接配置](MULTI-SERVER.md)。`backend` 缺省为 `codex`；`backend: "agy"` 默认自动部署轻量 Node Host，由它使用远端 `agy.executable` 和 `agy.cwd` 启动专用 ACP 子进程，示例见 [`config.agy.example.json`](../config.agy.example.json)。默认 socket 路径会使用 `CODEX_HOME` 指定的 Codex 目录（如有设置），该字段仅用于 Codex。
 
 建议所有文件路径使用绝对路径。`publicUrl` 和允许来源必须准确匹配浏览器的协议、主机和端口。更改配置后重启网关。新建会话的目录选项合并配置项目与当前目标已有会话的工作区，也可手动输入该目标上的绝对目录。配置列表仅提供常用选项，不是目录或历史的访问控制列表。创建时网关重新核验选项；手动路径须存在且为目录，远端 Codex 需支持 `fs/getMetadata`，不支持时仍可选择已有工作区；agy 目标通过安全转义的 SSH 目录检查验证。文件和命令的实际权限仍使用所选后端的策略。
 
-Codex 目标连接已有共享后端；agy 目标则由网关经 SSH 持有独立的 `agy acp --stdio` 进程。远端只需可用的 agy、SSH 和登录环境，不必部署另一份 Node.js 网关。手机或网页断开不关闭网关持有的 ACP 进程；停止、重启网关或丢失 SSH 连接可能中止其任务。发布更新前先确认 agy 托管会话没有需要保留的运行任务；重启后重新加载已保存会话，不能依赖自动重放提示恢复任务。
+Codex 目标连接已有共享后端。AGY 默认由独立 Node Host 持有 `agy acp --stdio`，远端只安装一个二进制服务，不部署完整 Node.js 网关。主节点先运行 `npm run host:build`；子节点需 Linux amd64/arm64、systemd 用户服务和 linger。首次连接自动部署，后续按版本更新；忙碌时延后升级。生命周期、安装前提、旧 stdio 回退和断线边界见 [Node Host](NODE-HOST.md)。
 
 ## 局域网
 
@@ -89,11 +89,11 @@ launchctl bootout gui/$(id -u)/local.codex-phone
 rm "$HOME/Library/LaunchAgents/local.codex-phone.plist"
 ```
 
-若服务已停止，`bootout` 会提示找不到服务，此时可直接移除 plist。升级 Node 或移动项目导致绝对路径改变时，按以上步骤移除旧配置后重新生成、安装并加载。脚本不负责日志轮转，长期运行时可按需清理旧日志。停止网关不会停止电脑端独立运行的 Codex 任务，但会关闭由该网关托管的 agy ACP 进程。
+若服务已停止，`bootout` 会提示找不到服务，此时可直接移除 plist。升级 Node 或移动项目导致绝对路径改变时，按以上步骤移除旧配置后重新生成、安装并加载。脚本不负责日志轮转，长期运行时可按需清理旧日志。停止网关不会停止电脑端独立运行的 Codex，也不会关闭独立 Node Host 上的 ACP；显式 `ssh-stdio` 模式仍会关闭网关持有的 ACP。
 
 ## 诊断
 
-`npm run doctor` 返回码为 `0` 表示它检测的项目通过，为 `1` 表示至少一项失败。它不会发起生成任务，也不会读取或打印会话正文。对 agy 目标会临时启动 ACP、握手并查询列表，然后关闭测试进程；不会触碰用户现有的 CLI 或 Remote Control daemon。
+`npm run doctor` 返回码为 `0` 表示它检测的项目通过，为 `1` 表示至少一项失败。它不会发起生成任务，也不会读取或打印会话正文。对 AGY 的 Host 目标先只读检查已安装服务，再通过临时通道握手并查询列表；不自动部署或升级。旧 stdio 模式临时启动 ACP。两者均不触碰用户现有的 CLI 或 Remote Control daemon。
 
 | 现象                                 | 检查与处理                                                                                            |
 | ------------------------------------ | ----------------------------------------------------------------------------------------------------- |

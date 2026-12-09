@@ -16,7 +16,13 @@ import {
 import type { CodexAdapter } from '../server/codex.js';
 import type { BackendAdapter } from '../server/backend.js';
 import type { AgyAdapterOptions } from '../server/agy.js';
-import { TargetManager, agySshArgs, probeAgyDirectory } from '../server/targets.js';
+import {
+  TargetManager,
+  agySshArgs,
+  probeAgyDirectory,
+  type TargetManagerOptions,
+} from '../server/targets.js';
+import type { NodeHostInstallation } from '../server/node-host-deploy.js';
 import type { SftpTransfer, SshTunnel, TunnelState, CommandSpawner } from '../server/ssh.js';
 import { UploadStore } from '../server/uploads.js';
 
@@ -287,6 +293,7 @@ const agyRemote: SshAgyTargetConfig = {
   name: 'Antigravity remote',
   sshHost: 'agy-host',
   backend: 'agy',
+  transport: 'ssh-stdio',
   agy: { executable: '/home/test/.local/bin/agy', cwd: '/home/test/workspace' },
   projects: [{ id: 'agy-project', name: 'Workspace', path: '/home/test/workspace' }],
 };
@@ -295,6 +302,7 @@ function agyFixture(
   quotaSpawner?: CommandSpawner,
   previewSpawner?: CommandSpawner,
   messageTimeSpawner?: CommandSpawner,
+  hostEnsure?: TargetManagerOptions['ensureNodeHost'],
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'phone-agy-target-'));
   const local = new FakeAdapter();
@@ -313,7 +321,7 @@ function agyFixture(
       socketPath: '/local',
       projects: [],
       dataDir: dir,
-      sshTargets: [agyRemote],
+      sshTargets: [hostEnsure ? { ...agyRemote, transport: 'node-host' as const } : agyRemote],
     },
     local as unknown as CodexAdapter,
     {
@@ -324,6 +332,7 @@ function agyFixture(
       quotaSpawner,
       previewSpawner,
       messageTimeSpawner,
+      ensureNodeHost: hostEnsure,
       tunnelFactory() {
         tunnelCalls++;
         throw new Error('agy must not create a Codex socket tunnel');
@@ -408,6 +417,77 @@ test('agy SSH targets use stdio, validate session listing, and reconnect indepen
     await f.manager.close();
     assert.equal(target.connection.connected, false);
     assert.equal(target.connection.stage, 'stopped');
+  } finally {
+    await f.close();
+  }
+});
+
+test('Node Host preparation precedes ACP handshake without blocking local Codex', async () => {
+  let release!: (value: NodeHostInstallation) => void;
+  let calls = 0;
+  const f = agyFixture(undefined, undefined, undefined, async () => {
+    calls++;
+    return new Promise((resolve) => {
+      release = resolve;
+    });
+  });
+  try {
+    f.manager.start();
+    f.manager.start();
+    assert.equal(calls, 1);
+    assert.equal(f.local.connection.connected, true);
+    assert.equal(f.adapter.connection.connected, false);
+    assert.equal(f.manager.get(agyRemote.id)!.connection.stage, 'node_host_preparing');
+    assert.equal(typeof f.adapterOptions.transportFactory, 'function');
+    release({} as NodeHostInstallation);
+    await delay(0);
+    assert.equal(f.manager.get(agyRemote.id)!.connection.connected, true);
+    assert.equal(f.adapter.lists, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('Node Host installation failures stay target-scoped and visible', async () => {
+  const error = Object.assign(new Error('节点尚未开启用户服务保活'), {
+    code: 'NODE_HOST_LINGER_REQUIRED',
+  });
+  const f = agyFixture(undefined, undefined, undefined, async () => {
+    throw error;
+  });
+  try {
+    f.manager.start();
+    await delay(0);
+    const target = f.manager.get(agyRemote.id)!;
+    assert.equal(target.connection.connected, false);
+    assert.equal(target.connection.stage, 'node_host_error');
+    assert.equal(target.connection.errorCode, error.code);
+    assert.equal(target.connection.message, error.message);
+    assert.equal(f.local.connection.connected, true);
+    assert.equal(f.adapter.lists, 0);
+  } finally {
+    await f.close();
+  }
+});
+
+test('closing a target cancels installation and ignores late completion', async () => {
+  let release!: (value: NodeHostInstallation) => void;
+  let signal!: AbortSignal;
+  const f = agyFixture(undefined, undefined, undefined, async (_, abort) => {
+    signal = abort;
+    return new Promise((resolve) => {
+      release = resolve;
+    });
+  });
+  try {
+    f.manager.start();
+    await f.manager.close();
+    assert.equal(signal.aborted, true);
+    release({} as NodeHostInstallation);
+    await delay(0);
+    assert.equal(f.adapter.connection.connected, false);
+    assert.equal(f.adapter.lists, 0);
+    assert.equal(f.manager.get(agyRemote.id)!.connection.stage, 'stopped');
   } finally {
     await f.close();
   }

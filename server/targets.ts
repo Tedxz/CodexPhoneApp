@@ -18,6 +18,8 @@ import {
 import { CodexAdapter, CodexError } from './codex.js';
 import type { BackendAdapter } from './backend.js';
 import { AgyAdapter, type AgyAdapterOptions } from './agy.js';
+import { ensureNodeHost, type NodeHostInstallation } from './node-host-deploy.js';
+import { HostAcpTransport } from './node-host-transport.js';
 import { loadAgyRateLimits } from './agy-quota.js';
 import { loadAgyPreviews } from './agy-previews.js';
 import { loadAgyMessageTimes } from './agy-message-times.js';
@@ -56,6 +58,11 @@ export interface TargetManagerOptions {
   previewSpawner?: CommandSpawner;
   /** Test-only read-only per-message timestamp injection. */
   messageTimeSpawner?: CommandSpawner;
+  /** Independent node service preparation; injected for isolated runtime tests. */
+  ensureNodeHost?: (
+    config: SshAgyTargetConfig,
+    signal: AbortSignal,
+  ) => Promise<NodeHostInstallation>;
   tunnelFactory?: (target: SshCodexTargetConfig) => SshTunnel;
   transferFactory?: (target: SshTargetConfig) => SftpTransfer;
   /** Test-only deadline injection; no HTTP/config control. */
@@ -500,6 +507,10 @@ class AgyRemoteTarget implements TargetRuntime {
   private checking?: NodeJS.Timeout;
   private publishing = false;
   private readonly directoryAbort = new AbortController();
+  private installation?: NodeHostInstallation;
+  private hostRetry?: NodeJS.Timeout;
+  private hostGeneration = 0;
+  private hostStatus?: { connected: boolean; stage: string; message: string; errorCode?: string };
 
   constructor(
     private readonly config: SshAgyTargetConfig,
@@ -537,12 +548,36 @@ class AgyRemoteTarget implements TargetRuntime {
           signal: this.directoryAbort.signal,
         }),
     );
+    if (config.transport !== 'ssh-stdio') {
+      adapterOptions.transportFactory = () => {
+        if (!this.installation || this.stopped)
+          throw new CodexError('NODE_HOST_UNAVAILABLE', '节点接入服务尚未就绪');
+        const generation = ++this.hostGeneration;
+        const transport = new HostAcpTransport({ config, installation: this.installation });
+        this.hostStatus = transport.state;
+        transport.on('state', (state) => {
+          if (this.stopped || generation !== this.hostGeneration) return;
+          this.hostStatus = state;
+          this.changed();
+        });
+        return transport;
+      };
+    }
     this.codex = options.agyFactory?.(adapterOptions) ?? new AgyAdapter(adapterOptions);
     this.codex.on('event', this.onEvent);
   }
 
   get connection(): ConnectionState {
     const state = this.codex.connection;
+    if (!this.stopped && this.hostStatus && !this.hostStatus.connected)
+      return {
+        ...state,
+        connected: false,
+        sharedBackend: false,
+        stage: `node_host_${this.hostStatus.stage}`,
+        message: this.hostStatus.message,
+        errorCode: this.hostStatus.errorCode,
+      };
     return {
       ...state,
       connected: state.connected && this.backendReady && !this.stopped,
@@ -561,6 +596,9 @@ class AgyRemoteTarget implements TargetRuntime {
               : 'Antigravity 已握手，正在验证会话列表',
             ...(this.backendFailed ? { errorCode: 'AGY_PROTOCOL' } : {}),
           }
+        : {}),
+      ...(state.connected && this.backendReady && this.installation?.updateDeferred
+        ? { message: `${state.message}；节点 Host 将在空闲后更新` }
         : {}),
     };
   }
@@ -622,7 +660,70 @@ class AgyRemoteTarget implements TargetRuntime {
   start(): void {
     if (!this.stopped) return;
     this.stopped = false;
-    void this.codex.connect().catch(() => {});
+    if (this.config.transport === 'ssh-stdio') void this.codex.connect().catch(() => {});
+    else void this.prepareHost();
+  }
+
+  private async prepareHost(): Promise<void> {
+    this.hostStatus = {
+      connected: false,
+      stage: 'preparing',
+      message: '正在检查节点接入服务及版本，首次连接将自动安装',
+    };
+    this.changed();
+    try {
+      const signal = this.directoryAbort.signal;
+      const installation = await (this.options.ensureNodeHost
+        ? this.options.ensureNodeHost(this.config, signal)
+        : ensureNodeHost(this.config, { signal }));
+      if (this.stopped) return;
+      this.installation = installation;
+      this.hostStatus = undefined;
+      if (installation.updateDeferred) this.scheduleHostUpdate();
+      await this.codex.connect().catch(() => {});
+    } catch (error) {
+      if (this.stopped) return;
+      this.hostStatus = {
+        connected: false,
+        stage: 'error',
+        message: error instanceof Error ? error.message : '节点接入服务准备失败',
+        errorCode:
+          error && typeof error === 'object' && 'code' in error
+            ? String(error.code)
+            : 'NODE_HOST_UNAVAILABLE',
+      };
+      this.changed();
+      this.hostRetry = setTimeout(() => {
+        this.hostRetry = undefined;
+        void this.prepareHost();
+      }, 30_000);
+      this.hostRetry.unref();
+    }
+  }
+
+  private scheduleHostUpdate(): void {
+    if (this.stopped || this.hostRetry) return;
+    this.hostRetry = setTimeout(() => {
+      this.hostRetry = undefined;
+      void this.updateHost();
+    }, 60_000);
+    this.hostRetry.unref();
+  }
+
+  private async updateHost(): Promise<void> {
+    try {
+      const signal = this.directoryAbort.signal;
+      const installation = await (this.options.ensureNodeHost
+        ? this.options.ensureNodeHost(this.config, signal)
+        : ensureNodeHost(this.config, { signal }));
+      if (this.stopped) return;
+      this.installation = installation;
+      this.changed();
+      if (installation.updateDeferred) this.scheduleHostUpdate();
+    } catch {
+      // A deferred update must not disable an otherwise working older Host.
+      this.scheduleHostUpdate();
+    }
   }
 
   async prepareImages(ids: string[]): Promise<string[]> {
@@ -638,6 +739,9 @@ class AgyRemoteTarget implements TargetRuntime {
   async close(): Promise<void> {
     this.stopped = true;
     ++this.generation;
+    ++this.hostGeneration;
+    if (this.hostRetry) clearTimeout(this.hostRetry);
+    this.hostRetry = undefined;
     if (this.checking) clearTimeout(this.checking);
     this.checking = undefined;
     this.codex.off('event', this.onEvent);

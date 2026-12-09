@@ -119,7 +119,7 @@ export interface AgyAdapterOptions {
   reconnectDelayMs?: number;
 }
 
-/** Official Antigravity ACP v1. One gateway owns the process and fans out its events. */
+/** Official Antigravity ACP v1. The transport may attach to an independent Node Host. */
 export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private transport?: AcpTransport;
   private stopped = true;

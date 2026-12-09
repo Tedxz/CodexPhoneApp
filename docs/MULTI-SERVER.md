@@ -37,17 +37,18 @@
 
 `sshHost` 引用运行网关的用户的 SSH 配置别名。目标路径为目标机上的 POSIX 绝对路径，不是网关路径，不使用 `~`。远端目录不可用只影响对应目标。新建会话可选择该目标的 `projects` 与后端已有会话的工作路径，也可手动输入该目标上的绝对目录。创建时按所选目标重新核验；Codex 目标通过远端 `fs/getMetadata` 确认目录存在，Antigravity 目标通过参数安全转义后的 SSH `test -d` 检查，不会把本机目录检查结果用于远程目标，也不会自动创建目录。旧 Codex 后端不支持目录接口时提示改选已有工作区。
 
-修改配置后重新加载网关；本机 LaunchAgent 的启停命令见 [Funnel 服务维护](FUNNEL-SERVICE.md)。网关会独立维护各目标连接。手机断线不会停止仍由网关持有的任务；网关停止不影响独立的 Codex 后端，但会关闭网关托管的 Antigravity ACP 进程。
+修改配置后重新加载网关；本机 LaunchAgent 的启停命令见 [Funnel 服务维护](FUNNEL-SERVICE.md)。网关会独立维护各目标连接。手机断线不会停止仍由网关持有的任务；网关停止不影响独立 Codex 后端，也不关闭默认 Node Host 模式的 Antigravity ACP；完整网关重启不继承旧通道的审批上下文。
 
 ## Antigravity 子节点
 
-`sshTargets` 的 `backend` 缺省为 `codex`。设置为 `agy` 时，网关通过 SSH 启动目标用户的 `agy acp --stdio`，使用官方 ACP 协议提供会话、消息、工具过程和单次审批。该目标与同一 Server 下的 Codex 目标并列，沿用已有配对和目标隔离，不需要在远端开放网关端口。
+`sshTargets` 的 `backend` 缺省为 `codex`。设置为 `agy` 时，网关默认通过 SSH 自动部署并连接轻量 Node Host，由 Host 启动目标用户的 `agy acp --stdio`，使用官方 ACP 协议提供会话、消息、工具过程和单次审批。该目标与同一 Server 下的 Codex 目标并列，沿用已有配对和目标隔离，不需要在远端开放网关端口。
 
 ```json
 {
   "id": "agy-remote",
   "name": "Antigravity 开发机",
   "backend": "agy",
+  "transport": "node-host",
   "sshHost": "my-agy-host",
   "agy": {
     "executable": "/home/me/.local/bin/agy",
@@ -61,7 +62,7 @@
 
 目标用户须已安装支持 ACP 的 agy，并在目标机完成登录。可先执行 `ssh my-agy-host '/home/me/.local/bin/agy acp --help'` 核对版本能力；登录需要交互时在目标终端运行 agy，网关不复制其他机器的登录凭据。网关启动后先验证 ACP 握手与会话列表，认证或协议失败只使该目标不可用。
 
-网关持续持有自己的 ACP 子进程，手机与网页通过网关共享它。手机断线、关闭页面不结束该进程；网关停止、重启或 SSH 连接中断可能中止其运行任务，重连不会自动重发提示或审批。更新服务前应先检查该目标的运行任务。保存会话可由 ACP 加载，但这不保证接管独立 CLI、桌面 App 或 IDE 已在运行的会话，也不代表多个独立进程可以同时写入同一会话。
+Node Host 持有自己的 ACP 子进程，手机与网页通过网关共享它。手机断线或主网关退出不关闭该进程；短暂 SSH 断线可通过同一通道补收输出。Host 故障可能结束它新建的 ACP 与任务，重连不会自动重发提示或审批。部署要求、版本更新与故障边界见 [Node Host](NODE-HOST.md)。需要旧方式时可显式设 `transport: "ssh-stdio"`，此时网关停止或 SSH 中断可能中止任务。保存会话可由 ACP 加载，但这不保证接管独立 CLI、桌面 App 或 IDE 已在运行的会话，也不代表多个独立进程可以同时写入同一会话。
 
 模型、推理强度和 Plan 按 ACP 实际返回的选项提供。周额度及有效重置时间通过官方 `agy usage --json`（v1.5.22+）读取，按模型组匹配当前模型；Gemini API key 登录或旧 CLI 不支持时显示不可用。当前适配不提供手动重命名及使用限额重置次数，也不把 Codex 的权限配置套用到 agy；支持的单次审批仍可在手机处理。已保存会话的来源元数据不足时，不根据标题猜测子代理身份或补发历史通知。
 
@@ -93,7 +94,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes workstation 'uname -s; id -un'
 
 对于 Codex 目标，目标机必须已经运行可提供共享 control socket 的 Codex。SSH 登录成功、安装了 Codex CLI、存在历史文件，都不能单独证明共享后端可用。网关通过 SSH 转发现有 Unix socket，完成协议握手和只读会话列表验证后，才将该目标标记为可用；每次后端重连都会重新验证。它不会启动独立 Codex 后端或以历史文件替代实时连接。
 
-Codex 接入支持 macOS、Linux 的 Unix socket，目标 SSH 服务需要允许 Unix socket 转发。Antigravity 接入使用 SSH stdio，无需 socket 转发。连接失败时按机器状态区分 SSH 不可达、认证失败、转发失败和后端不可用。
+Codex 接入支持 macOS、Linux 的 Unix socket，目标 SSH 服务需要允许 Unix socket 转发。Antigravity 的 Host bridge 和旧 stdio 模式均使用 SSH 标准输入输出，无需 socket 转发。连接失败时按机器状态区分 SSH 不可达、认证失败、转发失败和后端不可用。
 
 ## 图片
 

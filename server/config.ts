@@ -29,6 +29,8 @@ export interface SshCodexTargetConfig extends SshTargetBase {
 }
 export interface SshAgyTargetConfig extends SshTargetBase {
   backend: 'agy';
+  /** Independent node service by default; stdio is an explicit legacy fallback. */
+  transport?: 'node-host' | 'ssh-stdio';
   agy: { executable: string; cwd: string };
   socketPath?: never;
   uploadDir?: never;
@@ -43,7 +45,7 @@ function sshTargets(value: unknown): SshTargetConfig[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) throw new Error('sshTargets 必须为数组');
   const ids = new Set(['local']);
-  return value.map((entry: unknown) => {
+  return value.map((entry: unknown): SshTargetConfig => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry))
       throw new Error('SSH 机器配置必须为对象');
     const target = entry as Record<string, unknown>;
@@ -76,16 +78,29 @@ function sshTargets(value: unknown): SshTargetConfig[] {
     });
     const common = { id, name: target.name.trim(), sshHost: target.sshHost, projects };
     if (target.backend === 'agy') {
+      if (
+        target.transport !== undefined &&
+        target.transport !== 'node-host' &&
+        target.transport !== 'ssh-stdio'
+      )
+        throw new Error('agy transport 必须为 node-host 或 ssh-stdio');
       if (!target.agy || typeof target.agy !== 'object' || Array.isArray(target.agy))
         throw new Error(`SSH 机器 ${id} 需要 agy.executable 和 agy.cwd`);
       if (target.socketPath !== undefined || target.uploadDir !== undefined)
-        throw new Error('agy 使用 SSH stdio，不接受 socketPath 或 uploadDir');
+        throw new Error('agy 使用 ACP，不接受 socketPath 或 uploadDir');
       const agy = target.agy as Record<string, unknown>;
       const executable = remotePath(agy.executable, `${id} agy.executable`);
       if (executable === '/') throw new Error('agy.executable 必须为可执行文件路径');
       const cwd = remotePath(agy.cwd, `${id} agy.cwd`);
-      return { ...common, backend: 'agy', agy: { executable, cwd } };
+      return {
+        ...common,
+        backend: 'agy',
+        ...(target.transport ? { transport: target.transport as 'node-host' | 'ssh-stdio' } : {}),
+        agy: { executable, cwd },
+      };
     }
+    if (target.transport !== undefined)
+      throw new Error('Codex 保持已有共享 socket 直连，不接受 transport');
     if (target.agy !== undefined) throw new Error('agy 配置需要 backend 为 agy');
     const socketPath = remotePath(target.socketPath, `${id} socketPath`);
     if (socketPath.includes(':')) throw new Error('SSH socketPath 不能包含冒号');

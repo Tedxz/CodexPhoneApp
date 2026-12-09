@@ -37,3 +37,27 @@ jobs:
           sudo apt-get install --yes openssh-sftp-server
       - run: npm ci
       - run: npm run check
+  node-host:
+    name: Node Host (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: cd node-host && go test -race ./...
+      - run: bash node-host/build.sh
+      - run: npm ci
+      - run: node --import tsx --test tests/node-host-integration.test.ts

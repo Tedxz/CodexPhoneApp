@@ -15,6 +15,8 @@
     "devices": "node --import tsx server/cli.ts devices",
     "revoke": "node --import tsx server/cli.ts revoke",
     "doctor": "node --import tsx scripts/doctor.ts",
+    "host:build": "bash node-host/build.sh",
+    "host:test": "cd node-host && go test -race ./...",
     "test:live": "node --import tsx scripts/live-acceptance.ts",
     "test": "node --import tsx --test tests/*.test.ts",
     "format": "prettier --write .",

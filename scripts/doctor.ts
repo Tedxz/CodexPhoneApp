@@ -7,6 +7,8 @@ import { loadConfig } from '../server/config.js';
 import { SftpTransfer, SshTunnel } from '../server/ssh.js';
 import { AgyAdapter } from '../server/agy.js';
 import { agyLaunchOptions, probeAgyDirectory } from '../server/targets.js';
+import { inspectNodeHost } from '../server/node-host-deploy.js';
+import { HostAcpTransport } from '../server/node-host-transport.js';
 
 const execFileAsync = promisify(execFile);
 let failures = 0;
@@ -181,18 +183,31 @@ async function main() {
   for (const target of config.sshTargets ?? []) {
     if (targetId && targetId !== target.id) continue;
     if (target.backend === 'agy') {
-      console.log(`\n机器 ${target.name} (${target.id})：启动临时 ACP 进程，仅握手与查询列表`);
-      const adapter = new AgyAdapter({
-        ...agyLaunchOptions(target),
-        loadRateLimits: undefined,
-        loadPreviews: undefined,
-        loadMessageTimes: undefined,
-      });
+      console.log(`\n机器 ${target.name} (${target.id})：检查接入服务，临时 ACP 仅握手与查询列表`);
+      let adapter: AgyAdapter | undefined;
       try {
+        const options = {
+          ...agyLaunchOptions(target),
+          loadRateLimits: undefined,
+          loadPreviews: undefined,
+          loadMessageTimes: undefined,
+        };
+        if (target.transport !== 'ssh-stdio') {
+          const installation = await inspectNodeHost(target);
+          report(
+            'OK',
+            `${target.id} Node Host`,
+            `版本 ${installation.version}，协议 ${installation.protocol}；只读检查，不部署或更新`,
+          );
+          if (installation.updateDeferred)
+            report('WARN', `${target.id} Node Host`, '更新等待现有请求完成');
+          options.transportFactory = () => new HostAcpTransport({ config: target, installation });
+        }
+        adapter = new AgyAdapter(options);
         await adapter.connect();
         const result = await adapter.listThreads({ includePreviews: false });
         report('OK', `${target.id} ACP`, `握手成功，会话列表返回 ${result.data.length} 条`);
-        report('OK', `${target.id} 会话控制`, '使用网关托管的 ACP 进程；未接管其他终端的活跃任务');
+        report('OK', `${target.id} 会话控制`, '仅验证本次 ACP 通道；未接管其他终端的活跃任务');
         for (const project of target.projects) {
           report(
             (await probeAgyDirectory(target, project.path)) ? 'OK' : 'FAIL',
@@ -203,7 +218,7 @@ async function main() {
       } catch (error) {
         report('FAIL', `${target.id} ACP`, error instanceof Error ? error.message : '连接失败');
       } finally {
-        adapter.close();
+        adapter?.close();
       }
       continue;
     }
