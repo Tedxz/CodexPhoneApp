@@ -86,8 +86,16 @@ export interface SnapshotCursor {
   seq: number;
 }
 
+export interface HistoryItemVersion { id: string; hash: string }
+export interface HistorySyncCursor { revision: string; items: HistoryItemVersion[] }
+export interface HistoryDelta { baseRevision: string; order: string[] }
+export interface HistoryCache { savedAt: number }
+
 export interface ThreadSnapshot {
   thread: ThreadSummary;
+  history?: HistorySyncCursor;
+  delta?: HistoryDelta;
+  cache?: HistoryCache;
   items: ConversationItem[];
   contextUser?: ConversationItem;
   nextCursor: string | null;

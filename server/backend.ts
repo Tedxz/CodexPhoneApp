@@ -23,4 +23,10 @@ export type BackendAdapter = Pick<
   | 'updatePermissions'
   | 'respond'
 > &
-  Pick<EventEmitter, 'on' | 'off' | 'emit'>;
+  Pick<EventEmitter, 'on' | 'off' | 'emit'> & {
+    /** Explicit recovery only; ordinary subscription must not force a full replay. */
+    refreshSnapshot?: (threadId: string) => Promise<import('../shared/protocol.js').ThreadSnapshot>;
+    /** Lightweight external-change validation for a currently watched session. */
+    checkHistory?: (threadId: string) => void;
+    invalidateCatalog?: () => void;
+  };

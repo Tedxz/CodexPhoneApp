@@ -127,6 +127,15 @@ export interface PermissionOptions {
   profiles: PermissionProfileOption[];
   message?: string;
 }
+export interface HistoryItemVersion {
+  id: string;
+  hash: string;
+}
+/** Content-addressed tail window; independent of a live connection's event cursor. */
+export interface HistorySyncCursor {
+  revision: string;
+  items: HistoryItemVersion[];
+}
 export interface ThreadSnapshot {
   thread: ThreadSummary;
   readOnly?: boolean;
@@ -140,6 +149,11 @@ export interface ThreadSnapshot {
   metadata?: ThreadMetadata;
   warning?: string;
   eventCursor?: { epoch: string; seq: number };
+  history?: HistorySyncCursor;
+  /** Only items that changed are present; order defines the resulting window. */
+  delta?: { baseRevision: string; order: string[] };
+  /** Display-only persisted history, never current authority or pending requests. */
+  cache?: { savedAt: number };
 }
 export interface ModelOption {
   id: string;

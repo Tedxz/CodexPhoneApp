@@ -12,6 +12,9 @@ import { normalizeThreadName } from './codex.js';
 import type { BackendAdapter } from './backend.js';
 import { TargetManager, type TargetRuntime } from './targets.js';
 import { GatewayDiagnostics } from './diagnostics.js';
+import { HistoryStore } from './history-store.js';
+import { CatalogCache } from './catalog-cache.js';
+import { historyReply } from './history-reply.js';
 import { creationProjects, manualWorkspacePath } from './creation-projects.js';
 import { diagnosticOperation, utf8Bytes } from '../shared/diagnostics.js';
 import type {
@@ -72,6 +75,23 @@ export function createGateway(
   const auth = new AuthStore(config.dataDir);
   const limiter = new PairingLimiter();
   const diagnostics = new GatewayDiagnostics();
+  const historyStore = new HistoryStore(config.dataDir);
+  const catalogs = new CatalogCache(config.dataDir);
+  // A reused target ID must not reveal history from a different backend/account.
+  const cacheScopes = new Map(
+    targets.all().map((target) => [
+      target.id,
+      createHash('sha256')
+        .update(
+          JSON.stringify([
+            config.publicUrl,
+            target.id,
+            config.sshTargets?.find((entry) => entry.id === target.id) ?? config.socketPath,
+          ]),
+        )
+        .digest('hex'),
+    ]),
+  );
   let closing = false;
   const origins = new Set(config.allowedOrigins);
   const hosts = new Set(config.allowedOrigins.map((x) => new URL(x).host));
@@ -88,6 +108,7 @@ export function createGateway(
       legacy: boolean;
       busy: number;
       alive: boolean;
+      threadId?: string;
     }
   >();
   const rpcCache = new Map<
@@ -155,6 +176,24 @@ export function createGateway(
       eventCursor: { ...cursors.get(target.id)! },
     };
   }
+  function rememberedSnapshot(snapshot: ThreadSnapshot, target: TargetRuntime): ThreadSnapshot {
+    const canonical = historyReply(snapshotForBrowser(snapshot, target, false));
+    void historyStore.put(cacheScopes.get(target.id)!, canonical).catch(() => {});
+    return canonical;
+  }
+  function legacySnapshot(snapshot: ThreadSnapshot): ThreadSnapshot {
+    const item = (value: ConversationItem): ConversationItem => ({
+      ...value,
+      images: value.images?.map((url) =>
+        url.replace('/api/v1/targets/local/uploads/', '/api/v1/uploads/'),
+      ),
+    });
+    return historyReply({
+      ...snapshot,
+      items: snapshot.items.map(item),
+      ...(snapshot.contextUser ? { contextUser: item(snapshot.contextUser) } : {}),
+    });
+  }
   function send(ws: WebSocket, message: unknown): number {
     if (ws.readyState !== WebSocket.OPEN) return 0;
     if (ws.bufferedAmount > 2 * 1024 * 1024) {
@@ -186,6 +225,20 @@ export function createGateway(
     let backendConnected = target.connection.connected;
     diagnostics.backend(target.id, backendConnected);
     const onEvent = (event: GatewayEvent) => {
+      if (
+        event.type === 'thread.changed' ||
+        event.type === 'turn.completed' ||
+        event.type === 'connection'
+      )
+        catalogs.invalidate(cacheScopes.get(target.id)!);
+      void historyStore
+        .event(
+          cacheScopes.get(target.id)!,
+          event.type === 'item.updated'
+            ? { ...event, item: itemForBrowser(event.item, target, false) }
+            : event,
+        )
+        .catch(() => {});
       if (event.type === 'connection' && backendConnected !== target.connection.connected) {
         backendConnected = target.connection.connected;
         diagnostics.backend(target.id, backendConnected);
@@ -338,37 +391,92 @@ export function createGateway(
             ...(!legacy ? { target: targetSummary(target) } : {}),
           });
         }
+        const previewMatch = /^\/api\/v1\/threads\/([^/]+)$/.exec(path);
+        if (
+          method === 'GET' &&
+          previewMatch &&
+          url.searchParams.get('preview') === '1' &&
+          !url.searchParams.has('cursor')
+        ) {
+          const cached = await historyStore.get(
+            cacheScopes.get(target.id)!,
+            decodeURIComponent(previewMatch[1]),
+          );
+          if (cached) return json(res, 200, legacy ? legacySnapshot(cached) : cached);
+        }
+        const catalogQuery =
+          path === '/api/v1/workspaces'
+            ? { kind: 'workspaces' }
+            : path === '/api/v1/threads'
+              ? {
+                  kind: 'threads',
+                  cursor: url.searchParams.get('cursor') || undefined,
+                  search: url.searchParams.get('search')?.slice(0, 200) || undefined,
+                  cwd: url.searchParams.get('cwd') ?? undefined,
+                }
+              : undefined;
+        if (
+          method === 'GET' &&
+          catalogQuery &&
+          url.searchParams.get('indexed') === '1' &&
+          url.searchParams.get('force') !== '1'
+        ) {
+          const cached = await catalogs.peek(cacheScopes.get(target.id)!, catalogQuery);
+          if (cached) return json(res, 200, cached);
+        }
         if (method === 'GET' && /^\/api\/v1\/(workspaces|models|threads(?:\/[^/]+)?)$/.test(path))
           requireBackend(target);
+        if (method === 'GET' && catalogQuery && url.searchParams.get('force') === '1')
+          codex.invalidateCatalog?.();
         if (path === '/api/v1/workspaces' && method === 'GET')
-          return json(res, 200, {
-            data: await codex.listWorkspaces(url.searchParams.get('indexed') === '1'),
-          });
+          return json(
+            res,
+            200,
+            await catalogs.read(
+              cacheScopes.get(target.id)!,
+              { kind: 'workspaces' },
+              url.searchParams.get('indexed') === '1',
+              async () => ({
+                data: await codex.listWorkspaces(url.searchParams.get('indexed') === '1'),
+              }),
+              url.searchParams.get('force') === '1',
+            ),
+          );
         if (path === '/api/v1/threads' && method === 'GET')
           return json(
             res,
             200,
-            await codex.listThreads({
-              cursor: url.searchParams.get('cursor') || undefined,
-              search: url.searchParams.get('search')?.slice(0, 200) || undefined,
-              cwd: url.searchParams.get('cwd') ?? undefined,
-              ...(url.searchParams.get('indexed') === '1' ? { indexed: true } : {}),
-            }),
-          );
-        const threadMatch = /^\/api\/v1\/threads\/([^/]+)$/.exec(path);
-        if (threadMatch && method === 'GET')
-          return json(
-            res,
-            200,
-            snapshotForBrowser(
-              await codex.snapshot(
-                decodeURIComponent(threadMatch[1]),
-                url.searchParams.get('cursor') || undefined,
-              ),
-              target,
-              legacy,
+            await catalogs.read(
+              cacheScopes.get(target.id)!,
+              {
+                kind: 'threads',
+                cursor: url.searchParams.get('cursor') || undefined,
+                search: url.searchParams.get('search')?.slice(0, 200) || undefined,
+                cwd: url.searchParams.get('cwd') ?? undefined,
+              },
+              url.searchParams.get('indexed') === '1',
+              () =>
+                codex.listThreads({
+                  cursor: url.searchParams.get('cursor') || undefined,
+                  search: url.searchParams.get('search')?.slice(0, 200) || undefined,
+                  cwd: url.searchParams.get('cwd') ?? undefined,
+                  ...(url.searchParams.get('indexed') === '1' ? { indexed: true } : {}),
+                }),
+              url.searchParams.get('force') === '1',
             ),
           );
+        const threadMatch = /^\/api\/v1\/threads\/([^/]+)$/.exec(path);
+        if (threadMatch && method === 'GET') {
+          const id = decodeURIComponent(threadMatch[1]);
+          const cursor = url.searchParams.get('cursor') || undefined;
+          const snapshot =
+            !cursor && url.searchParams.get('force') === '1' && codex.refreshSnapshot
+              ? await codex.refreshSnapshot(id)
+              : await codex.snapshot(id, cursor);
+          if (cursor) return json(res, 200, snapshotForBrowser(snapshot, target, legacy));
+          const response = rememberedSnapshot(snapshot, target);
+          return json(res, 200, legacy ? legacySnapshot(response) : response);
+        }
         if (path === '/api/v1/models' && method === 'GET')
           return json(res, 200, { data: await codex.models() });
         const permissionOptionsMatch = /^\/api\/v1\/threads\/([^/]+)\/permission-options$/.exec(
@@ -495,7 +603,15 @@ export function createGateway(
       if (clients.size >= 12) throw new HttpError(429, '连接数过多');
       wss.handleUpgrade(req, socket, head, (ws) => {
         const openedAt = Date.now();
-        const client = { device, token, target, legacy, busy: 0, alive: true };
+        const client = {
+          device,
+          token,
+          target,
+          legacy,
+          busy: 0,
+          alive: true,
+          threadId: undefined as string | undefined,
+        };
         clients.set(ws, client);
         diagnostics.record(device.id, target.id, {
           at: openedAt,
@@ -538,8 +654,11 @@ export function createGateway(
           client.alive = true;
           try {
             const current = auth.touch(client.token);
-            if (current) client.device = current;
-            else ws.close(4001, 'Client revoked or expired');
+            if (current) {
+              client.device = current;
+              if (client.threadId && target.connection.connected)
+                target.codex.checkHistory?.(client.threadId);
+            } else ws.close(4001, 'Client revoked or expired');
           } catch {
             ws.close(1013, 'Authorization store busy; reconnect');
           }
@@ -588,30 +707,16 @@ export function createGateway(
               rpcCache.set(cacheKey, cached);
             }
             const result = await cached.promise;
+            if (method === 'thread.subscribe' && typeof params.threadId === 'string')
+              client.threadId = params.threadId;
             // Cache one canonical result so a retry across legacy/scoped local
             // connections cannot execute a mutation twice or return the wrong URL namespace.
             const response =
               legacy && (method === 'thread.subscribe' || method === 'thread.create')
-                ? {
-                    ...(result as ThreadSnapshot),
-                    items: (result as ThreadSnapshot).items.map((item) => ({
-                      ...item,
-                      images: item.images?.map((url) =>
-                        url.replace('/api/v1/targets/local/uploads/', '/api/v1/uploads/'),
-                      ),
-                    })),
-                    ...((result as ThreadSnapshot).contextUser
-                      ? {
-                          contextUser: {
-                            ...(result as ThreadSnapshot).contextUser!,
-                            images: (result as ThreadSnapshot).contextUser!.images?.map((url) =>
-                              url.replace('/api/v1/targets/local/uploads/', '/api/v1/uploads/'),
-                            ),
-                          },
-                        }
-                      : {}),
-                  }
-                : result;
+                ? legacySnapshot(result as ThreadSnapshot)
+                : method === 'thread.subscribe'
+                  ? historyReply(result as ThreadSnapshot, params.history)
+                  : result;
             const bytes = send(ws, { id, result: response });
             diagnostics.record(client.device.id, target.id, {
               at: Date.now(),
@@ -670,11 +775,11 @@ export function createGateway(
     if (method === 'thread.subscribe') {
       if (p.retryWrite !== undefined && typeof p.retryWrite !== 'boolean')
         throw new HttpError(400, 'retryWrite 必须为布尔值');
-      return snapshotForBrowser(
-        await codex.subscribe(text(p.threadId, '会话 ID'), p.retryWrite === true),
-        target,
-        false,
-      );
+      if (p.forceRefresh !== undefined && typeof p.forceRefresh !== 'boolean')
+        throw new HttpError(400, 'forceRefresh 必须为布尔值');
+      const threadId = text(p.threadId, '会话 ID');
+      if (p.forceRefresh === true) await codex.refreshSnapshot?.(threadId);
+      return rememberedSnapshot(await codex.subscribe(threadId, p.retryWrite === true), target);
     }
     if (method === 'thread.create') {
       if (
@@ -883,6 +988,7 @@ export function createGateway(
       diagnostics.clear();
       wss.close();
       await targets.close();
+      await Promise.all([historyStore.close(), catalogs.flush()]);
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };

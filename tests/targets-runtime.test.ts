@@ -303,6 +303,7 @@ function agyFixture(
   previewSpawner?: CommandSpawner,
   messageTimeSpawner?: CommandSpawner,
   hostEnsure?: TargetManagerOptions['ensureNodeHost'],
+  historyRevisionSpawner?: CommandSpawner,
 ) {
   const dir = mkdtempSync(join(tmpdir(), 'phone-agy-target-'));
   const local = new FakeAdapter();
@@ -332,6 +333,7 @@ function agyFixture(
       quotaSpawner,
       previewSpawner,
       messageTimeSpawner,
+      historyRevisionSpawner,
       ensureNodeHost: hostEnsure,
       tunnelFactory() {
         tunnelCalls++;
@@ -570,6 +572,34 @@ test('agy target message-time reads use the selected SSH target and abort on shu
   });
   try {
     const reading = f.adapterOptions.loadMessageTimes!('01234567-1234-1234-1234-0123456789ab');
+    const rejected = assert.rejects(reading);
+    await f.manager.close();
+    await rejected;
+    assert.equal(kills, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('agy target history revision reads are scoped and abort when the target closes', async () => {
+  let kills = 0;
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    kill() {
+      kills++;
+      return true;
+    },
+  });
+  const f = agyFixture(undefined, undefined, undefined, undefined, (command, args) => {
+    assert.equal(command, 'ssh');
+    assert.equal(args.at(-2), agyRemote.sshHost);
+    assert.ok(args.at(-1)!.includes('codex-phone-agy-steps-v1'));
+    return child as unknown as ChildProcess;
+  });
+  try {
+    const reading = f.adapterOptions.loadHistoryRevision!('01234567-1234-1234-1234-0123456789ab');
     const rejected = assert.rejects(reading);
     await f.manager.close();
     await rejected;

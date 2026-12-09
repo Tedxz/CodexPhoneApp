@@ -19,6 +19,7 @@ import type {
   WorkspaceSummary,
 } from '../shared/protocol';
 import type { ActivityRow } from '../shared/activity-groups';
+import { historyCursor, sha256 } from '../shared/history-sync';
 
 // Execute the actual pure ArkTS source and the transport against native API
 // doubles. This exercises wire behavior while device/SDK checks cover ArkTS.
@@ -1717,7 +1718,11 @@ interface NativeAppStore {
   draftLoading: boolean;
   loading: boolean;
   syncGeneration: number;
-  syncSnapshot(cursor?: string, retryWrite?: boolean): Promise<void>;
+  syncSnapshot(cursor?: string, retryWrite?: boolean, forceRefresh?: boolean): Promise<void>;
+  refreshPage(): Promise<void>;
+  canEditDraft: boolean;
+  catalogCache: { put(scope: string, query: string, encoded: string): void };
+  restoreListCache(): void;
   snapshotCache: {
     put(scope: string, snapshot: ThreadSnapshot): void;
     get(scope: string, threadId: string): ThreadSnapshot | undefined;
@@ -3769,7 +3774,10 @@ test('Harmony unread activity clears only after a foreground authoritative snaps
     assert.equal(store.threads[0].status, 'active');
     assert.equal(store.isThreadUnread(store.threads[0]), true, 'Running and unread can coexist');
     const cached = { ...snapshot('cached', 1), thread: historical };
-    store.snapshotCache.put(JSON.stringify(['server-a', 'local', 'https://example.com']), cached);
+    store.snapshotCache.put(
+      JSON.stringify(['server-a', 'local', 'https://example.com', sha256(`codex_phone=${token}`)]),
+      cached,
+    );
     responses.command = () => pending.promise;
     opening = store.chooseThread('thread');
     assert.equal(store.previewOnly, true);
@@ -5186,7 +5194,10 @@ test('Harmony opens read-only history, refreshes without requesting a writer and
     assert.equal(store.readOnly, true);
     assert.deepEqual(commands, [
       { method: 'thread.subscribe', params: { threadId: 'thread' } },
-      { method: 'thread.subscribe', params: { threadId: 'thread' } },
+      {
+        method: 'thread.subscribe',
+        params: { threadId: 'thread', history: historyCursor(snapshot('history 1', 1).items) },
+      },
     ]);
   } finally {
     store.dispose();
@@ -7290,7 +7301,7 @@ test('Harmony submits question options and free text under their question IDs an
     assert.equal(subscribed, 2);
     assert.deepEqual(commands[2], {
       method: 'thread.subscribe',
-      params: { threadId: 'thread' },
+      params: { threadId: 'thread', history: historyCursor(waiting.items) },
     });
     assert.deepEqual(answers[0], { id: 'colour', answers: ['Green'] });
   } finally {
@@ -9224,7 +9235,10 @@ test('Harmony cached conversations show immediately as previews, gate actions an
     },
   ];
   cached.metadata = { permissions: { updatedAt: 1, approvalPolicy: 'never' } };
-  store.snapshotCache.put(JSON.stringify(['', 'local', 'https://example.com']), cached);
+  store.snapshotCache.put(
+    JSON.stringify(['', 'local', 'https://example.com', sha256(`codex_phone=${token}`)]),
+    cached,
+  );
   const pending = deferred<string>();
   const commands: string[] = [];
   let historyReads = 0;
@@ -9375,7 +9389,7 @@ test('Harmony a failed authoritative subscription preserves a cached preview wit
   activate();
   store.activeTargetId = 'local';
   store.snapshotCache.put(
-    JSON.stringify(['', 'local', 'https://example.com']),
+    JSON.stringify(['', 'local', 'https://example.com', sha256(`codex_phone=${token}`)]),
     snapshot('cached reply', 2),
   );
   responses.command = async () => {
@@ -9401,7 +9415,12 @@ test('Harmony preview caches remain scoped and logout clears cached conversation
     activate();
     store.activeServerId = 'server';
     store.activeTargetId = 'local';
-    const scope = JSON.stringify(['server', 'local', 'https://example.com']);
+    const scope = JSON.stringify([
+      'server',
+      'local',
+      'https://example.com',
+      sha256(`codex_phone=${token}`),
+    ]);
     store.snapshotCache.put(scope, snapshot('private cached body', 2));
     if (changed === 'server') store.activeServerId = 'other';
     else if (changed === 'target') store.activeTargetId = 'other';
@@ -9415,7 +9434,12 @@ test('Harmony preview caches remain scoped and logout clears cached conversation
       pending.resolve(JSON.stringify(snapshot('current scope reply', 4)));
       await opening;
       await store.forget();
-      assert.equal(store.snapshotCache.get(scope, 'thread'), undefined);
+      if (changed === 'server')
+        assert.ok(
+          store.snapshotCache.get(scope, 'thread'),
+          'logging out of another server preserves this authorization partition',
+        );
+      else assert.equal(store.snapshotCache.get(scope, 'thread'), undefined);
       assert.equal(store.snapshot, undefined);
     } finally {
       pending.resolve(JSON.stringify(snapshot('current scope reply', 4)));
@@ -9860,5 +9884,498 @@ test('Harmony queued text is drained before selection, target exit and disposal 
   } finally {
     store.dispose();
     context.mock.timers.reset();
+  }
+});
+
+test('Harmony incremental replies reconstruct authoritative deletions and order without resurrecting cached tail', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeTargetId = 'local';
+  const first = snapshot('unchanged', 1);
+  first.items.push(
+    { ...first.items[0], id: 'removed', text: 'gone' },
+    { ...first.items[0], id: 'edited', text: 'before' },
+  );
+  first.history = historyCursor(first.items);
+  const next = snapshot('unchanged', 2);
+  next.items = [
+    { ...first.items[2], text: 'after' },
+    first.items[0],
+    { ...first.items[0], id: 'new', text: 'added' },
+  ];
+  next.history = historyCursor(next.items);
+  let reads = 0;
+  responses.command = async (method, raw) => {
+    assert.equal(method, 'thread.subscribe');
+    reads++;
+    const params = JSON.parse(raw);
+    if (reads === 1) {
+      assert.equal(params.history, undefined);
+      return JSON.stringify(first);
+    }
+    assert.deepEqual(params.history, first.history);
+    return JSON.stringify({
+      ...next,
+      items: [next.items[0], next.items[2]],
+      delta: { baseRevision: first.history!.revision, order: next.items.map((item) => item.id) },
+    });
+  };
+  try {
+    await store.chooseThread('thread');
+    await store.syncSnapshot();
+    assert.equal(reads, 2);
+    assert.deepEqual(
+      store.snapshot!.items.map((item) => [item.id, item.text]),
+      [
+        ['edited', 'after'],
+        ['message', 'unchanged'],
+        ['new', 'added'],
+      ],
+    );
+    assert.equal(store.ready, true);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony corrupt incremental replies fall back once without replaying commands and manual recovery is explicit', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeTargetId = 'local';
+  const first = snapshot('first', 1);
+  first.history = historyCursor(first.items);
+  let reads = 0;
+  responses.command = async (method, raw) => {
+    assert.equal(method, 'thread.subscribe');
+    reads++;
+    const p = JSON.parse(raw);
+    if (reads === 1) return JSON.stringify(first);
+    if (reads === 2) {
+      assert.ok(p.history);
+      assert.equal(p.forceRefresh, undefined);
+      return JSON.stringify({
+        ...first,
+        items: [],
+        delta: { baseRevision: 'wrong', order: ['message'] },
+      });
+    }
+    if (reads === 3) {
+      assert.equal(p.history, undefined);
+      assert.equal(p.forceRefresh, undefined);
+      return JSON.stringify(first);
+    }
+    assert.equal(p.forceRefresh, true);
+    assert.equal(p.history, undefined);
+    return JSON.stringify(first);
+  };
+  try {
+    await store.chooseThread('thread');
+    await store.syncSnapshot();
+    assert.equal(reads, 3);
+    await store.refreshPage();
+    assert.equal(reads, 4);
+    assert.equal(store.snapshot!.items[0].text, 'first');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony saved history permits local drafting while authoritative access is pending', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeTargetId = 'local';
+  const scope = JSON.stringify([
+    '',
+    'local',
+    'https://example.com',
+    sha256(`codex_phone=${token}`),
+  ]);
+  store.snapshotCache.put(scope, snapshot('saved', 1));
+  const pending = deferred<string>();
+  responses.command = () => pending.promise;
+  const opening = store.chooseThread('thread');
+  try {
+    await tick();
+    assert.equal(store.canEditDraft, true);
+    assert.equal(store.ready, false);
+    store.setDraft('compose without waiting');
+    assert.equal(store.draft, 'compose without waiting');
+    pending.resolve(JSON.stringify(snapshot('latest', 4)));
+    await opening;
+    assert.equal(store.draft, 'compose without waiting');
+    assert.equal(store.ready, true);
+  } finally {
+    pending.resolve(JSON.stringify(snapshot('latest', 4)));
+    await opening;
+    store.dispose();
+  }
+});
+
+test('Harmony ignores resync for a different conversation without triggering current history reads', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  let reads = 0;
+  responses.command = async (_method, raw) => {
+    reads++;
+    const value = snapshot('current', reads);
+    value.thread.id = JSON.parse(raw).threadId;
+    return JSON.stringify(value);
+  };
+  try {
+    await store.chooseThread('thread');
+    const before = reads;
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 20,
+      event: { type: 'resync', threadId: 'other' },
+    });
+    await tick();
+    assert.equal(reads, before);
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 21,
+      event: { type: 'resync', threadId: 'thread' },
+    });
+    await tick();
+    assert.equal(reads, before + 1);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony app-private replica storage survives a restart and serialized purge cannot resurrect old content', async () => {
+  const files = new Map<string, string>();
+  const handles = new Map<number, string>();
+  let handle = 0;
+  const writePaths: string[] = [];
+  const fileIo = {
+    OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4 },
+    stat: async (path: string) => {
+      const value = files.get(path);
+      if (value === undefined) throw Error('missing');
+      return { size: Buffer.byteLength(value) };
+    },
+    readText: async (path: string) => files.get(path)!,
+    open: async (path: string) => {
+      const fd = ++handle;
+      handles.set(fd, path);
+      return { fd };
+    },
+    write: async (fd: number, value: string) => {
+      writePaths.push(handles.get(fd)!);
+      files.set(handles.get(fd)!, value);
+    },
+    fsync: async () => {},
+    close: async () => {},
+    unlink: async (path: string) => {
+      files.delete(path);
+    },
+    rename: async (from: string, to: string) => {
+      files.set(to, files.get(from)!);
+      files.delete(from);
+    },
+  };
+  const kits = new Map<string, object>([['@kit.CoreFileKit', { fileIo }]]);
+  interface HistoryCache {
+    put(scope: string, value: ThreadSnapshot): void;
+    get(scope: string, id: string): ThreadSnapshot | undefined;
+    clearServer(id: string): void;
+  }
+  interface Catalog {
+    put(scope: string, query: string, value: string): void;
+    get(scope: string, query: string): string | undefined;
+    clearServer(id: string): void;
+  }
+  interface Store {
+    restore(): Promise<void>;
+    flush(): Promise<void>;
+  }
+  const History = nativeModule<{ SnapshotCache: new () => HistoryCache }>(
+    'model/SnapshotCache',
+    kits,
+  ).SnapshotCache;
+  const Catalog = nativeModule<{ CatalogCache: new () => Catalog }>(
+    'model/CatalogCache',
+    kits,
+  ).CatalogCache;
+  const Store = nativeModule<{
+    ConversationCacheStore: new (path: string, history: HistoryCache, catalog: Catalog) => Store;
+  }>('transport/ConversationCacheStore', kits).ConversationCacheStore;
+  const history = new History();
+  const catalog = new Catalog();
+  const store = new Store('/private', history, catalog);
+  const scope = '["server","target","origin","auth"]';
+  history.put(scope, snapshot('persisted', 1));
+  catalog.put(scope, 'workspaces', '{"data":[]}');
+  await store.flush();
+  const initialWrites = writePaths.length;
+  await store.flush();
+  assert.equal(
+    writePaths.length,
+    initialWrites,
+    'unchanged entries and manifest are not rewritten',
+  );
+  history.put(scope, snapshot('persisted updated', 2));
+  await store.flush();
+  assert.equal(
+    writePaths
+      .slice(initialWrites)
+      .filter((path) => !path.endsWith('/conversation-cache-v2.json.tmp')).length,
+    1,
+    'only the changed conversation body is written, not the catalog',
+  );
+  const restoredHistory = new History();
+  const restoredCatalog = new Catalog();
+  await new Store('/private', restoredHistory, restoredCatalog).restore();
+  assert.equal(restoredHistory.get(scope, 'thread')!.items[0].text, 'persisted updated');
+  assert.equal(restoredHistory.get(scope, 'thread')!.readOnly, true);
+  assert.equal(restoredCatalog.get(scope, 'workspaces'), '{"data":[]}');
+  const pending = store.flush();
+  history.clearServer('server');
+  catalog.clearServer('server');
+  await store.flush();
+  await pending;
+  const purged = new History();
+  await new Store('/private', purged, new Catalog()).restore();
+  assert.equal(purged.get(scope, 'thread'), undefined);
+  assert.deepEqual(
+    [...files.keys()],
+    ['/private/conversation-cache-v2.json'],
+    'purge removes all body files after committing the empty manifest',
+  );
+});
+
+test('Harmony invalid control recovery never retries and invalid full refresh retries only a normal read', async () => {
+  for (const retryWrite of [false, true]) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    store.screen = 'chat';
+    store.selected = 'thread';
+    store.snapshot = { ...snapshot('known', 1), readOnly: true };
+    const commands: { retryWrite?: boolean; forceRefresh?: boolean; history?: unknown }[] = [];
+    responses.command = async (_method, raw) => {
+      const params = JSON.parse(raw);
+      commands.push(params);
+      if (commands.length === 1)
+        return JSON.stringify({
+          ...snapshot('invalid', 2),
+          delta: { baseRevision: 'invalid', order: ['message'] },
+        });
+      assert.equal(params.retryWrite, undefined);
+      assert.equal(params.forceRefresh, undefined);
+      assert.equal(params.history, undefined);
+      return JSON.stringify(snapshot('recovered', 3));
+    };
+    try {
+      if (retryWrite) await assert.rejects(store.syncSnapshot(undefined, true), /接管响应校验失败/);
+      else await store.syncSnapshot(undefined, false, true);
+      assert.equal(commands.length, retryWrite ? 1 : 2);
+      if (!retryWrite) assert.equal(store.snapshot!.items[0].text, 'recovered');
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony returning to a target shows its saved list before bootstrap finishes', async () => {
+  const { store, responses, context } = mockedStore();
+  responses.workspaces = async () => ({
+    data: [{ cwd: '/cached', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+  });
+  let opening: Promise<void> | undefined;
+  const boot = deferred<Bootstrap>();
+  try {
+    await store.initialize(context);
+    await store.chooseTarget('server-a', 'local');
+    assert.equal(store.workspaces[0].cwd, '/cached');
+    await store.showServers();
+    responses.bootstrap = () => boot.promise;
+    opening = store.chooseTarget('server-a', 'local');
+    await tick();
+    assert.equal(store.screen, 'threads');
+    assert.equal(store.workspaces[0]?.cwd, '/cached');
+    assert.equal(store.boot, undefined);
+    boot.resolve(connectedBootstrap());
+    await opening;
+  } catch (error) {
+    throw error;
+  } finally {
+    boot.resolve(connectedBootstrap());
+    await opening;
+    store.dispose();
+  }
+});
+
+test('Harmony keeps older pages only while the fresh canonical pagination version still matches', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeTargetId = 'local';
+  const first = snapshot('tail', 1);
+  first.nextCursor = 'version-1:older';
+  first.history = historyCursor(first.items);
+  let reads = 0;
+  responses.command = async () => {
+    reads++;
+    return JSON.stringify(
+      reads === 1
+        ? first
+        : {
+            ...first,
+            eventCursor: { epoch: 'epoch', seq: reads },
+            nextCursor: reads === 2 ? 'version-1:older' : 'version-2:older',
+            items: [],
+            delta: {
+              baseRevision: first.history!.revision,
+              order: first.items.map((item) => item.id),
+            },
+          },
+    );
+  };
+  responses.snapshot = async () => ({
+    ...first,
+    items: [{ ...first.items[0], id: 'older', text: 'older page' }],
+    history: undefined,
+    nextCursor: null,
+  });
+  try {
+    await store.chooseThread('thread');
+    await store.loadOlder();
+    assert.deepEqual(
+      store.snapshot!.items.map((item) => item.id),
+      ['older', 'message'],
+    );
+    await store.syncSnapshot();
+    assert.deepEqual(
+      store.snapshot!.items.map((item) => item.id),
+      ['older', 'message'],
+    );
+    await store.syncSnapshot();
+    assert.deepEqual(
+      store.snapshot!.items.map((item) => item.id),
+      ['message'],
+      'new pagination generation invalidates the old prefix',
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony malformed saved catalog data is a miss and never interrupts a valid live refresh', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeTargetId = 'local';
+  const scope = JSON.stringify([
+    '',
+    'local',
+    'https://example.com',
+    sha256(`codex_phone=${token}`),
+  ]);
+  try {
+    store.mode = 'all';
+    store.catalogCache.put(
+      scope,
+      JSON.stringify(['threads', '', null]),
+      '{"data":[{"id":"bad","cwd":"/project"}],"nextCursor":null}',
+    );
+    assert.doesNotThrow(() => store.restoreListCache());
+    assert.deepEqual(store.threads, []);
+    responses.threads = async () => ({ data: [snapshot('live', 1).thread], nextCursor: null });
+    await store.loadList();
+    assert.equal((store.threads as import('../shared/protocol').ThreadSummary[])[0].title, 'Test');
+    store.mode = 'workspaces';
+    store.workspace = null;
+    store.catalogCache.put(
+      scope,
+      'workspaces',
+      '{"data":[{"cwd":"/bad","threadCount":"many","activeCount":1,"updatedAt":1,"visibilityThreads":{}}]}',
+    );
+    assert.doesNotThrow(() => store.restoreListCache());
+    assert.deepEqual(store.workspaces, []);
+    responses.workspaces = async () => ({
+      data: [{ cwd: '/live', threadCount: 1, activeCount: 0, updatedAt: 1 }],
+    });
+    await store.loadList();
+    assert.equal(
+      (store.workspaces as import('../shared/protocol').WorkspaceSummary[])[0].cwd,
+      '/live',
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony complete workspace membership absorbs thread changes without redundant directory reads', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, calls, activate } = mockedStore();
+  activate();
+  store.mode = 'workspaces';
+  store.workspace = null;
+  const thread = snapshot('entry', 1).thread;
+  store.workspaces = [
+    {
+      cwd: thread.cwd,
+      threadCount: 1,
+      activeCount: 0,
+      updatedAt: 1,
+      visibilityThreads: [{ id: thread.id, status: 'idle', updatedAt: 1 }],
+    },
+  ];
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 1,
+      event: {
+        type: 'thread.changed',
+        thread: { ...thread, title: 'Updated preview', updatedAt: 2 },
+      },
+    });
+    context.mock.timers.tick(2000);
+    await tick();
+    assert.equal(calls.workspaceReads.length, 0);
+    assert.equal(store.threads[0].title, 'Updated preview');
+  } finally {
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony corrupt delta recovery discards older pages even when the cursor happens to match', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const first = snapshot('tail', 1);
+  first.nextCursor = 'same-cursor';
+  first.history = historyCursor(first.items);
+  let reads = 0;
+  responses.command = async () => {
+    reads++;
+    if (reads === 2)
+      return JSON.stringify({
+        ...first,
+        items: [],
+        delta: { baseRevision: 'bad', order: ['message'] },
+      });
+    return JSON.stringify({ ...first, eventCursor: { epoch: 'epoch', seq: reads } });
+  };
+  responses.snapshot = async () => ({
+    ...first,
+    items: [{ ...first.items[0], id: 'older', text: 'old prefix' }],
+    history: undefined,
+    nextCursor: null,
+  });
+  try {
+    await store.chooseThread('thread');
+    await store.loadOlder();
+    assert.equal(store.snapshot!.items.length, 2);
+    await store.syncSnapshot();
+    assert.equal(reads, 3);
+    assert.deepEqual(
+      store.snapshot!.items.map((item) => item.id),
+      ['message'],
+    );
+  } finally {
+    store.dispose();
   }
 });

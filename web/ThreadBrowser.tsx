@@ -395,6 +395,7 @@ export function ThreadBrowser({
 type WorkspaceLoader = (
   cwd: string,
   cursor?: string,
+  preview?: (page: { data: ThreadSummary[]; nextCursor: string | null }) => void,
 ) => Promise<{ data: ThreadSummary[]; nextCursor: string | null }>;
 
 export function ThreadCard({
@@ -525,9 +526,10 @@ function WorkspaceGroup({
     if (!expanded) return;
     setBusy(true);
     setError('');
-    setThreads([]);
     setCursor(null);
-    void load(item.cwd)
+    void load(item.cwd, undefined, (page) => {
+      if (version === generation.current) setThreads(page.data);
+    })
       .then((page) => {
         if (version !== generation.current) return;
         setThreads(page.data);

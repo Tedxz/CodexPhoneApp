@@ -94,8 +94,8 @@ export class GatewayApi {
     return this.parse(await this.targetJson(indexed ? '/workspaces?indexed=1' : '/workspaces')) as WorkspacePage;
   }
 
-  async snapshot(id: string, cursor?: string): Promise<ThreadSnapshot> {
-    const path = `/threads/${encodeURIComponent(id)}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''}`;
+  async snapshot(id: string, cursor?: string, preview: boolean = false): Promise<ThreadSnapshot> {
+    const path = `/threads/${encodeURIComponent(id)}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : preview ? '?preview=1' : ''}`;
     return this.parse(await this.targetJson(path)) as ThreadSnapshot;
   }
 

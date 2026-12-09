@@ -27,7 +27,9 @@ function copySnapshot(snapshot: ThreadSnapshot): ThreadSnapshot {
     warning: snapshot.warning,
     readOnly: snapshot.readOnly,
     eventCursor: snapshot.eventCursor,
-    metadata: snapshot.metadata
+    metadata: snapshot.metadata,
+    history: snapshot.history,
+    cache: snapshot.cache
   };
 }
 

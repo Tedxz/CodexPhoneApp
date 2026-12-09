@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const check = process.argv.includes('--check');
 const modules = [
+  ['shared/history-sync.ts', 'harmony/entry/src/main/ets/model/HistorySync.ets'],
   ['shared/sync.ts', 'harmony/entry/src/main/ets/model/Sync.ets'],
   ['shared/diagnostics.ts', 'harmony/entry/src/main/ets/model/Diagnostics.ets'],
   ['shared/async-questions.ts', 'harmony/entry/src/main/ets/model/AsyncQuestions.ets'],

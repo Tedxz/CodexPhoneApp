@@ -4,9 +4,12 @@ import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
-import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, ThreadSummary, ThreadPage, WorkspacePage, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
+import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, HistorySyncCursor, ThreadSummary, ThreadPage, WorkspacePage, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
 import { applyDeltaBatch, applyEvent, SnapshotTracker } from '../model/State';
 import { SnapshotCache } from '../model/SnapshotCache';
+import { CatalogCache, parseCachedThreadPage, parseCachedWorkspacePage } from '../model/CatalogCache';
+import { applyHistoryDelta, validHistoryBase, rebaseHistoryWindow, historyCursor, sha256 } from '../model/HistorySync';
+import { ConversationCacheStore } from '../transport/ConversationCacheStore';
 import { asyncAnswerText, questionsAnswered, unansweredQuestions, QuestionDismissal, parseQuestionDismissals,
   questionDismissalsKey, setQuestionDismissed, isQuestionDismissed } from '../model/AsyncQuestions';
 import { parseWorkspacePins, workspacePinsKey } from '../model/Workspaces';
@@ -27,7 +30,7 @@ import { parseConnectionInput, safeImagePath } from '../transport/Endpoint';
 import { NotificationDestination, SessionNotifications, takeNotificationDestination } from '../transport/SessionNotifications';
 
 interface ThreadCommand { threadId: string }
-interface SubscribeCommand extends ThreadCommand { retryWrite?: boolean }
+interface SubscribeCommand extends ThreadCommand { retryWrite?: boolean; history?: HistorySyncCursor; forceRefresh?: boolean }
 interface CreateCommand extends SessionSettings { projectId?: string; cwd?: string }
 interface SendCommand extends SessionSettings {
   threadId: string;
@@ -60,6 +63,10 @@ interface PermissionCommand { threadId: string; profileId: string }
 interface RenameCommand { threadId: string; name: string }
 interface RenameReply { thread: ThreadSummary }
 interface RenameSubmission { threadKey: string; name: string; status: string }
+interface NativeHistoryReply { snapshot: ThreadSnapshot; recovered: boolean }
+
+interface RuntimeHistoryBase { scope: string; encoded: string; bytes: number }
+
 interface ThreadNameUpdate {
   id: string; name: string; revision: number;
   preview?: string; previewAt?: number; previewRevision?: number;
@@ -223,6 +230,11 @@ export class AppStore {
   private selectionVersion: number = 0;
   private snapshotVersion: number = 0;
   private snapshotCache: SnapshotCache = new SnapshotCache();
+  private historyBases: Map<string, RuntimeHistoryBase> = new Map();
+  private historyBaseBytes: number = 0;
+  private catalogCache: CatalogCache = new CatalogCache();
+  private localCache: ConversationCacheStore | undefined = undefined;
+  private historySaveTimer: number = -1;
   private snapshotTask: Promise<void> | undefined = undefined;
   private snapshotTaskKey: string = '';
   private syncGeneration: number = 0;
@@ -272,6 +284,8 @@ export class AppStore {
   private foreground: () => void = () => this.onForeground();
   private background: () => void = () => {
     this.flushPendingDeltas();
+    this.rememberSnapshot();
+    void this.localCache?.flush();
     this.foregroundActive = false;
     this.invalidateForegroundReads();
     clearTimeout(this.overviewTimer);
@@ -449,6 +463,7 @@ export class AppStore {
     if (this.foregroundActive) this.visibilityTimer = setTimeout(() => this.startVisibilityClock(), 60000);
   }
   get readOnly(): boolean { return this.draftLoading || this.previewOnly || this.snapshot?.readOnly === true || this.historyOnly; }
+  get canEditDraft(): boolean { return !this.draftLoading && !!this.selected && (this.previewOnly || this.historyOnly || !this.writerReadOnly); }
   get writerReadOnly(): boolean { return this.snapshot?.readOnly === true; }
   get chatScope(): string {
     return this.screen === 'chat' && this.selected ? `${this.draftKey(this.selected)}|${this.selectionVersion}` : '';
@@ -853,6 +868,8 @@ export class AppStore {
     this.notifications.onChange = () => this.updateNotificationState();
     try {
       await this.notifications.initialize(context);
+      this.localCache = new ConversationCacheStore(context.filesDir, this.snapshotCache, this.catalogCache);
+      await this.localCache.restore();
       this.drafts = await preferences.getPreferences(context, 'codex_phone_drafts');
       try { this.browserPreferences = await preferences.getPreferences(context, 'codex_phone_browser'); }
       catch { this.notice = '无法读取路径排序设置，会话仍可正常使用。'; }
@@ -868,7 +885,10 @@ export class AppStore {
   dispose(): void {
     this.invalidateForegroundReads();
     this.flushPendingDeltas();
-    this.snapshotCache.clear();
+    this.rememberSnapshot();
+    void this.localCache?.flush();
+    clearTimeout(this.historySaveTimer);
+    this.historySaveTimer = -1;
     this.workspaceReads.clear();
     this.workspaceRefreshPending.clear();
     this.workspaceVisibility.clear();
@@ -1035,7 +1055,6 @@ export class AppStore {
   }
 
   private async replaceProfile(profile: ServerProfile, previous?: ServerProfile): Promise<void> {
-    this.snapshotCache.clear();
     if (previous && previous.id !== profile.id) await this.vault.remove(previous.id);
     this.catalogVersion++;
     const existing = this.servers.find((entry: ServerEntry) => entry.profile.id === profile.id);
@@ -1053,10 +1072,10 @@ export class AppStore {
     this.busy = true;
     try {
       await this.vault.remove(id);
-      this.snapshotCache.clear();
       this.catalogVersion++;
       this.servers = this.servers.filter((entry: ServerEntry) => entry.profile.id !== id);
       if (this.activeServerId === id) await this.leaveContext();
+      await this.clearServerCache(id);
       this.screen = 'servers';
     } catch (caught) { this.error = (caught as Error).message; }
     finally { this.busy = false; }
@@ -1091,6 +1110,8 @@ export class AppStore {
       this.pairToken = '';
       await this.replaceProfile(profile, previous);
       await this.showServers();
+      await this.clearServerCache(profile.id);
+      if (previous && previous.id !== profile.id) await this.clearServerCache(previous.id);
     } catch (caught) { if (form === this.formVersion) this.error = (caught as Error).message; }
     finally { if (form === this.formVersion) this.busy = false; }
   }
@@ -1145,6 +1166,7 @@ export class AppStore {
       entry.error = (caught as Error).message;
       if (caught instanceof GatewayError && caught.status === 401) {
         const profile = entry.profile;
+        await this.clearServerCache(profile.id);
         try { await this.vault.clear(profile.origin, api.cookie); }
         catch (failure) { entry.error = (failure as Error).message; return; }
         if (version !== this.catalogVersion || !this.servers.includes(entry)) return;
@@ -1228,6 +1250,8 @@ export class AppStore {
           this.saveThreadReadState(readKey, this.threadReadState);
       }
       if (initialThreadId && notificationVersion !== this.notificationNavigation) return;
+      this.api = api;
+      this.restoreListCache();
       await this.activate(api, initialThreadId, notificationVersion);
       if (this.api === api && switching === this.switchVersion) {
         const profile = entry.profile;
@@ -1271,7 +1295,7 @@ export class AppStore {
     this.boot = boot;
     this.deviceName = boot.device.name;
     this.newProject = boot.projects[0]?.id || '';
-    this.screen = 'threads';
+    if (this.screen !== 'chat') this.screen = 'threads';
     this.tracker.reset();
     this.connectLive(api, revision);
     if (initialThreadId) {
@@ -1280,6 +1304,12 @@ export class AppStore {
       void this.refreshRateLimits();
       void this.loadModels(api, revision);
       await this.chooseThread(initialThreadId);
+      return;
+    }
+    if (this.screen === 'chat' && this.selected) {
+      void this.refreshRateLimits();
+      void this.loadModels(api, revision);
+      if (boot.connection.connected) await this.syncSnapshot();
       return;
     }
     if (boot.connection.connected) await this.refresh(boot);
@@ -1465,6 +1495,8 @@ export class AppStore {
       const thread = event.thread;
       this.rememberThreadName(thread.id, thread.title, thread.preview, thread.updatedAt);
       this.visibilityNow = Date.now();
+      const knownWorkspace = this.workspaces.find((workspace: WorkspaceSummary) => workspace.cwd === thread.cwd);
+      const completeMembership = !!knownWorkspace?.visibilityThreads && knownWorkspace.visibilityThreads.length === knownWorkspace.threadCount;
       this.workspaceVisibility.record(thread);
       this.workspaces = this.workspaceVisibility.apply(this.workspaces);
       this.threads = [thread, ...this.threads.filter((item: ThreadSummary) => item.id !== thread.id)]
@@ -1475,14 +1507,17 @@ export class AppStore {
           .sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
       }
       this.workspacePages = this.workspacePages.slice();
-      if (this.foregroundActive && this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && this.workspaceTimer < 0) {
+      if (this.foregroundActive && this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && !completeMembership && this.workspaceTimer < 0) {
         this.workspaceTimer = setTimeout(() => {
           this.workspaceTimer = -1;
           if (this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && !this.listBusy) void this.loadList();
         }, 1500);
       }
     }
-    if (event.type === 'resync') { this.syncGeneration++; void this.refresh(); return; }
+    if (event.type === 'resync') {
+      if (event.threadId && (this.screen !== 'chat' || event.threadId !== this.selected)) return;
+      this.syncGeneration++; void this.refresh(); return;
+    }
     // Preview content carries no authority. Live events are buffered by tracker
     // above and replayed against the final snapshot, never onto an old cache.
     if (this.previewOnly) return;
@@ -1503,6 +1538,8 @@ export class AppStore {
         (event.type === 'thread.changed' && next && before && next.thread.id === this.selected &&
           threadActivityAt(next.thread) > threadActivityAt(before.thread))) this.onTimelineChanged();
       if (event.type === 'item.updated') void this.cacheImages();
+      if (event.type === 'turn.completed') this.rememberSnapshot();
+      else this.scheduleHistorySave();
     }
   }
 
@@ -1519,6 +1556,7 @@ export class AppStore {
     this.reconcileAsyncAnswers();
     this.reconcileRequestSubmissions();
     this.onTimelineChanged();
+    this.scheduleHistorySave();
   }
 
   private matches(thread: ThreadSummary): boolean {
@@ -1625,6 +1663,10 @@ export class AppStore {
     page.loadedPages = previous.loadedPages;
     page.catalogKey = previous.catalogKey;
     page.busy = true;
+    if (!previous.loadedAt && !more) {
+      const cached = this.cachedThreadPage('', cwd);
+      if (cached) page.threads = cached.data;
+    }
     this.workspacePages = this.workspacePages.filter((item: WorkspaceThreads) => item.cwd !== cwd).concat([page]);
     const revision = this.authVersion;
     const nameRevision = this.threadNameRevision;
@@ -1674,6 +1716,7 @@ export class AppStore {
       page.loadedAt = Date.now();
       page.loadedPages = (more ? previous.loadedPages : 0) + pagesRead;
       page.catalogKey = catalogKey;
+      this.rememberCatalog(this.threadQuery('', cwd), JSON.stringify({ data: page.threads, nextCursor: page.cursor || null } as ThreadPage));
     } catch (caught) {
       complete = true;
       if (!isCurrent()) return;
@@ -1704,6 +1747,7 @@ export class AppStore {
     this.threads = [];
     this.nextThreads = '';
     this.error = '';
+    this.restoreListCache();
     clearTimeout(this.searchTimer);
     if (this.screen !== 'threads' || !this.boot?.connection.connected) { this.listBusy = false; return; }
     this.listBusy = true;
@@ -1748,6 +1792,7 @@ export class AppStore {
         complete = true;
         if (isCurrent()) {
           this.workspaces = this.workspaceVisibility.reconcile(result.data);
+          this.rememberCatalog('workspaces', JSON.stringify(result));
           this.refreshExpandedWorkspaces(refreshExpanded);
         }
       } else {
@@ -1773,6 +1818,7 @@ export class AppStore {
         const incoming = this.mergeThreadNames(result.data, this.threads, nameRevision).filter((thread: ThreadSummary) => this.matches(thread));
         this.threads = cursor ? [...this.threads, ...incoming.filter((item: ThreadSummary) => !this.threads.some((old: ThreadSummary) => old.id === item.id))] : incoming;
         this.nextThreads = result.nextCursor || '';
+        this.rememberCatalog(this.threadQuery(search, cwd), JSON.stringify({ data: this.threads, nextCursor: this.nextThreads || null } as ThreadPage));
       }
       if (isCurrent()) {
         this.foregroundRecoveryError = undefined;
@@ -1846,6 +1892,7 @@ export class AppStore {
         await saving;
         if (this.selected === id && selection === this.selectionVersion && revision === this.authVersion) {
           await this.restoreThreadDraft(id, revision, selection);
+          if (this.selected === id && selection === this.selectionVersion && revision === this.authVersion) this.draftLoading = false;
         }
       })();
       const results = await Promise.allSettled([restoring, this.syncSnapshot()]);
@@ -1876,9 +1923,83 @@ export class AppStore {
       if (this.selected !== id || selection !== this.selectionVersion || revision !== this.authVersion) return;
       this.draft = typeof draft === 'string' ? draft : '';
   }
-  private snapshotScope(): string { return JSON.stringify([this.activeServerId, this.activeTargetId, this.api?.origin || '']); }
+  private snapshotScope(): string {
+    const api = this.api;
+    return api?.cookie ? JSON.stringify([this.activeServerId, this.activeTargetId, api.origin, sha256(api.cookie)]) : '';
+  }
   private rememberSnapshot(): void {
-    if (this.snapshot && !this.previewOnly) this.snapshotCache.put(this.snapshotScope(), this.snapshot);
+    if (this.snapshot && !this.previewOnly && !this.snapshot.cache) {
+      this.snapshotCache.put(this.snapshotScope(), this.snapshot);
+      this.localCache?.schedule();
+    }
+  }
+  private removeHistoryBase(key: string): void {
+    const entry = this.historyBases.get(key);
+    if (entry) { this.historyBaseBytes -= entry.bytes; this.historyBases.delete(key); }
+  }
+  private currentHistoryBase(threadId: string): ThreadSnapshot | undefined {
+    const scope = this.snapshotScope();
+    const key = JSON.stringify([scope, threadId]);
+    const cached = this.historyBases.get(key);
+    if (!cached) return this.snapshotCache.get(scope, threadId);
+    this.historyBases.delete(key); this.historyBases.set(key, cached);
+    try { return JSON.parse(cached.encoded) as ThreadSnapshot; }
+    catch { this.removeHistoryBase(key); return this.snapshotCache.get(scope, threadId); }
+  }
+  private saveHistoryBase(snapshot: ThreadSnapshot): void {
+    if (snapshot.cache || snapshot.delta) return;
+    const scope = this.snapshotScope();
+    if (!scope) return;
+    const key = JSON.stringify([scope, snapshot.thread.id]);
+    this.removeHistoryBase(key);
+    const base: ThreadSnapshot = { thread: snapshot.thread, items: snapshot.items,
+      contextUser: snapshot.contextUser, nextCursor: snapshot.nextCursor, readOnly: true,
+      pendingRequests: [], eventCursor: snapshot.eventCursor, history: snapshot.history || historyCursor(snapshot.items) };
+    const encoded = JSON.stringify(base);
+    const bytes = encoded.length * 2;
+    if (bytes > 4 * 1024 * 1024) return;
+    while (this.historyBases.size >= 10 || this.historyBaseBytes + bytes > 16 * 1024 * 1024) {
+      const first = Array.from(this.historyBases.keys())[0];
+      if (!first) return;
+      this.removeHistoryBase(first);
+    }
+    this.historyBases.set(key, { scope: scope, encoded: encoded, bytes: bytes });
+    this.historyBaseBytes += bytes;
+  }
+  private scheduleHistorySave(): void {
+    if (this.historySaveTimer >= 0) return;
+    this.historySaveTimer = setTimeout(() => { this.historySaveTimer = -1; this.rememberSnapshot(); }, 5000);
+  }
+  private async clearServerCache(serverId: string): Promise<void> {
+    for (const key of Array.from(this.historyBases.keys())) {
+      const entry = this.historyBases.get(key);
+      if (!entry) continue;
+      try { if ((JSON.parse(entry.scope) as string[])[0] === serverId) this.removeHistoryBase(key); } catch {}
+    }
+    this.snapshotCache.clearServer(serverId);
+    this.catalogCache.clearServer(serverId);
+    await this.localCache?.flush();
+  }
+  private threadQuery(search: string, cwd?: string): string { return JSON.stringify(['threads', search, cwd === undefined ? null : cwd]); }
+  private rememberCatalog(query: string, encoded: string): void {
+    this.catalogCache.put(this.snapshotScope(), query, encoded);
+    this.localCache?.schedule();
+  }
+  private cachedThreadPage(search: string, cwd?: string): ThreadPage | undefined {
+    const encoded = this.catalogCache.get(this.snapshotScope(), this.threadQuery(search, cwd));
+    if (!encoded) return undefined;
+    return parseCachedThreadPage(encoded);
+  }
+  private restoreListCache(): void {
+    if (this.mode === 'workspaces' && this.workspace === null) {
+      const encoded = this.catalogCache.get(this.snapshotScope(), 'workspaces');
+      if (!encoded) return;
+      const page = parseCachedWorkspacePage(encoded);
+      if (page) this.workspaces = this.workspaceVisibility.apply(page.data);
+    } else {
+      const cached = this.cachedThreadPage(this.search.trim().slice(0, 200), this.mode === 'workspaces' && this.workspace !== null ? this.workspace : undefined);
+      if (cached) this.threads = cached.data.filter((thread: ThreadSummary) => this.matches(thread));
+    }
   }
   private confirmedSnapshot(incoming: ThreadSnapshot, preview?: ThreadSnapshot): ThreadSnapshot {
     const previewCursor = preview?.eventCursor;
@@ -1886,13 +2007,13 @@ export class AppStore {
     if (!preview || !previewCursor || !finalCursor || previewCursor.epoch !== finalCursor.epoch || previewCursor.seq <= finalCursor.seq) return incoming;
     return { thread: preview.thread, items: preview.items, contextUser: preview.contextUser,
       nextCursor: preview.nextCursor, settings: preview.settings, warning: preview.warning,
-      eventCursor: previewCursor, metadata: preview.metadata, readOnly: incoming.readOnly,
+      eventCursor: previewCursor, metadata: preview.metadata, history: preview.history, readOnly: incoming.readOnly,
       pendingRequests: incoming.readOnly ? [] : preview.pendingRequests };
   }
   backToThreads(): void { this.flushPendingDeltas(); this.rememberSnapshot(); this.screen = 'threads'; void this.refresh(); }
-  private syncSnapshot(cursor?: string, retryWrite: boolean = false): Promise<void> {
-    if (retryWrite) this.syncGeneration++;
-    if (cursor || retryWrite) return this.readSnapshot(cursor, retryWrite);
+  private syncSnapshot(cursor?: string, retryWrite: boolean = false, forceRefresh: boolean = false): Promise<void> {
+    if (retryWrite || forceRefresh) this.syncGeneration++;
+    if (cursor || retryWrite || forceRefresh) return this.readSnapshot(cursor, retryWrite, forceRefresh);
     const key = `${this.authVersion}:${this.selectionVersion}:${this.syncGeneration}:${this.selected}`;
     if (this.snapshotTask && this.snapshotTaskKey === key) return this.snapshotTask;
     const task = this.readSnapshot().finally(() => {
@@ -1902,7 +2023,7 @@ export class AppStore {
     this.snapshotTaskKey = key;
     return task;
   }
-  private async readSnapshot(cursor?: string, retryWrite: boolean = false): Promise<void> {
+  private async readSnapshot(cursor?: string, retryWrite: boolean = false, forceRefresh: boolean = false): Promise<void> {
     const id = this.selected;
     if (!id || !this.client) return;
     if (!cursor && this.retryingWrite && !retryWrite) return;
@@ -1913,13 +2034,14 @@ export class AppStore {
     const client = this.client;
     const api = this.api!;
     const startedAt = Date.now();
+    const historyBase = this.currentHistoryBase(id);
     const isCurrent = (): boolean => this.selected === id && revision === this.authVersion && selection === this.selectionVersion && syncGeneration === this.syncGeneration && client === this.client && (cursor !== undefined || version === this.snapshotVersion);
     let finished = false;
     let previewTimer: number = -1;
     let historyRequest: Promise<ThreadSnapshot> | undefined = undefined;
     let preview: ThreadSnapshot | undefined = undefined;
     const history = (): Promise<ThreadSnapshot> => {
-      if (!historyRequest) historyRequest = api.snapshot(id);
+      if (!historyRequest) historyRequest = api.snapshot(id, undefined, true);
       return historyRequest;
     };
     // Slow attachment/resume must not hold the entire message screen hostage.
@@ -1953,9 +2075,15 @@ export class AppStore {
     diagnosticLog.record({ at: startedAt, layer: 'sync', action: 'snapshot', outcome: 'start', operation: 'snapshot' });
     let incoming: ThreadSnapshot | undefined;
     let historyOnly = false;
+    let recovered = false;
     try {
       try {
-        incoming = cursor ? await api.snapshot(id, cursor) : await this.subscribeSnapshot(id, revision, selection, retryWrite);
+        if (cursor) incoming = await api.snapshot(id, cursor);
+        else {
+          const reply = await this.subscribeSnapshot(id, revision, selection, retryWrite, forceRefresh, historyBase);
+          incoming = reply?.snapshot;
+          recovered = reply?.recovered === true;
+        }
       } catch (caught) {
         if (cursor || retryWrite || !(caught instanceof LiveReadError)) throw caught as Error;
         if (!isCurrent()) return;
@@ -1967,10 +2095,13 @@ export class AppStore {
       if (!isCurrent()) return;
       if (incoming.thread.id !== id) throw new Error('会话响应不匹配，请重新同步。');
       incoming = this.confirmedSnapshot(incoming, preview);
+      if (incoming.cache) historyOnly = true;
+      if (!cursor) this.saveHistoryBase(incoming);
       const firstSnapshot = this.snapshot?.thread.id !== id;
       const wasPreview = this.previewOnly;
       this.flushPendingDeltas();
-      this.snapshot = this.tracker.reconcile(wasPreview ? undefined : this.snapshot, incoming, cursor !== undefined);
+      const retained = wasPreview || forceRefresh || recovered ? undefined : !cursor && incoming.history ? rebaseHistoryWindow(this.snapshot, historyBase, incoming) : this.snapshot;
+      this.snapshot = this.tracker.reconcile(retained, incoming, cursor !== undefined);
       if (wasPreview) this.settings = this.snapshot.settings || {};
       if (!cursor) { this.previewOnly = false; this.loading = false; this.rememberSnapshot(); }
       this.seedNotifications(incoming);
@@ -1979,7 +2110,7 @@ export class AppStore {
       this.reconcileRequestSubmissions();
       if (!cursor) {
         this.historyOnly = historyOnly;
-        this.lastSyncedAt = Date.now();
+        this.lastSyncedAt = incoming.cache?.savedAt ?? Date.now();
         this.syncFailed = false;
         this.foregroundRecoveryError = undefined;
         if (this.error === this.syncError) this.error = '';
@@ -2007,14 +2138,31 @@ export class AppStore {
     }
   }
 
-  private async subscribeSnapshot(id: string, revision: number, selection: number, retryWrite: boolean = false): Promise<ThreadSnapshot | undefined> {
+  private async subscribeSnapshot(id: string, revision: number, selection: number, retryWrite: boolean = false, forceRefresh: boolean = false, savedBase?: ThreadSnapshot): Promise<NativeHistoryReply | undefined> {
     const client = this.client;
     if (!client) return undefined;
-    const params: SubscribeCommand = retryWrite ? { threadId: id, retryWrite: true } : { threadId: id };
+    const base = savedBase;
+    const params: SubscribeCommand = { threadId: id, retryWrite: retryWrite || undefined,
+      forceRefresh: forceRefresh || undefined, history: !forceRefresh && base && validHistoryBase(base) ? base.history : undefined };
     for (let attempt = 0; attempt < 3; attempt++) {
       if (revision !== this.authVersion || selection !== this.selectionVersion || id !== this.selected || client !== this.client) return undefined;
       try {
-        return JSON.parse(await client.command('thread.subscribe', JSON.stringify(params))) as ThreadSnapshot;
+        let reply = JSON.parse(await client.command('thread.subscribe', JSON.stringify(params))) as ThreadSnapshot;
+        if (revision !== this.authVersion || selection !== this.selectionVersion || id !== this.selected || client !== this.client) return undefined;
+        let expanded = applyHistoryDelta(base, reply);
+        let recovered = false;
+        if (!expanded) {
+          if (retryWrite) throw new Error('接管响应校验失败，请刷新核对状态后再操作。');
+          // Only a normal read is retried, never control recovery or a second full refresh.
+          params.history = undefined;
+          params.forceRefresh = undefined;
+          recovered = true;
+          reply = JSON.parse(await client.command('thread.subscribe', JSON.stringify(params))) as ThreadSnapshot;
+          if (revision !== this.authVersion || selection !== this.selectionVersion || id !== this.selected || client !== this.client) return undefined;
+          expanded = applyHistoryDelta(undefined, reply);
+        }
+        if (!expanded) throw new LiveReadError('增量校验失败，请重新同步会话。');
+        return { snapshot: expanded, recovered: recovered };
       } catch (caught) {
         if (revision !== this.authVersion || selection !== this.selectionVersion || id !== this.selected || client !== this.client) return undefined;
         const error = caught as Error;
@@ -2027,6 +2175,13 @@ export class AppStore {
       }
     }
     return undefined;
+  }
+  async refreshPage(): Promise<void> {
+    if (this.screen !== 'chat' || !this.selected) { await this.refresh(); return; }
+    const revision = this.authVersion;
+    const selection = this.selectionVersion;
+    try { await this.syncSnapshot(undefined, false, true); }
+    catch (caught) { if (revision === this.authVersion && selection === this.selectionVersion) await this.fail(caught as Error); }
   }
   async tryResumeEditing(): Promise<void> {
     if (this.previewOnly || !this.writerReadOnly || !this.live || !this.boot?.connection.connected || !this.client || this.retryingWrite) return;
@@ -2050,7 +2205,7 @@ export class AppStore {
   }
 
   setDraft(value: string): void {
-    if (this.readOnly) return;
+    if (!this.canEditDraft) return;
     this.draft = value;
     clearTimeout(this.draftTimer);
     this.draftTimer = setTimeout(() => { void this.flushDraft(); }, 400);
@@ -2542,11 +2697,12 @@ export class AppStore {
     catch (caught) { if (this.authVersion === expected) this.error = (caught as Error).message; }
   }
   private async forget(): Promise<void> {
-    this.snapshotCache.clear();
+    const serverId = this.activeServerId;
     this.switchVersion++;
     const origin = this.api?.origin;
     const cookie = this.api?.cookie;
     await this.leaveContext();
+    await this.clearServerCache(serverId);
     const revision = this.authVersion;
     if (origin) {
       await this.vault.clear(origin, cookie);
@@ -2564,7 +2720,9 @@ export class AppStore {
   private async leaveContext(): Promise<void> {
     this.invalidateForegroundReads();
     this.flushPendingDeltas();
-    this.snapshotCache.clear();
+    this.rememberSnapshot();
+    clearTimeout(this.historySaveTimer);
+    this.historySaveTimer = -1;
     const draftSaved = this.flushDraft();
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
     this.authVersion++;

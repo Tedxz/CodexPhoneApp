@@ -26,9 +26,16 @@ import type {
 } from '../shared/protocol';
 import { api, ApiError, LiveClient, LiveCommandError } from './api';
 import { describeSync } from '../shared/sync';
+import { validHistoryBase, rebaseHistoryWindow } from '../shared/history-sync';
+import {
+  browserCacheStorage,
+  PersistentWorkspaceCache,
+  type CachedCatalog,
+} from './persistent-cache';
 import { sanitizeDiagnosticReport } from '../shared/diagnostics';
 import { diagnostics } from './diagnostics';
 import { readLatestSnapshot, SnapshotReads } from './sync';
+import { readIncrementalHistory } from './history-read';
 import {
   SnapshotPreviewCache,
   snapshotPreview,
@@ -117,6 +124,9 @@ interface BrowserQuery {
   search: string;
 }
 const initialBrowserQuery: BrowserQuery = { mode: 'all', workspace: null, search: '' };
+const catalogQueryKey = (query: BrowserQuery) =>
+  JSON.stringify([query.mode, query.workspace, query.search.trim().slice(0, 200)]);
+const cachedOwnerKey = 'codex-phone:history-owner:v1';
 const timeLabel = (time: number) =>
   time
     ? new Intl.DateTimeFormat('zh-CN', {
@@ -268,7 +278,16 @@ function TargetWorkspace({
     [targetScope],
   );
   const loadWorkspaceThreads = useCallback(
-    (cwd: string, cursor?: string) => {
+    (
+      cwd: string,
+      cursor?: string,
+      preview?: (page: { data: ThreadSummary[]; nextCursor: string | null }) => void,
+    ) => {
+      const key = catalogQueryKey({ mode: 'workspaces', workspace: cwd, search: '' });
+      if (!cursor) {
+        const saved = durableCache.current?.catalog(key);
+        if (saved?.threads) preview?.({ data: saved.threads, nextCursor: null });
+      }
       const nameRevision = threadNameTracker.current.revision;
       const params = new URLSearchParams({ cwd });
       if (cursor) params.set('cursor', cursor);
@@ -277,6 +296,8 @@ function TargetWorkspace({
       ).then((result) => {
         const data = threadNameTracker.current.reconcile(result.data, nameRevision);
         setThreadNames(threadNameTracker.current.values());
+        if (!cursor)
+          durableCache.current?.putCatalog(key, { threads: data, nextCursor: result.nextCursor });
         return { ...result, data };
       });
     },
@@ -301,6 +322,7 @@ function TargetWorkspace({
   const authRevision = useRef(0);
   const refreshTask = useRef<Promise<void> | null>(null);
   const refreshAgain = useRef(false);
+  const refreshForce = useRef(false);
   const refreshForChat = useRef(false);
   const [boot, setBoot] = useState<Bootstrap | null>(null);
   const [checked, setChecked] = useState(false);
@@ -324,6 +346,20 @@ function TargetWorkspace({
   const [previewOnly, setPreviewOnly] = useState(false);
   const previewOnlyRef = useRef(false);
   const previewCache = useRef(new SnapshotPreviewCache());
+  const durableCache = useRef<PersistentWorkspaceCache | null>(null);
+  const canonicalHistory = useRef(new Map<string, ThreadSnapshot>());
+  const rememberHistory = useCallback((value: ThreadSnapshot) => {
+    if (value.delta) return;
+    previewCache.current.put(value);
+    const base = previewCache.current.get(value.thread.id);
+    if (!value.cache && validHistoryBase(value))
+      canonicalHistory.current.set(value.thread.id, structuredClone(value));
+    else if (!canonicalHistory.current.has(value.thread.id) && base && validHistoryBase(base))
+      canonicalHistory.current.set(value.thread.id, base);
+    while (canonicalHistory.current.size > 10)
+      canonicalHistory.current.delete(canonicalHistory.current.keys().next().value!);
+    durableCache.current?.putSnapshot(value);
+  }, []);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | undefined>();
   const [genericOutcomeUnknown, setOutcomeUnknown] = useState(false);
   const [creationOutcomeUnknown, setCreationOutcomeUnknown] = useState(false);
@@ -333,6 +369,8 @@ function TargetWorkspace({
   const [nextThreads, setNextThreads] = useState<string | null>(null);
   const [browserQuery, setBrowserQuery] = useState<BrowserQuery>(initialBrowserQuery);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
+  const workspacesRef = useRef(workspaces);
+  workspacesRef.current = workspaces;
   const workspaceVisibility = useRef(new WorkspaceVisibilityTracker());
   const [listBusy, setListBusy] = useState(false);
   const [listError, setListError] = useState('');
@@ -614,7 +652,10 @@ function TargetWorkspace({
   };
   const invalidateWorkspace = useCallback(() => {
     notifications.deactivate();
+    if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
     previewCache.current.clear();
+    canonicalHistory.current.clear();
+    durableCache.current?.close();
     snapshotReadGeneration.current++;
     snapshotReads.current.clear();
     previewOnlyRef.current = false;
@@ -639,7 +680,7 @@ function TargetWorkspace({
     permissionOptionsVersion.current++;
     requestErrorOwner.current = null;
     asyncErrorOwner.current = null;
-  }, [targetScope, notifications]);
+  }, [targetScope, notifications, rememberHistory]);
   useEffect(() => {
     const storageChanged = (event: StorageEvent) => {
       if (event.key !== null && event.key !== questionDismissalsKey(location.origin, targetId))
@@ -674,6 +715,17 @@ function TargetWorkspace({
     onChooseTarget(id);
   };
   const clearSession = useCallback(() => {
+    const stored = durableCache.current;
+    if (stored) void stored.revoke();
+    else {
+      try {
+        const owner = localStorage.getItem(cachedOwnerKey);
+        if (owner) void browserCacheStorage.removeOwner(owner).catch(() => {});
+      } catch {}
+    }
+    try {
+      localStorage.removeItem(cachedOwnerKey);
+    } catch {}
     invalidateWorkspace();
     refreshTask.current = null;
     refreshAgain.current = false;
@@ -712,15 +764,29 @@ function TargetWorkspace({
     setCreating(false);
   }, [commitSnapshot, invalidateWorkspace]);
 
+  useEffect(() => {
+    const revokedElsewhere = (event: StorageEvent) => {
+      if (
+        event.key === cachedOwnerKey &&
+        event.oldValue &&
+        event.oldValue === durableCache.current?.owner &&
+        event.newValue !== event.oldValue
+      )
+        clearSession();
+    };
+    window.addEventListener('storage', revokedElsewhere);
+    return () => window.removeEventListener('storage', revokedElsewhere);
+  }, [clearSession]);
+
   const syncSnapshot = useCallback(
-    (retryWrite = false): Promise<ThreadSnapshot | undefined> => {
+    (retryWrite = false, forceRefresh = false): Promise<ThreadSnapshot | undefined> => {
       const id = selected.current;
       const revision = authRevision.current;
       const selection = selectionRevision.current;
       const connection = client.current;
       if (!id || !connection || (!retryWrite && restoringThread.current?.threadId === id))
         return Promise.resolve(undefined);
-      if (retryWrite) snapshotReadGeneration.current++;
+      if (retryWrite || forceRefresh) snapshotReadGeneration.current++;
       const generation = snapshotReadGeneration.current;
       return snapshotReads.current.run(
         JSON.stringify([id, revision, selection, generation]),
@@ -745,13 +811,27 @@ function TargetWorkspace({
           });
           try {
             let historyPreview: ThreadSnapshot | undefined;
+            let syncedBase: ThreadSnapshot | undefined;
             const result = await readLatestSnapshot(
-              () =>
-                connection.command<ThreadSnapshot>('thread.subscribe', {
-                  threadId: id,
-                  ...(retryWrite ? { retryWrite: true } : {}),
-                }),
-              () => targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(id)}`),
+              async () => {
+                const candidate =
+                  canonicalHistory.current.get(id) ?? durableCache.current?.snapshot(id);
+                const read = await readIncrementalHistory(
+                  (options) =>
+                    connection.command<ThreadSnapshot>('thread.subscribe', {
+                      threadId: id,
+                      ...options,
+                    }),
+                  candidate,
+                  isCurrent,
+                  retryWrite,
+                  forceRefresh,
+                );
+                syncedBase = read.base;
+                rememberHistory(read.snapshot);
+                return read.snapshot;
+              },
+              () => targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(id)}?preview=1`),
               isCurrent,
               retryWrite,
               !retryWrite && (!snapshotRef.current || previewOnlyRef.current)
@@ -776,15 +856,23 @@ function TargetWorkspace({
             );
             const incoming = confirmedSnapshot(result.snapshot, historyPreview);
             const confirmed = tracker.current.reconcile(
-              previewOnlyRef.current ? null : snapshotRef.current,
+              incoming.history
+                ? (rebaseHistoryWindow(
+                    previewOnlyRef.current ? undefined : (snapshotRef.current ?? undefined),
+                    syncedBase,
+                    incoming,
+                  ) ?? null)
+                : previewOnlyRef.current
+                  ? null
+                  : snapshotRef.current,
               incoming,
             );
             previewOnlyRef.current = false;
             setPreviewOnly(false);
             commitSnapshot(confirmed);
             notifications.seed(incoming);
-            setHistoryOnly(result.historyOnly);
-            setLastSyncedAt(Date.now());
+            setHistoryOnly(result.historyOnly || !!incoming.cache);
+            setLastSyncedAt(incoming.cache ? undefined : Date.now());
             setSyncFailed(false);
             const recoveredError = syncError.current;
             // A successful read settles read failures, never an unrelated uncertain submission.
@@ -825,20 +913,39 @@ function TargetWorkspace({
         },
       );
     },
-    [commitSnapshot, targetApi, notifications, clearSession],
+    [commitSnapshot, targetApi, notifications, clearSession, rememberHistory],
   );
   const loadThreads = useCallback(
     async (cursor?: string) => {
       const version = ++loadListVersion.current;
       const nameRevision = threadNameTracker.current.revision;
       const query = browserQueryRef.current;
+      const cacheKey = catalogQueryKey(query);
+      let complete = false;
+      const showCached = (saved?: CachedCatalog) => {
+        if (complete || version !== loadListVersion.current || cursor || !saved) return;
+        if (query.mode === 'workspaces' && query.workspace === null && saved.workspaces)
+          setWorkspaces(workspaceVisibility.current.apply(saved.workspaces));
+        else if (saved.threads) {
+          setThreads(saved.threads.filter((thread) => threadMatchesScope(thread, query)));
+          setNextThreads(null);
+        }
+      };
+      showCached(durableCache.current?.catalog(cacheKey));
+      const store = durableCache.current;
+      void store?.ready.then(() => {
+        if (store === durableCache.current) showCached(store.catalog(cacheKey));
+      });
       setListBusy(true);
       setListError('');
       try {
         if (query.mode === 'workspaces' && query.workspace === null) {
           const result = await targetApi<{ data: WorkspaceSummary[] }>('/workspaces');
-          if (version === loadListVersion.current)
+          complete = true;
+          if (version === loadListVersion.current) {
             setWorkspaces(workspaceVisibility.current.reconcile(result.data));
+            durableCache.current?.putCatalog(cacheKey, { workspaces: result.data });
+          }
         } else {
           const params = new URLSearchParams({ search: query.search.trim().slice(0, 200) });
           if (query.mode === 'workspaces' && query.workspace !== null)
@@ -847,6 +954,7 @@ function TargetWorkspace({
           const result = await targetApi<{ data: ThreadSummary[]; nextCursor: string | null }>(
             `/threads?${params}`,
           );
+          complete = true;
           if (version !== loadListVersion.current) return;
           const data = threadNameTracker.current
             .reconcile(result.data, nameRevision)
@@ -858,12 +966,18 @@ function TargetWorkspace({
               : data,
           );
           setNextThreads(result.nextCursor);
+          if (!cursor)
+            durableCache.current?.putCatalog(cacheKey, {
+              threads: data,
+              nextCursor: result.nextCursor,
+            });
         }
       } catch (e) {
         if (version !== loadListVersion.current) return;
         if (e instanceof ApiError && e.status === 401) clearSession();
         else setListError(describeError(e));
       } finally {
+        complete = true;
         if (version === loadListVersion.current) setListBusy(false);
       }
     },
@@ -895,13 +1009,14 @@ function TargetWorkspace({
     setListBusy(!!boot?.connection.connected);
   };
   const refresh = useCallback(
-    function runRefresh(): Promise<void> {
+    function runRefresh(forceRefresh = false): Promise<void> {
       const chatVisible =
         !!selected.current &&
         (mobileChatRef.current || window.matchMedia('(min-width: 701px)').matches);
       // An old catalog refresh must not hold up a newly opened/reconnected chat.
       if (refreshTask.current && (!chatVisible || refreshForChat.current)) {
         refreshAgain.current = true;
+        refreshForce.current ||= forceRefresh;
         return refreshTask.current;
       }
       const revision = authRevision.current;
@@ -915,7 +1030,7 @@ function TargetWorkspace({
       const pending = (async () => {
         let state: Bootstrap;
         try {
-          state = await targetApi<Bootstrap>('/bootstrap');
+          state = await targetApi<Bootstrap>('/bootstrap?projects=0');
         } catch (error) {
           if (!bootstrapCurrent()) throw new StaleTargetRequest();
           setSyncFailed(!!selected.current);
@@ -932,7 +1047,7 @@ function TargetWorkspace({
         if (state.connection.connected) {
           if (chatVisible) {
             if (selection !== selectionRevision.current) return;
-            await syncSnapshot();
+            await syncSnapshot(false, forceRefresh);
             return;
           }
           const results = await Promise.allSettled([
@@ -954,7 +1069,9 @@ function TargetWorkspace({
             refreshTask.current = null;
             if (refreshAgain.current && revision === authRevision.current) {
               refreshAgain.current = false;
-              void runRefresh().catch(setFailure);
+              const force = refreshForce.current;
+              refreshForce.current = false;
+              void runRefresh(force).catch(setFailure);
             }
           }
         })
@@ -965,7 +1082,7 @@ function TargetWorkspace({
   );
   useEffect(() => {
     let active = true;
-    targetApi<Bootstrap>('/bootstrap')
+    targetApi<Bootstrap>('/bootstrap?projects=0')
       .then((state) => identifyBrowserSession(state, browserIdentity))
       .then((result) => {
         if (!active) return;
@@ -974,7 +1091,7 @@ function TargetWorkspace({
       })
       .catch((e) => {
         if (!active) return;
-        if (e instanceof ApiError && e.status === 401) setAuthRequired(true);
+        if (e instanceof ApiError && e.status === 401) clearSession();
         else setFailure(e);
       })
       .finally(() => {
@@ -983,7 +1100,53 @@ function TargetWorkspace({
     return () => {
       active = false;
     };
-  }, [browserIdentity, targetApi]);
+  }, [browserIdentity, targetApi, clearSession]);
+  useEffect(() => {
+    if (!boot?.device.id) return;
+    const owner = JSON.stringify([location.origin, boot.device.id, boot.device.createdAt]);
+    try {
+      const previous = localStorage.getItem(cachedOwnerKey);
+      if (previous && previous !== owner)
+        void browserCacheStorage.removeOwner(previous).catch(() => {});
+      localStorage.setItem(cachedOwnerKey, owner);
+    } catch {}
+    const store = new PersistentWorkspaceCache(
+      owner,
+      JSON.stringify([owner, targetId]),
+      browserCacheStorage,
+    );
+    durableCache.current = store;
+    const version = loadListVersion.current;
+    void store.ready.then(() => {
+      if (store !== durableCache.current || version !== loadListVersion.current) return;
+      const query = browserQueryRef.current;
+      const saved = store.catalog(catalogQueryKey(query));
+      if (query.mode === 'workspaces' && query.workspace === null && saved?.workspaces)
+        setWorkspaces(workspaceVisibility.current.apply(saved.workspaces));
+      else if (saved?.threads)
+        setThreads(saved.threads.filter((thread) => threadMatchesScope(thread, query)));
+    });
+    const flush = () => {
+      if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
+      void store.flush();
+    };
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      flush();
+      store.close();
+      if (durableCache.current === store) durableCache.current = null;
+    };
+  }, [boot?.device.id, boot?.device.createdAt, targetId, rememberHistory]);
+  useEffect(() => {
+    if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
+  }, [
+    snapshot?.thread.id,
+    snapshot?.thread.status,
+    snapshot?.items.length,
+    previewOnly,
+    rememberHistory,
+  ]);
   useEffect(() => {
     if (!boot?.device.id || !boot.connection.connected) return;
     let active = true;
@@ -1096,6 +1259,7 @@ function TargetWorkspace({
             if (event.connection.connected) void refresh().catch(setFailure);
           }
           if (event.type === 'thread.changed') {
+            durableCache.current?.updateThread(event.thread);
             threadNameTracker.current.record(event.thread);
             setThreadNames(threadNameTracker.current.values());
             if (nameChanges.current.observe(event.thread.id, event.thread.title))
@@ -1106,7 +1270,15 @@ function TargetWorkspace({
               updateVisibleThreads(current, event.thread, browserQueryRef.current),
             );
             const query = browserQueryRef.current;
-            if (query.mode === 'workspaces' && query.workspace === null && !workspaceRefresh) {
+            const knownWorkspace = workspacesRef.current.find(
+              (item) => item.cwd === event.thread.cwd,
+            );
+            if (
+              query.mode === 'workspaces' &&
+              query.workspace === null &&
+              !knownWorkspace?.visibilityThreads &&
+              !workspaceRefresh
+            ) {
               workspaceRefresh = setTimeout(() => {
                 workspaceRefresh = undefined;
                 const latest = browserQueryRef.current;
@@ -1115,6 +1287,7 @@ function TargetWorkspace({
             }
           }
           if (event.type === 'resync') {
+            if (event.threadId && event.threadId !== selected.current) return;
             snapshotReadGeneration.current++;
             snapshotReads.current.clear();
             void refresh().catch(setFailure);
@@ -1250,8 +1423,7 @@ function TargetWorkspace({
     setUploading(false);
     setOlderBusy(false);
     if (selected.current) {
-      if (snapshotRef.current && !previewOnlyRef.current)
-        previewCache.current.put(snapshotRef.current);
+      if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
       attachmentDrafts.current.set(selected.current, attachments);
       notifications.snapshotFailed(selected.current);
     }
@@ -1260,7 +1432,9 @@ function TargetWorkspace({
     snapshotRequestVersion.current++;
     setContextPromptId(null);
     selected.current = id;
-    const cached = previewCache.current.get(id);
+    const cached = previewCache.current.get(id) ?? durableCache.current?.snapshot(id) ?? null;
+    if (!canonicalHistory.current.has(id) && cached && validHistoryBase(cached))
+      canonicalHistory.current.set(id, cached);
     previewOnlyRef.current = true;
     setPreviewOnly(true);
     setHistoryOnly(false);
@@ -1280,6 +1454,17 @@ function TargetWorkspace({
     nearBottom.current = true;
     const generation = snapshotReadGeneration.current;
     try {
+      const store = durableCache.current;
+      if (!cached && store) {
+        await store.ready;
+        if (selection !== selectionRevision.current || revision !== authRevision.current) return;
+        const restored = store.snapshot(id);
+        if (restored && previewOnlyRef.current) {
+          if (!canonicalHistory.current.has(id)) canonicalHistory.current.set(id, restored);
+          commitSnapshot(restored, true);
+          setLoading(false);
+        }
+      }
       await syncSnapshot();
     } catch (e) {
       setFailure(e);
@@ -2221,7 +2406,7 @@ function TargetWorkspace({
               aria-label="刷新状态"
               onClick={() => {
                 setError('');
-                void refresh().catch(setFailure);
+                void refresh(true).catch(setFailure);
                 void onRefreshTargets();
               }}
             >
@@ -2598,7 +2783,7 @@ function TargetWorkspace({
                       }
                       applyPermissions={(profileId) => void changePermissions(profileId)}
                       refresh={() => {
-                        void syncSnapshot().catch(setFailure);
+                        void syncSnapshot(false, true).catch(setFailure);
                         void loadPermissionOptions();
                       }}
                     />

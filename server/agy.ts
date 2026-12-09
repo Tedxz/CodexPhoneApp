@@ -81,6 +81,14 @@ interface Session {
   previewRevision: number;
   previewReadAt: number;
   catalogUpdatedAt: number;
+  lastUsedAt: number;
+  historyCheckedAt: number;
+  historyRevision?: string;
+  historyDirty: boolean;
+  historyCheck?: Promise<void>;
+  historyBaselineRead?: Promise<void>;
+  timeHydrationNeeded: boolean;
+  contentVersion: number;
 }
 interface PromptReceipt {
   item: ConversationItem;
@@ -112,6 +120,13 @@ export interface AgyAdapterOptions {
   loadRateLimits?: () => Promise<RateLimitsSnapshot>;
   loadPreviews?: (threadIds: string[]) => Promise<Record<string, string>>;
   loadMessageTimes?: (threadId: string) => Promise<AgyMessageTimeHistory>;
+  /** Fingerprint of committed step content, independent of catalog access timestamps. */
+  loadHistoryRevision?: (threadId: string) => Promise<string | undefined>;
+  /** Test/configuration knobs; neither expires a completed transcript. */
+  catalogMaxAgeMs?: number;
+  historyCheckIntervalMs?: number;
+  maxTranscriptBytes?: number;
+  now?: () => number;
   /** HTTP callers must finish before the existing phone's five-second deadline. */
   rateLimitWaitMs?: number;
   transportFactory?: () => AcpTransport;
@@ -135,7 +150,9 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private agentCapabilities: Obj = {};
   private modelCache?: { at: number; value: ModelOption[] };
   private modelRead?: Promise<ModelOption[]>;
-  private catalogRead?: { generation: number; promise: Promise<Session[]> };
+  private catalogRead?: { generation: number; revision: number; promise: Promise<Session[]> };
+  private catalogRevision = 0;
+  private catalogCache?: { generation: number; at: number; sessions: Session[] };
   private rateLimitCache?: {
     at: number;
     data: RateLimitsSnapshot;
@@ -153,6 +170,9 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   };
   constructor(private readonly options: AgyAdapterOptions) {
     super();
+  }
+  private now(): number {
+    return this.options.now?.() ?? Date.now();
   }
   get connection(): ConnectionState {
     return { ...this._connection };
@@ -252,6 +272,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     this.modelCache = undefined;
     this.modelRead = undefined;
     this.catalogRead = undefined;
+    this.catalogCache = undefined;
     this.rateLimitCache = undefined;
     this.rateLimitRead = undefined;
     this.previewQueue.clear();
@@ -263,6 +284,11 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       session.loaded = false;
       session.writable = false;
       session.loading = false;
+      session.historyRevision = undefined;
+      session.historyCheckedAt = 0;
+      session.historyDirty = false;
+      session.historyCheck = undefined;
+      session.historyBaselineRead = undefined;
       session.promptCount = 0;
       session.echo = [];
       for (const prompt of session.prompts) {
@@ -411,6 +437,11 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         previewRevision: 0,
         previewReadAt: 0,
         catalogUpdatedAt: 0,
+        lastUsedAt: this.now(),
+        historyCheckedAt: 0,
+        historyDirty: false,
+        timeHydrationNeeded: true,
+        contentVersion: 0,
       };
       this.sessions.set(id, session);
     }
@@ -424,6 +455,12 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.catalogUpdatedAt = updated;
         // A local confirmed prompt may be newer than a delayed catalog row.
         if (updated > session.thread.updatedAt) session.previewReadAt = 0;
+        // A catalog timestamp is only a hint. Validate actual step content;
+        // touching a session's access time must never invalidate its transcript.
+        if (session.loaded && !session.loading) {
+          session.historyCheckedAt = 0;
+          this.checkHistory(id);
+        }
       }
       session.thread.updatedAt = Math.max(session.thread.updatedAt, updated);
     }
@@ -431,17 +468,37 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     if (raw.parentSessionId || meta.parentSessionId) session.thread.isSubagent = true;
     return session;
   }
-  private async catalog(): Promise<Session[]> {
+  private async catalog(indexed = false): Promise<Session[]> {
     await this.connect();
     const generation = this.generation;
-    if (this.catalogRead?.generation === generation) return this.catalogRead.promise;
-    const promise = this.readCatalog(generation).finally(() => {
-      if (this.catalogRead?.promise === promise) this.catalogRead = undefined;
-    });
-    this.catalogRead = { generation, promise };
+    const revision = this.catalogRevision;
+    const cached = this.catalogCache;
+    if (
+      cached?.generation === generation &&
+      (indexed ||
+        (this.now() >= cached.at &&
+          this.now() - cached.at < (this.options.catalogMaxAgeMs ?? 30_000)))
+    )
+      return cached.sessions;
+    if (this.catalogRead?.generation === generation && this.catalogRead.revision === revision)
+      return this.catalogRead.promise;
+    const promise = this.readCatalog(generation, revision)
+      .then((sessions) => {
+        if (generation === this.generation && revision === this.catalogRevision)
+          this.catalogCache = { generation, at: this.now(), sessions };
+        return sessions;
+      })
+      .finally(() => {
+        if (this.catalogRead?.promise === promise) this.catalogRead = undefined;
+      });
+    this.catalogRead = { generation, revision, promise };
     return promise;
   }
-  private async readCatalog(generation: number): Promise<Session[]> {
+  invalidateCatalog(): void {
+    this.catalogRevision++;
+    this.catalogCache = undefined;
+  }
+  private async readCatalog(generation: number, revision: number): Promise<Session[]> {
     const found: Session[] = [];
     const seen = new Set<string>();
     let cursor: string | undefined;
@@ -450,6 +507,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       if (!Array.isArray(result.sessions))
         throw new CodexError('AGY_PROTOCOL', 'agy 会话列表格式不正确');
       if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+      // An explicit refresh supersedes an older read, including its metadata.
+      if (revision !== this.catalogRevision) return this.catalog();
       for (const raw of result.sessions) {
         const row = obj(raw);
         if (str(row.sessionId)) found.push(this.session(str(row.sessionId), row));
@@ -470,7 +529,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       includePreviews?: boolean;
     } = {},
   ): Promise<{ data: ThreadSummary[]; nextCursor: string | null }> {
-    const catalog = await this.catalog();
+    const catalog = await this.catalog(options.indexed);
     const all = catalog
       .map((s) => s.thread)
       .filter(
@@ -557,9 +616,9 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       // Missing Python, unsupported layouts, and read errors must not block lists.
     }
   }
-  async listWorkspaces(_indexed = false): Promise<WorkspaceSummary[]> {
+  async listWorkspaces(indexed = false): Promise<WorkspaceSummary[]> {
     const groups = new Map<string, WorkspaceSummary>();
-    for (const { thread: t } of await this.catalog()) {
+    for (const { thread: t } of await this.catalog(indexed)) {
       let group = groups.get(t.cwd);
       if (!group) {
         group = { cwd: t.cwd, threadCount: 0, activeCount: 0, updatedAt: 0, visibilityThreads: [] };
@@ -599,8 +658,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     const existing = this.sessions.get(id);
     const pending = this.loads.get(id);
     if (pending) return pending;
-    if (existing?.loaded && (!refresh || existing.promptCount > 0 || existing.mutating))
+    if (
+      existing?.loaded &&
+      ((!refresh && !existing.historyDirty) || this.protectedHistory(existing))
+    ) {
+      existing.lastUsedAt = this.now();
+      if (existing.timeHydrationNeeded) this.hydrateMessageTimes(existing, this.generation);
+      if (!refresh) this.checkHistory(id);
       return existing;
+    }
     const generation = this.generation;
     const task = (async () => {
       if (!existing?.thread.cwd) await this.catalog();
@@ -629,7 +695,13 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       session.streamKey = undefined;
       session.streamType = undefined;
       session.loading = true;
+      session.lastUsedAt = this.now();
+      session.timeHydrationNeeded = true;
       try {
+        // The revision must bracket the replay. A read taken only after load
+        // could otherwise bless newer external steps as the version of old text.
+        const beforeRevision = await this.readHistoryRevision(session);
+        if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
         const result = obj(
           await this.rpc(
             'session/load',
@@ -656,6 +728,21 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         for (const item of restored)
           if (item !== session.items.get(item.id)) this.put(session, item, false);
         if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+        const afterRevision = await this.readHistoryRevision(session);
+        if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+        session.historyRevision =
+          beforeRevision !== undefined && beforeRevision === afterRevision
+            ? afterRevision
+            : undefined;
+        session.historyDirty =
+          beforeRevision !== undefined &&
+          afterRevision !== undefined &&
+          beforeRevision !== afterRevision;
+        session.historyCheckedAt = this.now();
+        if (this.options.loadHistoryRevision && !session.historyRevision)
+          session.warning = session.historyDirty
+            ? '加载期间会话在其他客户端发生变化，将继续核对历史；也可手动完整同步'
+            : '历史更新校验暂不可用；当前显示已读取内容，可手动完整同步';
         this.hydrateMessageTimes(session, generation);
         this.historyPreview(session);
         return session;
@@ -692,6 +779,108 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     this.loads.set(id, task);
     return task;
   }
+  private protectedHistory(session: Session): boolean {
+    return (
+      session.promptCount > 0 ||
+      session.mutating ||
+      session.prompts.some((p) => !p.confirmed) ||
+      [...this.approvals.values()].some((a) => a.request.threadId === session.thread.id)
+    );
+  }
+  private async readHistoryRevision(session: Session): Promise<string | undefined> {
+    if (!this.options.loadHistoryRevision) return;
+    try {
+      const revision = await this.options.loadHistoryRevision(session.thread.id);
+      return typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) ? revision : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  /** Cheap, throttled validation for an actively viewed conversation. Never expires its text. */
+  checkHistory(threadId: string): void {
+    const session = this.sessions.get(threadId);
+    if (
+      !session?.loaded ||
+      session.loading ||
+      !this.options.loadHistoryRevision ||
+      this.stopped ||
+      !this._connection.connected ||
+      this.protectedHistory(session) ||
+      session.historyCheck ||
+      session.historyBaselineRead ||
+      (this.now() >= session.historyCheckedAt &&
+        this.now() - session.historyCheckedAt < (this.options.historyCheckIntervalMs ?? 30_000))
+    )
+      return;
+    session.historyCheckedAt = this.now();
+    const generation = this.generation;
+    const contentVersion = session.contentVersion;
+    const check = (async () => {
+      const revision = await this.readHistoryRevision(session);
+      if (
+        generation !== this.generation ||
+        !session.loaded ||
+        session.loading ||
+        session.contentVersion !== contentVersion ||
+        this.protectedHistory(session)
+      )
+        return;
+      if (!revision) {
+        const warning = '历史更新校验暂不可用；当前显示已读取内容，可手动完整同步';
+        if (session.warning !== warning) {
+          session.warning = warning;
+          this.event({ type: 'resync', threadId });
+        }
+        return;
+      }
+      if (revision === session.historyRevision) {
+        if (session.warning === '历史更新校验暂不可用；当前显示已读取内容，可手动完整同步') {
+          session.warning = undefined;
+          this.event({ type: 'resync', threadId });
+        }
+        return;
+      }
+      // Catalog timestamps alone are insufficient: ACP itself can touch them.
+      // Only changed committed step bytes (or a missing baseline) require replay.
+      session.historyDirty = true;
+      await this.load(threadId, true);
+      if (generation === this.generation) this.event({ type: 'resync', threadId });
+    })()
+      .catch(() => {
+        if (generation === this.generation && session.loaded) {
+          session.warning = '检测到会话变化，但历史更新未完成；请手动完整同步';
+          this.event({ type: 'resync', threadId });
+        }
+      })
+      .finally(() => {
+        if (session.historyCheck === check) session.historyCheck = undefined;
+      });
+    session.historyCheck = check;
+  }
+  private captureOwnHistoryRevision(session: Session): void {
+    session.historyRevision = undefined;
+    const generation = this.generation;
+    const contentVersion = session.contentVersion;
+    const read = this.readHistoryRevision(session)
+      .then((revision) => {
+        if (
+          generation !== this.generation ||
+          !session.loaded ||
+          session.loading ||
+          session.contentVersion !== contentVersion ||
+          session.promptCount ||
+          session.prompts.some((prompt) => !prompt.confirmed)
+        )
+          return;
+        session.historyRevision = revision;
+        session.historyCheckedAt = this.now();
+        session.historyDirty = false;
+      })
+      .finally(() => {
+        if (session.historyBaselineRead === read) session.historyBaselineRead = undefined;
+      });
+    session.historyBaselineRead = read;
+  }
   private hydrateMessageTimes(session: Session, generation: number): void {
     if (!this.options.loadMessageTimes || this.stopped || !this._connection.connected) return;
     const items = session.items;
@@ -714,6 +903,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       read = pending;
       this.messageTimeReads.set(session.thread.id, read);
     }
+    session.timeHydrationNeeded = false;
     void read
       .then((history) => {
         if (
@@ -741,6 +931,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       })
       .catch(() => {
         // Optional metadata failures must not block or erase the actual history.
+        if (generation === this.generation && session.items === items)
+          session.timeHydrationNeeded = true;
       });
   }
   private view(session: Session, cursor?: string): ThreadSnapshot {
@@ -776,16 +968,24 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     };
   }
   async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
-    const session = await this.load(threadId, !cursor);
+    const session = await this.load(threadId);
+    // A completed background check may start replay between the resolved cache
+    // read above and this continuation. Never expose the replay's partial map.
+    if (this.loads.has(threadId)) await this.loads.get(threadId);
     // Existing clients refresh the usage sheet through a conversation reload.
     if (!cursor && this.options.loadRateLimits) void this.rateLimits().catch(() => {});
     return this.view(session, cursor);
   }
   async subscribe(threadId: string, _retryWrite = false): Promise<ThreadSnapshot> {
-    const session = await this.load(threadId, true);
+    const session = await this.load(threadId);
+    if (this.loads.has(threadId)) await this.loads.get(threadId);
     session.writable = true;
     if (this.options.loadRateLimits) void this.rateLimits().catch(() => {});
     return this.view(session);
+  }
+  /** Explicit recovery, never an automatic retry of prompts or approvals. */
+  async refreshSnapshot(threadId: string): Promise<ThreadSnapshot> {
+    return this.view(await this.load(threadId, true));
   }
   async createThread(
     input: CreateThreadInput,
@@ -805,6 +1005,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     session.thread.status = 'idle';
     session.loaded = true;
     session.writable = true;
+    this.invalidateCatalog();
+    this.captureOwnHistoryRevision(session);
     this.configuration(session, result);
     try {
       await this.settings(session, input, assertAuthorized);
@@ -1056,10 +1258,11 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       ? Buffer.byteLength(JSON.stringify(session.items.get(item.id)))
       : 0;
     const delta = bytes - previousBytes;
+    if (delta > 0) this.makeHistoryRoom(session, delta);
     // Fail visibly rather than silently dropping history or growing without bound.
     if (
       session.bytes + delta > 32 * 1024 * 1024 ||
-      this.transcriptBytes + delta > 96 * 1024 * 1024 ||
+      this.transcriptBytes + delta > (this.options.maxTranscriptBytes ?? 96 * 1024 * 1024) ||
       (!session.items.has(item.id) && session.items.size >= 20_000)
     ) {
       this.disconnected(
@@ -1072,10 +1275,41 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     }
     session.bytes += delta;
     this.transcriptBytes += delta;
+    session.contentVersion++;
     if (!session.items.has(item.id)) session.order.push(item.id);
     session.items.set(item.id, item);
     if (broadcast && !session.loading)
       this.event({ type: 'item.updated', threadId: session.thread.id, item: { ...item } }, session);
+  }
+  private makeHistoryRoom(current: Session, additionalBytes: number): void {
+    const limit = this.options.maxTranscriptBytes ?? 96 * 1024 * 1024;
+    if (this.transcriptBytes + additionalBytes <= limit) return;
+    const candidates = [...this.sessions.values()]
+      .filter(
+        (session) =>
+          session !== current &&
+          session.bytes > 0 &&
+          !session.loading &&
+          !session.historyCheck &&
+          !this.loads.has(session.thread.id) &&
+          !this.protectedHistory(session),
+      )
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    for (const session of candidates) {
+      this.transcriptBytes -= session.bytes;
+      session.bytes = 0;
+      session.items = new Map();
+      session.tools = new Map();
+      session.order = [];
+      session.stableItemIds = new Set();
+      session.loaded = false;
+      session.writable = false;
+      session.historyRevision = undefined;
+      session.historyDirty = false;
+      session.historyVersion++;
+      session.contentVersion++;
+      if (this.transcriptBytes + additionalBytes <= limit) return;
+    }
   }
   async send(input: SendInput, assertAuthorized?: () => void): Promise<unknown> {
     if (!input.text.trim() && !input.imagePaths?.length)
@@ -1278,6 +1512,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           session,
         );
       }
+    this.captureOwnHistoryRevision(session);
   }
   async interrupt(threadId: string, turnId: string): Promise<unknown> {
     const session = this.sessions.get(threadId);

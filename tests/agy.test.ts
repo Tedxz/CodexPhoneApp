@@ -238,7 +238,7 @@ test('agy shares pending time reads but rejects their obsolete history after ano
     sessionUpdate: 'user_message_chunk',
     content: { type: 'text', text: 'edited history' },
   };
-  const current = await adapter.snapshot('saved');
+  const current = await adapter.refreshSnapshot('saved');
   assert.equal(reads, 1);
   const eventStart = events.length;
   release(
@@ -350,7 +350,7 @@ test('agy retains confirmed live message times across a complete identical repla
     { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello' } },
     { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world' } },
   ];
-  const refreshed = await adapter.snapshot('created');
+  const refreshed = await adapter.refreshSnapshot('created');
   for (const item of refreshed.items) {
     const original = live.find(
       (value) => value && value.type === item.type && value.text === item.text,
@@ -362,8 +362,9 @@ test('agy retains confirmed live message times across a complete identical repla
   assert.ok(adapter.connection.connected);
 });
 
-test('agy concurrent thread, workspace, and health lists share one complete catalog read without a time cache', async (t) => {
-  const { adapter, transport } = fixture(t);
+test('agy concurrent and successive listings reuse one catalog until its metadata validation interval', async (t) => {
+  let now = 1_000;
+  const { adapter, transport } = fixture(t, { now: () => now });
   transport.handler = (message) => message.method === 'session/list';
   const threads = adapter.listThreads(),
     workspaces = adapter.listWorkspaces(),
@@ -399,6 +400,11 @@ test('agy concurrent thread, workspace, and health lists share one complete cata
     filtered.data.map((thread) => thread.id),
     ['second'],
   );
+  assert.equal((await adapter.listThreads()).data.length, 2);
+  now += 30_001;
+  assert.equal((await adapter.listThreads({ indexed: true })).data.length, 2);
+  assert.equal((await adapter.listWorkspaces(true)).length, 2);
+  assert.equal(transport.methods('session/list').length, 2);
   const fresh = adapter.listThreads();
   await tick();
   assert.equal(transport.methods('session/list').length, 3);
@@ -605,6 +611,7 @@ test('agy external catalog updates invalidate previews and a failed read does no
     text = '旧的最后提问',
     reads = 0;
   const { adapter, transport } = fixture(t, {
+    catalogMaxAgeMs: 0,
     loadPreviews: async () => {
       reads++;
       if (reads === 3) throw new Error('private database detail');
@@ -867,7 +874,7 @@ test('agy simultaneous snapshot and subscribe share load; replay never sends not
   assert.deepEqual(editable.settings, { model: 'gemini-test', effort: 'high', mode: 'default' });
 });
 
-test('agy idle refresh rereads external changes and invalidates old history cursors', async (t) => {
+test('agy explicit full recovery rereads external changes and invalidates old history cursors', async (t) => {
   const { adapter, transport } = fixture(t);
   transport.history = Array.from({ length: 100 }, (_, n) => ({
     sessionUpdate: n % 2 ? 'agent_message_chunk' : 'user_message_chunk',
@@ -884,7 +891,7 @@ test('agy idle refresh rereads external changes and invalidates old history curs
       content: { type: 'text', text: 'new external message' },
     },
   ];
-  const refreshed = await adapter.snapshot('saved');
+  const refreshed = await adapter.refreshSnapshot('saved');
   assert.equal(refreshed.items.at(-1)?.text, 'new external message');
   await assert.rejects(adapter.snapshot('saved', first.nextCursor!), { code: 'INVALID_CURSOR' });
 });
@@ -1375,4 +1382,229 @@ test('agy a replaced connection cannot receive historical replay from its predec
     again.items.some((i) => i.text.includes('STALE')),
     false,
   );
+});
+
+test('agy completed histories do not expire, and unchanged step revisions never replay them', async (t) => {
+  let now = 1_000,
+    reads = 0;
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () => {
+      reads++;
+      return 'a'.repeat(64);
+    },
+  });
+  const first = await adapter.subscribe('saved');
+  assert.equal(reads, 2, 'source revision brackets the initial native replay');
+  now += 365 * 24 * 60 * 60_000;
+  assert.deepEqual((await adapter.subscribe('saved')).items, first.items);
+  await tick();
+  assert.equal(reads, 3, 'only a fingerprint is revalidated');
+  assert.equal(transport.methods('session/load').length, 1);
+  await adapter.snapshot('saved');
+  assert.equal(transport.methods('session/load').length, 1);
+  transport.update('saved', {
+    sessionUpdate: 'agent_message_chunk',
+    messageId: 'new-live',
+    content: { type: 'text', text: 'incremental response' },
+  });
+  assert.equal((await adapter.snapshot('saved')).items.at(-1)?.text, 'incremental response');
+  assert.equal(transport.methods('session/load').length, 1);
+});
+
+test('agy source content changes refresh only the affected history in the background', async (t) => {
+  let now = 1_000,
+    revision = 'a'.repeat(64);
+  const { adapter, transport, events } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () => revision,
+  });
+  await adapter.subscribe('saved');
+  revision = 'b'.repeat(64);
+  transport.history.push({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'external-tool',
+    kind: 'execute',
+    title: 'external command',
+    status: 'completed',
+  });
+  now += 30_001;
+  const immediately = await adapter.subscribe('saved');
+  assert.ok(
+    immediately.items.length >= 2,
+    'a fast revision check must not expose a partial replay map',
+  );
+  await tick();
+  const refreshed = await adapter.snapshot('saved');
+  assert.ok(refreshed.items.some((item) => item.id === 'external-tool'));
+  assert.equal(transport.methods('session/load').length, 2);
+  assert.ok(
+    events.some(
+      (event) =>
+        event.type === 'resync' &&
+        event.threadId === 'saved' &&
+        event.notificationEligible === false,
+    ),
+  );
+  now += 30_001;
+  adapter.checkHistory('saved');
+  await tick();
+  assert.equal(transport.methods('session/load').length, 2);
+});
+
+test('agy never blesses a revision changed during replay, and an unavailable checker stays explicit', async (t) => {
+  let now = 1_000,
+    checks = 0;
+  let unavailable = false;
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () =>
+      unavailable ? undefined : (++checks === 1 ? 'a' : 'b').repeat(64),
+  });
+  const raced = await adapter.subscribe('saved');
+  assert.match(raced.warning!, /加载期间/);
+  await adapter.snapshot('saved');
+  assert.equal(
+    transport.methods('session/load').length,
+    2,
+    'changed bracketing versions require recovery',
+  );
+  unavailable = true;
+  now += 30_001;
+  adapter.checkHistory('saved');
+  await tick();
+  assert.match((await adapter.snapshot('saved')).warning!, /校验暂不可用/);
+  assert.equal(
+    transport.methods('session/load').length,
+    2,
+    'a failed metadata read does not repeatedly replay history',
+  );
+});
+
+test('agy a verified own prompt advances the source baseline without replaying its live output', async (t) => {
+  let now = 1_000,
+    revision = 'a'.repeat(64);
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () => revision,
+  });
+  await adapter.subscribe('saved');
+  const sending = adapter.send({ threadId: 'saved', text: 'new input' });
+  await tick();
+  revision = 'b'.repeat(64);
+  transport.update('saved', {
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: 'new input' },
+  });
+  transport.update('saved', {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'live output' },
+  });
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await sending;
+  await tick();
+  now += 30_001;
+  adapter.checkHistory('saved');
+  await tick();
+  assert.equal(transport.methods('session/load').length, 1);
+  assert.equal((await adapter.snapshot('saved')).items.at(-1)?.text, 'live output');
+});
+
+test('agy idle transcript LRU keeps the connection and protects pending approvals', async (t) => {
+  let now = 1_000;
+  const { adapter, transport } = fixture(t, { now: () => now, maxTranscriptBytes: 3400 });
+  transport.history = [
+    { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'u'.repeat(600) } },
+    { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'a'.repeat(600) } },
+  ];
+  transport.handler = (message) => {
+    if (message.method !== 'session/list') return false;
+    queueMicrotask(() =>
+      transport.reply(message.id, {
+        sessions: ['a', 'b', 'c'].map((sessionId) => ({
+          sessionId,
+          title: sessionId,
+          cwd: '/project',
+        })),
+      }),
+    );
+    return true;
+  };
+  await adapter.subscribe('a');
+  transport.request(999, 'session/request_permission', {
+    sessionId: 'a',
+    toolCall: { toolCallId: 'approval-tool', title: 'command' },
+    options: [{ optionId: 'yes', kind: 'allow_once' }],
+  });
+  now++;
+  await adapter.subscribe('b');
+  now++;
+  await adapter.subscribe('c');
+  assert.equal(adapter.connection.connected, true);
+  assert.equal((await adapter.snapshot('a')).pendingRequests.length, 1);
+  assert.equal(transport.methods('session/load').length, 3, 'approval owner was not evicted');
+  await adapter.subscribe('b');
+  assert.equal(adapter.connection.connected, true);
+  assert.equal(
+    transport.methods('session/load').length,
+    4,
+    'least recently used idle transcript is reloaded only after eviction',
+  );
+});
+
+test('agy explicit catalog invalidation supersedes cached and in-flight metadata', async (t) => {
+  const { adapter, transport } = fixture(t);
+  await adapter.listThreads();
+  transport.handler = (message) => message.method === 'session/list';
+  adapter.invalidateCatalog();
+  const old = adapter.listThreads();
+  await tick();
+  assert.equal(transport.methods('session/list').length, 2);
+  adapter.invalidateCatalog();
+  const fresh = adapter.listThreads();
+  await tick();
+  assert.equal(transport.methods('session/list').length, 3);
+  transport.reply(transport.methods('session/list')[2].id, {
+    sessions: [{ sessionId: 'saved', cwd: '/project', title: 'Fresh title' }],
+  });
+  assert.equal((await fresh).data[0].title, 'Fresh title');
+  transport.reply(transport.methods('session/list')[1].id, {
+    sessions: [{ sessionId: 'saved', cwd: '/project', title: 'Stale title' }],
+  });
+  assert.equal((await old).data[0].title, 'Fresh title');
+  assert.equal((await adapter.listThreads({ indexed: true })).data[0].title, 'Fresh title');
+  assert.equal(transport.methods('session/list').length, 3);
+});
+
+test('agy heartbeat checks do not race the baseline write after a long owned turn', async (t) => {
+  let now = 1_000,
+    checks = 0;
+  let release!: (revision: string) => void;
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: () => {
+      checks++;
+      if (checks === 3)
+        return new Promise((resolve) => {
+          release = resolve;
+        });
+      return Promise.resolve((checks < 3 ? 'a' : 'b').repeat(64));
+    },
+  });
+  await adapter.subscribe('saved');
+  const sending = adapter.send({ threadId: 'saved', text: 'owned input' });
+  await tick();
+  now += 60_000;
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await sending;
+  adapter.checkHistory('saved');
+  await tick();
+  assert.equal(checks, 3, 'the finishing turn already owns the baseline read');
+  release('b'.repeat(64));
+  await tick();
+  now += 30_001;
+  adapter.checkHistory('saved');
+  await tick();
+  assert.equal(checks, 4);
+  assert.equal(transport.methods('session/load').length, 1);
 });

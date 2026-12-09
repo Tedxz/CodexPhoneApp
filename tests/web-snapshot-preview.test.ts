@@ -41,9 +41,9 @@ test('cached previews keep only display state, are independent copies and never 
   assert.equal(first.get('thread'), null);
 });
 
-test('snapshot cache bounds memory, entry count and age while retaining LRU entries', () => {
+test('snapshot cache bounds memory and entry count while history survives arbitrary age', () => {
   let now = 0;
-  const cache = new SnapshotPreviewCache(2, 5000, 100, () => now);
+  const cache = new SnapshotPreviewCache(2, 5000, () => now);
   cache.put(snapshot('one'));
   cache.put(snapshot('two'));
   assert.ok(cache.get('one'));
@@ -54,8 +54,8 @@ test('snapshot cache bounds memory, entry count and age while retaining LRU entr
   assert.equal(cache.get('huge'), null);
   assert.ok(cache.get('three'));
   now = 101;
-  assert.equal(cache.get('one'), null);
-  assert.equal(cache.get('three'), null);
+  assert.ok(cache.get('one'));
+  assert.ok(cache.get('three'));
 });
 
 test('newer authenticated preview stays paired with its latest cursor and pending requests after writer confirmation', () => {

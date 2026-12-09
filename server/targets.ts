@@ -23,6 +23,7 @@ import { HostAcpTransport } from './node-host-transport.js';
 import { loadAgyRateLimits } from './agy-quota.js';
 import { loadAgyPreviews } from './agy-previews.js';
 import { loadAgyMessageTimes } from './agy-message-times.js';
+import { loadAgyHistoryRevision } from './agy-history-revision.js';
 import type { AgyMessageTimeHistory } from './agy-message-time-match.js';
 import { UploadStore } from './uploads.js';
 import {
@@ -58,6 +59,8 @@ export interface TargetManagerOptions {
   previewSpawner?: CommandSpawner;
   /** Test-only read-only per-message timestamp injection. */
   messageTimeSpawner?: CommandSpawner;
+  /** Test-only read-only committed-history fingerprint injection. */
+  historyRevisionSpawner?: CommandSpawner;
   /** Independent node service preparation; injected for isolated runtime tests. */
   ensureNodeHost?: (
     config: SshAgyTargetConfig,
@@ -337,6 +340,8 @@ export function agyLaunchOptions(
     loadAgyPreviews(config, threadIds),
   loadMessageTimes: (threadId: string) => Promise<AgyMessageTimeHistory> = (threadId) =>
     loadAgyMessageTimes(config, threadId),
+  loadHistoryRevision: (threadId: string) => Promise<string | undefined> = (threadId) =>
+    loadAgyHistoryRevision(config, threadId),
 ): AgyAdapterOptions {
   return {
     command: 'ssh',
@@ -347,6 +352,7 @@ export function agyLaunchOptions(
     loadRateLimits,
     loadPreviews,
     loadMessageTimes,
+    loadHistoryRevision,
   };
 }
 
@@ -547,6 +553,11 @@ class AgyRemoteTarget implements TargetRuntime {
       (threadId) =>
         loadAgyMessageTimes(config, threadId, {
           spawn: options.messageTimeSpawner,
+          signal: this.directoryAbort.signal,
+        }),
+      (threadId) =>
+        loadAgyHistoryRevision(config, threadId, {
+          spawn: options.historyRevisionSpawner,
           signal: this.directoryAbort.signal,
         }),
     );

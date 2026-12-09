@@ -1110,3 +1110,187 @@ test('a cached local snapshot is formatted for each legacy or scoped client with
     await f.cleanup();
   }
 });
+
+test('phone history synchronization returns only changed bodies and refreshes authority independently', async () => {
+  const f = await fixture();
+  try {
+    const original = await f.remote.snapshot('incremental');
+    original.readOnly = false;
+    original.items = [
+      {
+        id: 'user',
+        turnId: 'turn',
+        type: 'userMessage',
+        role: 'user',
+        text: 'request '.repeat(2000),
+      },
+      {
+        id: 'reply',
+        turnId: 'turn',
+        type: 'agentMessage',
+        role: 'assistant',
+        text: 'response '.repeat(2000),
+      },
+    ];
+    let current = original;
+    f.remote.snapshot = async () => structuredClone(current);
+    const channel = await f.connect('/api/v1/targets/remote/ws');
+    channel.ws.send(
+      JSON.stringify({
+        id: 'initial',
+        method: 'thread.subscribe',
+        params: { threadId: 'incremental' },
+      }),
+    );
+    const first = (await channel.reply('initial')).result as ThreadSnapshot;
+    assert.ok(first.history);
+    assert.equal(first.items.length, 2);
+    current = structuredClone(original);
+    current.items[1].text += 'new text';
+    current.pendingRequests = [
+      {
+        id: 'live-approval',
+        threadId: 'incremental',
+        kind: 'command',
+        title: 'Current',
+        detail: 'run?',
+      },
+    ];
+    channel.ws.send(
+      JSON.stringify({
+        id: 'delta',
+        method: 'thread.subscribe',
+        params: { threadId: 'incremental', history: first.history },
+      }),
+    );
+    const delta = (await channel.reply('delta')).result as ThreadSnapshot;
+    assert.equal(delta.items.length, 1);
+    assert.equal(delta.items[0].id, 'reply');
+    assert.deepEqual(delta.delta?.order, ['user', 'reply']);
+    assert.equal(delta.readOnly, false);
+    assert.equal(delta.pendingRequests[0].id, 'live-approval');
+    channel.ws.send(
+      JSON.stringify({
+        id: 'unchanged',
+        method: 'thread.subscribe',
+        params: { threadId: 'incremental', history: delta.history },
+      }),
+    );
+    const unchanged = (await channel.reply('unchanged')).result as ThreadSnapshot;
+    assert.deepEqual(unchanged.items, []);
+    assert.equal(unchanged.pendingRequests[0].id, 'live-approval');
+    assert.ok(JSON.stringify(unchanged).length < JSON.stringify(first).length / 10);
+    assert.equal(f.remote.sends.length, 0);
+    assert.equal(f.remote.approvals.length, 0);
+    channel.ws.send(
+      JSON.stringify({
+        id: 'corrupt',
+        method: 'thread.subscribe',
+        params: { threadId: 'incremental', history: { revision: 'broken', items: [] } },
+      }),
+    );
+    const recovered = (await channel.reply('corrupt')).result as ThreadSnapshot;
+    assert.equal(recovered.delta, undefined);
+    assert.equal(recovered.items.length, 2);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('saved gateway preview remains authenticated and display-only when the native backend is offline', async () => {
+  const f = await fixture();
+  try {
+    const original = await f.remote.snapshot('saved');
+    original.readOnly = false;
+    original.items = [
+      { id: 'reply', turnId: 'turn', type: 'agentMessage', text: 'persisted message' },
+    ];
+    original.pendingRequests = [
+      {
+        id: 'old-approval',
+        threadId: 'saved',
+        kind: 'command',
+        title: 'Old',
+        detail: 'old permission',
+      },
+    ];
+    original.metadata = { permissions: { updatedAt: 1, approvalPolicy: 'never' } };
+    let reads = 0;
+    f.remote.snapshot = async () => {
+      reads++;
+      return original;
+    };
+    assert.equal((await f.request('/api/v1/targets/remote/threads/saved')).status, 200);
+    f.remote.connection.connected = false;
+    const reply = await f.request('/api/v1/targets/remote/threads/saved?preview=1');
+    assert.equal(reply.status, 200);
+    const preview = await reply.json();
+    assert.equal(preview.items[0].text, 'persisted message');
+    assert.equal(preview.readOnly, true);
+    assert.deepEqual(preview.pendingRequests, []);
+    assert.equal(preview.metadata, undefined);
+    assert.equal(preview.eventCursor, undefined);
+    assert.ok(preview.cache.savedAt);
+    assert.equal(preview.nextCursor, null);
+    assert.equal(reads, 1);
+    assert.equal(
+      (await f.request('/api/v1/targets/remote/threads/saved?preview=1', {}, false)).status,
+      401,
+    );
+    assert.equal((await f.request('/api/v1/targets/remote/threads/saved')).status, 503);
+    const local = await (await f.request('/api/v1/targets/local/threads/saved?preview=1')).json();
+    assert.notEqual(local.items[0]?.text, 'persisted message');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('delta replies do not corrupt a canonical read retried across scoped and legacy namespaces', async () => {
+  const f = await fixture();
+  try {
+    const full = await f.local.snapshot('same');
+    full.items = [
+      { id: 'large', turnId: 't', type: 'agentMessage', text: 'unchanged '.repeat(1000) },
+    ];
+    f.local.snapshot = async () => structuredClone(full);
+    const scoped = await f.connect('/api/v1/targets/local/ws');
+    const legacy = await f.connect('/api/v1/ws');
+    scoped.ws.send(
+      JSON.stringify({ id: 'base', method: 'thread.subscribe', params: { threadId: 'same' } }),
+    );
+    const base = (await scoped.reply('base')).result;
+    const command = {
+      id: 'repeat',
+      method: 'thread.subscribe',
+      params: { threadId: 'same', history: base.history },
+    };
+    scoped.ws.send(JSON.stringify(command));
+    const delta = (await scoped.reply('repeat')).result;
+    assert.ok(delta.delta);
+    assert.deepEqual(delta.items, []);
+    legacy.ws.send(JSON.stringify(command));
+    const retried = (await legacy.reply('repeat')).result;
+    assert.equal(retried.delta, undefined);
+    assert.deepEqual(retried.items, full.items);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('indexed catalog reads use the authenticated persisted directory while the target reconnects', async () => {
+  const f = await fixture();
+  try {
+    const page = await (await f.request('/api/v1/targets/remote/threads')).json();
+    f.remote.connection.connected = false;
+    const preview = await f.request('/api/v1/targets/remote/threads?indexed=1');
+    assert.equal(preview.status, 200);
+    assert.deepEqual(await preview.json(), page);
+    assert.equal(
+      (await f.request('/api/v1/targets/remote/threads?indexed=1', {}, false)).status,
+      401,
+    );
+    assert.equal((await f.request('/api/v1/targets/remote/threads')).status, 503);
+  } finally {
+    await f.cleanup();
+  }
+});

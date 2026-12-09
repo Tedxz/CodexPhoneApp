@@ -271,7 +271,7 @@ test('indexed preview requires explicit query and preserves authentication, filt
       const other = selected === remote ? f.codex : remote;
       const otherCalls = other.calls;
       for (const indexed of [undefined, '', '0', 'true', '01', '1']) {
-        const query = new URLSearchParams(options);
+        const query = new URLSearchParams({ ...options, force: '1' });
         if (indexed !== undefined) query.set('indexed', indexed);
         assert.equal((await f.request(`${prefix}/threads?${query}`, { cookie })).status, 200);
         assert.deepEqual(selected.listOptions, {
@@ -281,7 +281,7 @@ test('indexed preview requires explicit query and preserves authentication, filt
         assert.equal((await f.request(`${prefix}/workspaces?${query}`, { cookie })).status, 200);
         assert.equal(selected.workspaceModes.at(-1), indexed === '1');
       }
-      await f.request(`${prefix}/threads?cwd=&indexed=1`, { cookie });
+      await f.request(`${prefix}/threads?cwd=&indexed=1&force=1`, { cookie });
       assert.equal(selected.listOptions?.cwd, '');
       assert.equal(selected.listOptions?.indexed, true);
       assert.equal(other.calls, otherCalls);
@@ -299,7 +299,7 @@ test('indexed preview requires explicit query and preserves authentication, filt
     for (const route of ['workspaces', 'threads'])
       assert.equal(
         (await f.request(`/api/v1/targets/remote/${route}?indexed=1`, { cookie })).status,
-        503,
+        route === 'workspaces' ? 200 : 503,
       );
     assert.deepEqual([f.codex.calls, remote.calls], calls);
     f.gateway.auth.revoke(paired.device.id);

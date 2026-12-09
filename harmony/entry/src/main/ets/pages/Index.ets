@@ -948,7 +948,7 @@ struct Index {
           .accessibilityText(this.store.screen === 'new' && this.store.newWorkspaceMode === 'existing' ?
             this.store.newProjectsLoading ? '正在刷新工作区' : '刷新连接与工作区' : '刷新状态')
           .onClick(() => {
-            void this.store.refresh();
+            void this.store.refreshPage();
             if (this.store.screen === 'new' && this.store.newWorkspaceMode === 'existing') {
               void this.store.refreshNewProjects();
             }
@@ -1474,7 +1474,7 @@ struct Index {
       }
       Column({ space: 0 }) {
         TextArea({ text: this.store.draft,
-          placeholder: this.store.readOnly ? '只读会话，已有草稿会保留' : (this.store.snapshot?.thread.status === 'active' ? '补充要求，继续当前任务…' : '描述任务，或附上一张截图…') })
+          placeholder: this.store.previewOnly || this.store.historyOnly ? '可先编写草稿，同步后发送' : this.store.readOnly ? '只读会话，已有草稿会保留' : (this.store.snapshot?.thread.status === 'active' ? '补充要求，继续当前任务…' : '描述任务，或附上一张截图…') })
           .id('message-draft')
           .height(80)
           .padding({ left: 16, right: 16, top: 14, bottom: 8 })
@@ -1482,7 +1482,7 @@ struct Index {
           .fontColor(INK)
           .backgroundColor(Color.Transparent)
           .borderRadius(0)
-          .enabled(!this.store.readOnly)
+          .enabled(this.store.canEditDraft)
           .onFocus(() => { this.composerFocused = true; })
           .onBlur(() => { this.composerFocused = false; })
           .onChange((value: string) => this.store.setDraft(value))
