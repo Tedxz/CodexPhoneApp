@@ -112,7 +112,7 @@ async function main() {
   console.log('Codex Phone 只读诊断（不创建或恢复会话，不修改系统配置）');
   const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);
   report(major > 22 || (major === 22 && minor >= 13) ? 'OK' : 'FAIL', 'Node.js', process.version);
-  const config = await loadConfig();
+  const config = loadConfig();
   const args = process.argv.slice(2);
   if (args.length && (args.length !== 2 || args[0] !== '--target'))
     throw new Error('用法：npm run doctor -- [--target local|机器ID]');
@@ -227,10 +227,25 @@ async function main() {
     const transfer = new SftpTransfer(target);
     try {
       await new Promise<void>((resolve, reject) => {
-        tunnel.on('state', (state) => {
-          if (state.ready) resolve();
-          else if (state.stage === 'ssh_error') reject(new Error(state.message));
-        });
+        let settled = false;
+        const onState = (state: { ready: boolean; stage: string; message: string }) => {
+          if (settled) return;
+          if (state.ready) finish();
+          else if (state.stage === 'ssh_error') finish(new Error(state.message));
+        };
+        const timer = setTimeout(
+          () => finish(new Error('等待 SSH 转发建立超时，请检查目标可达性与密钥认证')),
+          30_000,
+        );
+        const finish = (error?: Error) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          tunnel.off('state', onState);
+          if (error) reject(error);
+          else resolve();
+        };
+        tunnel.on('state', onState);
         tunnel.start();
       });
       report('OK', `${target.id} SSH`, '本地私有转发已建立；继续验证远端共享后端');

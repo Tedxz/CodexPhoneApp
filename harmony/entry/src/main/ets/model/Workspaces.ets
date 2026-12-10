@@ -1,3 +1,5 @@
+// Generated from shared/workspaces.ts; run npm run generate:shared. Do not edit.
+// Keep this module within the ArkTS-compatible subset. The native copy is generated.
 import { WorkspaceSummary } from './Protocol';
 
 export interface WorkspaceSection {

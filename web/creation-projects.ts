@@ -1,50 +1,7 @@
-import type { Project } from '../shared/protocol';
-
-export type CreationLocationMode = 'existing' | 'path';
-
-export function creationPathError(value: string): string {
-  if (/[\x00-\x1f\x7f]/.test(value)) return '工作路径不能包含控制字符。';
-  const path = value.trim();
-  if (path.length > 4096) return '工作路径不能超过 4096 个字符。';
-  if (!path) return '请输入目标机器上的工作路径。';
-  if (!(
-    path.startsWith('/') ||
-    /^[a-z]:[\\/]/i.test(path) ||
-    /^\\\\[^\\/]+[\\/][^\\/]+/.test(path)
-  ))
-    return '请输入绝对工作路径，例如 /Users/name/project 或 /mnt/workspace/project。';
-  return '';
-}
-
-/** The two input modes are mutually exclusive even if both UI drafts have values. */
-export function creationLocation(
-  mode: CreationLocationMode,
-  projects: Project[],
-  projectId: string,
-  cwd: string,
-): { projectId: string } | { cwd: string } {
-  if (mode === 'path') {
-    const error = creationPathError(cwd);
-    if (error) throw new Error(error);
-    return { cwd: cwd.trim() };
-  }
-  if (!projects.some((project) => project.id === projectId))
-    throw new Error('请选择当前列表中的工作区，或输入工作路径。');
-  return { projectId };
-}
-
-/** A new dialog prefers its current workspace; refresh never silently replaces a selection. */
-export function selectCreationProject(
-  projects: Project[],
-  selectedId: string,
-  preferredPath?: string | null,
-  opening = false,
-  initialSelectionId = selectedId,
-): string {
-  const preferred = opening && projects.find((project) => project.path === preferredPath);
-  if (preferred) return preferred.id;
-  if (projects.some((project) => project.id === selectedId)) return selectedId;
-  if (opening && projects.some((project) => project.id === initialSelectionId))
-    return initialSelectionId;
-  return opening && !selectedId && !initialSelectionId ? projects[0]?.id || '' : '';
-}
+export {
+  creationPathError,
+  creationLocation,
+  selectCreationProject,
+  type CreationLocation,
+  type CreationLocationMode,
+} from '../shared/creation-projects';

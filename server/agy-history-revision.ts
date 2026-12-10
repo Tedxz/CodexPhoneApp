@@ -1,7 +1,7 @@
-import type { ChildProcess } from 'node:child_process';
 import type { SshAgyTargetConfig } from './config.js';
-import { CodexError } from './codex.js';
-import { spawnManaged, sshOptions, type CommandSpawner } from './ssh.js';
+import { CodexError } from './errors.js';
+import type { CommandSpawner } from './ssh.js';
+import { isValidSshHost, runSshCommand, shellQuote, shellQuoteScript } from './ssh-exec.js';
 
 const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -61,63 +61,32 @@ export async function loadAgyHistoryRevision(
   threadId: string,
   options: { spawn?: CommandSpawner; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<string | undefined> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(config.sshHost) || !sessionId.test(threadId))
-    throw new CodexError('HISTORY_REVISION_UNAVAILABLE', 'Antigravity 历史校验标识无效');
-  if (options.signal?.aborted)
-    throw new CodexError('HISTORY_REVISION_UNAVAILABLE', 'Antigravity 历史校验已取消');
-  const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
-  return new Promise((resolve, reject) => {
-    let child: ChildProcess;
-    try {
-      child = (options.spawn ?? spawnManaged)('ssh', [
-        ...sshOptions(),
-        '-T',
-        '-o',
-        'ClearAllForwardings=yes',
-        config.sshHost,
-        `exec python3 -c ${quote(AGY_HISTORY_REVISION_READER)} ${quote(threadId)}`,
-      ]);
-    } catch {
-      reject(new CodexError('HISTORY_REVISION_UNAVAILABLE', '无法启动 Antigravity 历史校验'));
-      return;
-    }
-    let settled = false;
-    let output = '';
-    const finish = (failed = false) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
-      if (failed) {
-        reject(new CodexError('HISTORY_REVISION_UNAVAILABLE', 'Antigravity 历史校验暂不可用'));
-        return;
-      }
-      try {
-        const value = JSON.parse(output)?.revision;
-        if (value === null) resolve(undefined);
-        else if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) resolve(value);
-        else throw new Error('invalid revision');
-      } catch {
-        reject(new CodexError('HISTORY_REVISION_UNAVAILABLE', 'Antigravity 历史校验格式不可用'));
-      }
-    };
-    const stop = () => {
-      if (settled) return;
-      finish(true);
-      child.stdio?.[3]?.destroy();
-      child.kill('SIGTERM');
-    };
-    const abort = () => stop();
-    const timer = setTimeout(stop, options.timeoutMs ?? 10_000);
-    options.signal?.addEventListener('abort', abort, { once: true });
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      output += String(chunk);
-      if (Buffer.byteLength(output) > 4096) stop();
-    });
-    child.stderr?.on('data', () => {});
-    child.on('error', stop);
-    child.on('close', (code) => finish(code !== 0));
-    child.stdin?.end();
-    if (options.signal?.aborted) abort();
+  const unavailable = (message: string) => new CodexError('HISTORY_REVISION_UNAVAILABLE', message);
+  if (!isValidSshHost(config.sshHost) || !sessionId.test(threadId))
+    throw unavailable('Antigravity 历史校验标识无效');
+  const output = await runSshCommand({
+    sshHost: config.sshHost,
+    remoteCommand: `exec python3 -c ${shellQuoteScript(AGY_HISTORY_REVISION_READER, unavailable)} ${shellQuote(threadId, unavailable)}`,
+    timeoutMs: options.timeoutMs ?? 10_000,
+    maxOutputBytes: 4096,
+    spawn: options.spawn,
+    signal: options.signal,
+    createError: unavailable,
+    messages: {
+      aborted: 'Antigravity 历史校验已取消',
+      spawnFailed: '无法启动 Antigravity 历史校验',
+      timeout: 'Antigravity 历史校验暂不可用',
+      maxOutput: 'Antigravity 历史校验暂不可用',
+      ioError: 'Antigravity 历史校验暂不可用',
+      nonZeroExit: 'Antigravity 历史校验暂不可用',
+    },
   });
+  try {
+    const value = JSON.parse(output)?.revision;
+    if (value === null) return undefined;
+    if (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)) return value;
+    throw new Error('invalid revision');
+  } catch {
+    throw unavailable('Antigravity 历史校验格式不可用');
+  }
 }

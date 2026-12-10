@@ -105,6 +105,39 @@ export function applyEvent(
   return snapshot;
 }
 
+/** Coalesce text-only deltas into one snapshot update while keeping original envelopes for replay. */
+export function applyDeltaBatch(
+  snapshot: ThreadSnapshot | null,
+  envelopes: EventEnvelope[],
+): ThreadSnapshot | null {
+  if (!snapshot) return snapshot;
+  const previous = new Map(snapshot.items.map((item) => [item.id, item]));
+  const changed = new Map<string, ConversationItem>();
+  const cursor = snapshot.eventCursor;
+  for (const envelope of envelopes) {
+    const event = envelope.event;
+    if (
+      event.type !== 'item.delta' ||
+      event.threadId !== snapshot.thread.id ||
+      (cursor && cursor.epoch === envelope.epoch && envelope.seq <= cursor.seq)
+    )
+      continue;
+    const before = changed.get(event.itemId) || previous.get(event.itemId);
+    const item: ConversationItem = before
+      ? { ...before, text: before.text + event.delta }
+      : {
+          id: event.itemId,
+          turnId: event.turnId,
+          type: 'agentMessage',
+          role: 'assistant',
+          text: event.delta,
+        };
+    changed.set(item.id, item);
+  }
+  if (!changed.size) return snapshot;
+  return { ...snapshot, items: mergeItems(snapshot.items, [...changed.values()]) };
+}
+
 /** Reconcile an HTTP/RPC snapshot with events delivered ahead of its response. */
 export class SnapshotTracker {
   private events: EventEnvelope[] = [];

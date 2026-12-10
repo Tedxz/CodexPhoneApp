@@ -1,13 +1,13 @@
-import type { ChildProcess } from 'node:child_process';
 import type { ModelOption, RateLimitBucket, RateLimitsSnapshot } from '../shared/protocol.js';
 import { remotePath, type SshAgyTargetConfig } from './config.js';
-import { CodexError } from './codex.js';
-import { spawnManaged, sshOptions, type CommandSpawner } from './ssh.js';
+import { CodexError } from './errors.js';
+import type { CommandSpawner } from './ssh.js';
+import { isValidSshHost, runSshCommand, shellQuote } from './ssh-exec.js';
+import { asRecord } from './validators.js';
 
 const MAX_USAGE_BYTES = 512 * 1024;
 type Obj = Record<string, unknown>;
-const obj = (value: unknown): Obj =>
-  value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as Obj) : {};
+const obj = asRecord;
 const unavailable = (message: string) => new CodexError('RATE_LIMITS_UNAVAILABLE', message);
 const safeLabel = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value)
@@ -130,78 +130,26 @@ export async function loadAgyRateLimits(
   config: SshAgyTargetConfig,
   options: { spawn?: CommandSpawner; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<RateLimitsSnapshot> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(config.sshHost))
-    throw unavailable('Antigravity 需要有效的 SSH Host 别名');
+  if (!isValidSshHost(config.sshHost)) throw unavailable('Antigravity 需要有效的 SSH Host 别名');
   const executable = remotePath(config.agy.executable, 'agy.executable');
   if (executable === '/') throw unavailable('Antigravity 可执行文件路径无效');
   const cwd = remotePath(config.agy.cwd, 'agy.cwd');
-  const quote = (path: string) => "'" + path.replace(/'/g, "'\\''") + "'";
-  if (options.signal?.aborted) throw unavailable('Antigravity 额度查询已取消');
-  return new Promise<RateLimitsSnapshot>((resolve, reject) => {
-    let child: ChildProcess;
-    try {
-      child = (options.spawn ?? spawnManaged)('ssh', [
-        ...sshOptions(),
-        '-T',
-        '-o',
-        'ClearAllForwardings=yes',
-        config.sshHost,
-        `cd ${quote(cwd)} && exec ${quote(executable)} usage --json`,
-      ]);
-    } catch {
-      reject(unavailable('无法启动 Antigravity 额度查询'));
-      return;
-    }
-    let settled = false;
-    let bytes = 0;
-    const chunks: Buffer[] = [];
-    let timer: NodeJS.Timeout | undefined;
-    const done = (error?: Error) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
-      if (error) reject(error);
-      else {
-        try {
-          resolve(parseAgyUsage(Buffer.concat(chunks).toString('utf8')));
-        } catch (parseError) {
-          reject(parseError);
-        }
-      }
-      chunks.length = 0;
-    };
-    const stop = (message: string) => {
-      if (settled) return;
-      done(unavailable(message));
-      child.stdio?.[3]?.destroy();
-      child.kill('SIGTERM');
-    };
-    const abort = () => stop('Antigravity 额度查询已取消');
-    timer = setTimeout(
-      () => stop('Antigravity 额度读取超时，请稍后刷新'),
-      options.timeoutMs ?? 30_000,
-    );
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      if (settled) return;
-      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      bytes += data.length;
-      if (bytes > MAX_USAGE_BYTES) stop('Antigravity 额度信息超过接收限制');
-      else chunks.push(data);
-    });
-    child.stdout?.on('error', () => stop('Antigravity 额度读取连接已中断'));
-    // Diagnostics can include account data. Drain them without exposing them in errors or logs.
-    child.stderr?.on('error', () => stop('Antigravity 额度读取连接已中断'));
-    child.stderr?.resume();
-    child.stdin?.on('error', () => stop('Antigravity 额度读取连接已中断'));
-    child.stdin?.end();
-    child.once('error', () => stop('无法启动 Antigravity 额度查询'));
-    child.once('close', (code) => {
-      if (code !== 0) done(unavailable('Antigravity 额度读取失败，请检查远端登录状态和 CLI 版本'));
-      else done();
-    });
-    options.signal?.addEventListener('abort', abort, { once: true });
-    // A custom spawner may abort synchronously; adding a listener alone would miss that.
-    if (options.signal?.aborted) abort();
+  const output = await runSshCommand({
+    sshHost: config.sshHost,
+    remoteCommand: `cd ${shellQuote(cwd, unavailable)} && exec ${shellQuote(executable, unavailable)} usage --json`,
+    timeoutMs: options.timeoutMs ?? 30_000,
+    maxOutputBytes: MAX_USAGE_BYTES,
+    spawn: options.spawn,
+    signal: options.signal,
+    createError: unavailable,
+    messages: {
+      aborted: 'Antigravity 额度查询已取消',
+      spawnFailed: '无法启动 Antigravity 额度查询',
+      timeout: 'Antigravity 额度读取超时，请稍后刷新',
+      maxOutput: 'Antigravity 额度信息超过接收限制',
+      ioError: 'Antigravity 额度读取连接已中断',
+      nonZeroExit: 'Antigravity 额度读取失败，请检查远端登录状态和 CLI 版本',
+    },
   });
+  return parseAgyUsage(output);
 }

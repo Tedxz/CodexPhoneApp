@@ -1,18 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
-import ts from 'typescript';
 import type { WorkspaceSummary } from '../shared/protocol';
 import * as web from '../web/workspaces';
+import { loadNativeModule } from './helpers/native-module';
 
 // Run identical user scenarios against both clients' actual grouping code.
-const native: Record<string, unknown> = {};
-new Function(
-  'exports',
-  ts.transpileModule(readFileSync('harmony/entry/src/main/ets/model/Workspaces.ets', 'utf8'), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-  }).outputText,
-)(native);
+const native = loadNativeModule<typeof web>('model/Workspaces');
 
 const workspace = (cwd: string, updatedAt = 1, activeCount = 0): WorkspaceSummary => ({
   cwd,

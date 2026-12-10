@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile, rename, rm, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeFileAtomic } from './fs-atomic.js';
 import type { GatewayEvent, ThreadSnapshot } from '../shared/protocol.js';
 import {
   historyCursor,
@@ -272,12 +273,10 @@ export class HistoryStore {
             await rm(path, { force: true }).catch(() => {});
             continue;
           }
-          const temporary = join(this.directory, `.${key}.${randomUUID()}.tmp`);
           try {
-            await writeFile(temporary, json, { mode: 0o600 });
-            await rename(temporary, path);
+            await writeFileAtomic(path, json);
           } catch {
-            await rm(temporary, { force: true }).catch(() => {});
+            /* Best-effort cache write. */
           }
         }
       })

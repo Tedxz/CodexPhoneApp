@@ -1,8 +1,9 @@
-import type { ChildProcess } from 'node:child_process';
 import type { SshAgyTargetConfig } from './config.js';
-import { CodexError } from './codex.js';
-import { spawnManaged, sshOptions, type CommandSpawner } from './ssh.js';
+import { CodexError } from './errors.js';
+import type { CommandSpawner } from './ssh.js';
+import { isValidSshHost, runSshCommand, shellQuote, shellQuoteScript } from './ssh-exec.js';
 import { userMessagePreview } from './thread-preview.js';
+import { isRecord } from './validators.js';
 
 const sessionId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isAgyPreviewSessionId = (value: string): boolean => sessionId.test(value);
@@ -140,80 +141,39 @@ export async function loadAgyPreviews(
   threadIds: string[],
   options: { spawn?: CommandSpawner; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<Record<string, string>> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(config.sshHost))
-    throw new CodexError('PREVIEW_UNAVAILABLE', 'Antigravity SSH 目标无效');
+  const unavailable = (message: string) => new CodexError('PREVIEW_UNAVAILABLE', message);
+  if (!isValidSshHost(config.sshHost)) throw unavailable('Antigravity SSH 目标无效');
   if (threadIds.length > 100 || threadIds.some((id) => !sessionId.test(id)))
-    throw new CodexError('PREVIEW_UNAVAILABLE', 'Antigravity 会话预览标识无效');
+    throw unavailable('Antigravity 会话预览标识无效');
   if (!threadIds.length) return {};
-  if (options.signal?.aborted)
-    throw new CodexError('PREVIEW_UNAVAILABLE', 'Antigravity 预览查询已取消');
   const ids = [...new Set(threadIds)];
-  const quote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
-  return new Promise((resolve, reject) => {
-    let child: ChildProcess;
-    try {
-      child = (options.spawn ?? spawnManaged)('ssh', [
-        ...sshOptions(),
-        '-T',
-        '-o',
-        'ClearAllForwardings=yes',
-        config.sshHost,
-        `exec python3 -c ${quote(AGY_PREVIEW_READER)} ${quote(JSON.stringify(ids))}`,
-      ]);
-    } catch {
-      reject(new CodexError('PREVIEW_UNAVAILABLE', '无法启动 Antigravity 预览查询'));
-      return;
-    }
-    let settled = false,
-      bytes = 0;
-    const chunks: Buffer[] = [];
-    let timer: NodeJS.Timeout;
-    const done = (message?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', abort);
-      if (message) reject(new CodexError('PREVIEW_UNAVAILABLE', message));
-      else {
-        try {
-          const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error();
-          const result: Record<string, string> = {};
-          for (const id of ids) {
-            const value = (raw as Record<string, unknown>)[id];
-            if (typeof value === 'string' && value.length <= 2000)
-              result[id] = userMessagePreview(value);
-          }
-          resolve(result);
-        } catch {
-          reject(new CodexError('PREVIEW_UNAVAILABLE', 'Antigravity 预览格式不可用'));
-        }
-      }
-      chunks.length = 0;
-    };
-    const stop = (message: string) => {
-      if (settled) return;
-      done(message);
-      child.stdio?.[3]?.destroy();
-      child.kill('SIGTERM');
-    };
-    const abort = () => stop('Antigravity 预览查询已取消');
-    timer = setTimeout(() => stop('Antigravity 预览读取超时'), options.timeoutMs ?? 10_000);
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      if (settled) return;
-      const data = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      bytes += data.length;
-      if (bytes > maxOutput) stop('Antigravity 预览超过接收限制');
-      else chunks.push(data);
-    });
-    child.stdout?.on('error', () => stop('Antigravity 预览连接已中断'));
-    child.stderr?.on('error', () => stop('Antigravity 预览连接已中断'));
-    child.stderr?.resume();
-    child.stdin?.on('error', () => stop('Antigravity 预览连接已中断'));
-    child.stdin?.end();
-    child.once('error', () => stop('无法启动 Antigravity 预览查询'));
-    child.once('close', (code) => done(code === 0 ? undefined : 'Antigravity 预览读取失败'));
-    options.signal?.addEventListener('abort', abort, { once: true });
-    if (options.signal?.aborted) abort();
+  const output = await runSshCommand({
+    sshHost: config.sshHost,
+    remoteCommand: `exec python3 -c ${shellQuoteScript(AGY_PREVIEW_READER, unavailable)} ${shellQuote(JSON.stringify(ids), unavailable)}`,
+    timeoutMs: options.timeoutMs ?? 10_000,
+    maxOutputBytes: maxOutput,
+    spawn: options.spawn,
+    signal: options.signal,
+    createError: unavailable,
+    messages: {
+      aborted: 'Antigravity 预览查询已取消',
+      spawnFailed: '无法启动 Antigravity 预览查询',
+      timeout: 'Antigravity 预览读取超时',
+      maxOutput: 'Antigravity 预览超过接收限制',
+      ioError: 'Antigravity 预览连接已中断',
+      nonZeroExit: 'Antigravity 预览读取失败',
+    },
   });
+  try {
+    const raw: unknown = JSON.parse(output);
+    if (!isRecord(raw)) throw new Error();
+    const result: Record<string, string> = {};
+    for (const id of ids) {
+      const value = raw[id];
+      if (typeof value === 'string' && value.length <= 2000) result[id] = userMessagePreview(value);
+    }
+    return result;
+  } catch {
+    throw unavailable('Antigravity 预览格式不可用');
+  }
 }

@@ -34,7 +34,7 @@ async function main() {
   if (install && process.platform !== 'darwin') throw new Error('--install 仅适用于 macOS');
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const cwd = process.cwd();
-  const config = await loadConfig();
+  const config = loadConfig();
   const configPath = path.resolve(
     process.env.CODEX_PHONE_CONFIG || path.join(cwd, 'config.local.json'),
   );

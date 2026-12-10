@@ -1,13 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import {
-  mkdirSync,
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-  unlinkSync,
-  renameSync,
-} from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
+import { writeFileAtomicSync } from './fs-atomic.js';
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export interface Upload {
   id: string;
@@ -113,18 +107,8 @@ export class UploadStore {
       this.pathToId.delete(entry.remotePath);
   }
   private write(entry: Upload): void {
-    const temp = join(this.dir, `${entry.id}.${randomUUID()}.tmp`);
-    try {
-      writeFileSync(temp, JSON.stringify(entry), { mode: 0o600, flag: 'wx' });
-      renameSync(temp, join(this.dir, entry.id + '.json'));
-      this.indexEntry(entry);
-    } finally {
-      try {
-        unlinkSync(temp);
-      } catch {
-        /* Already renamed. */
-      }
-    }
+    writeFileAtomicSync(join(this.dir, entry.id + '.json'), JSON.stringify(entry));
+    this.indexEntry(entry);
   }
   urlForPath(path: string): string | undefined {
     const id = this.pathToId.get(path);

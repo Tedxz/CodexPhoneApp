@@ -8,7 +8,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import type { Config } from './config.js';
 import { AuthError, AuthStore, PairingLimiter, sessionToken, sessionCookie } from './auth.js';
 import { MAX_IMAGE_BYTES } from './uploads.js';
-import { normalizeThreadName } from './codex.js';
+import { normalizeThreadName } from './errors.js';
 import type { BackendAdapter } from './backend.js';
 import { TargetManager, type TargetRuntime } from './targets.js';
 import { GatewayDiagnostics } from './diagnostics.js';

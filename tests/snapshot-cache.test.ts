@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import test from 'node:test';
-import ts from 'typescript';
 import * as historySync from '../shared/history-sync';
 import type { ThreadSnapshot } from '../shared/protocol';
+import { loadNativeModule } from './helpers/native-module';
 
 interface Cache {
   put(scope: string, snapshot: ThreadSnapshot): void;
@@ -15,13 +13,10 @@ interface Cache {
   clearServer(serverId: string): void;
   clear(): void;
 }
-const exports: Record<string, unknown> = {};
-const source = readFileSync(resolve('harmony/entry/src/main/ets/model/SnapshotCache.ets'), 'utf8');
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
-new Function('exports', 'require', compiled)(exports, () => historySync);
-const SnapshotCache = exports.SnapshotCache as new (now?: () => number) => Cache;
+const { SnapshotCache } = loadNativeModule<{ SnapshotCache: new (now?: () => number) => Cache }>(
+  'model/SnapshotCache',
+  { stubs: { './HistorySync': historySync } },
+);
 
 const snapshot = (id = 'thread', text = 'Saved reply'): ThreadSnapshot => ({
   thread: {

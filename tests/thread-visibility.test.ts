@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { readFileSync } from 'node:fs';
-import ts from 'typescript';
 import type { ThreadSummary, WorkspaceSummary } from '../shared/protocol';
+import { loadNativeModule } from './helpers/native-module';
 import {
   THREAD_INACTIVITY_MS,
   parseThreadVisibility,
@@ -23,16 +22,9 @@ const thread = (id: string, updatedAt = now): ThreadSummary => ({
   updatedAt,
 });
 
-const nativeVisibility: Record<string, unknown> = {};
-new Function(
-  'exports',
-  ts.transpileModule(
-    readFileSync('harmony/entry/src/main/ets/model/ThreadVisibility.ets', 'utf8'),
-    {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    },
-  ).outputText,
-)(nativeVisibility);
+const nativeVisibility = loadNativeModule<{
+  workspaceHasVisibleThreads: typeof workspaceHasVisibleThreads;
+}>('model/ThreadVisibility');
 
 for (const [client, hasVisible] of [
   ['web', workspaceHasVisibleThreads],

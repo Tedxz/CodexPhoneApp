@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile, rename, rm, readdir, stat, lstat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, readdir, stat, lstat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeFileAtomic } from './fs-atomic.js';
 import type { ConversationItem } from '../shared/protocol.js';
 
 interface Anchor {
@@ -152,13 +153,7 @@ export class AgySentMessageStore implements AgySentMessages {
         if (join(this.directory, name) !== path)
           bytes += (await stat(join(this.directory, name))).size;
       if (bytes > this.limits.bytes) throw new Error('发送记录容量已满');
-      const temporary = path + '.' + randomUUID() + '.tmp';
-      try {
-        await writeFile(temporary, raw, { mode: 0o600, flag: 'wx' });
-        await rename(temporary, path);
-      } finally {
-        await rm(temporary, { force: true }).catch(() => {});
-      }
+      await writeFileAtomic(path, raw);
       this.entries.set(threadId, messages);
     });
   }

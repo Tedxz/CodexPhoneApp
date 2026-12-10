@@ -9,6 +9,7 @@ import {
   renameSync,
 } from 'node:fs';
 import { join } from 'node:path';
+import { writeFileAtomicSync } from './fs-atomic.js';
 import type { ClientType, Device } from '../shared/protocol.js';
 
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -281,29 +282,19 @@ export class AuthStore {
     };
   }
   private write(record: DeviceRecord) {
-    const temporary = join(this.devices, `.${record.id}.${randomUUID()}.tmp`);
     const file = record.id + '.json';
     const target = join(this.devices, file);
+    writeFileAtomicSync(target, JSON.stringify(record));
     try {
-      writeFileSync(temporary, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-      renameSync(temporary, target);
-      try {
-        const info = statSync(target);
-        this.cacheDevice(file, {
-          ino: info.ino,
-          mtimeMs: info.mtimeMs,
-          size: info.size,
-          record: structuredClone(record),
-        });
-      } catch {
-        this.evictDevice(file);
-      }
-    } finally {
-      try {
-        unlinkSync(temporary);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
+      const info = statSync(target);
+      this.cacheDevice(file, {
+        ino: info.ino,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        record: structuredClone(record),
+      });
+    } catch {
+      this.evictDevice(file);
     }
   }
   private remove(id: string): boolean {

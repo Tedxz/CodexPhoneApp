@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import test from 'node:test';
-import ts from 'typescript';
+import { loadNativeModule } from './helpers/native-module';
 
 interface Run {
   text: string;
@@ -29,13 +27,8 @@ interface MarkdownModule {
 }
 
 // Run the shipped pure ArkTS parser, rather than a second implementation.
-const exports: Record<string, unknown> = {};
-const source = readFileSync(resolve('harmony/entry/src/main/ets/model/LightMarkdown.ets'), 'utf8');
-const compiled = ts.transpileModule(source, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
-new Function('exports', compiled)(exports);
-const { parseMarkdown, markdownInline, safeMarkdownUrl } = exports as unknown as MarkdownModule;
+const { parseMarkdown, markdownInline, safeMarkdownUrl } =
+  loadNativeModule<MarkdownModule>('model/LightMarkdown');
 const visible = (runs: Run[]) => runs.map((run) => run.text).join('');
 
 test('native inline Markdown renders emphasis, nested emphasis, strike and literal inline code', () => {

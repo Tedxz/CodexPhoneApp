@@ -9,7 +9,8 @@
   "scripts": {
     "dev": "node --import tsx server/main.ts",
     "web:dev": "vite --host 127.0.0.1",
-    "build": "tsc --noEmit && vite build",
+    "typecheck:scopes": "tsc -p tsconfig.server.json && tsc -p tsconfig.web.json",
+    "build": "tsc --noEmit && npm run typecheck:scopes && vite build",
     "start": "node --import tsx server/main.ts",
     "pair": "node --import tsx server/cli.ts pair",
     "devices": "node --import tsx server/cli.ts devices",

@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
-import ts from 'typescript';
+import test from 'node:test';
 import { describeSync, type SyncInputs } from '../shared/sync';
 import {
   DiagnosticLog,
@@ -14,29 +12,12 @@ import {
 } from '../shared/diagnostics';
 import type { EventEnvelope, ThreadSnapshot } from '../shared/protocol';
 import { EventCursor, SnapshotTracker } from '../web/state';
+import { loadNativeModule } from './helpers/native-module';
 
-function nativeModule<T>(entry: string): T {
-  const cache = new Map<string, object>();
-  function load(filename: string): object {
-    const cached = cache.get(filename);
-    if (cached) return cached;
-    const exports: Record<string, unknown> = {};
-    cache.set(filename, exports);
-    const compiled = ts.transpileModule(readFileSync(filename, 'utf8'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    }).outputText;
-    new Function('exports', 'require', compiled)(exports, (name: string) => {
-      assert.ok(name.startsWith('.'), `Unexpected native dependency: ${name}`);
-      return load(resolve(dirname(filename), `${name}.ets`));
-    });
-    return exports;
-  }
-  return load(resolve('harmony/entry/src/main/ets', `${entry}.ets`)) as T;
-}
-
-const nativeSync = nativeModule<typeof import('../shared/sync')>('model/Sync');
-const nativeDiagnostics = nativeModule<typeof import('../shared/diagnostics')>('model/Diagnostics');
-const nativeState = nativeModule<{
+const nativeSync = loadNativeModule<typeof import('../shared/sync')>('model/Sync');
+const nativeDiagnostics =
+  loadNativeModule<typeof import('../shared/diagnostics')>('model/Diagnostics');
+const nativeState = loadNativeModule<{
   EventCursor: typeof EventCursor;
   SnapshotTracker: typeof SnapshotTracker;
 }>('model/State');

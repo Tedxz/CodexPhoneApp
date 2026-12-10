@@ -4,7 +4,7 @@ import { StringDecoder } from 'node:string_decoder';
 import type { ChildProcess } from 'node:child_process';
 import type { AcpTransport } from './acp.js';
 import type { SshAgyTargetConfig } from './config.js';
-import { CodexError } from './codex.js';
+import { CodexError } from './errors.js';
 import { spawnManaged, type CommandSpawner } from './ssh.js';
 import {
   ensureNodeHost,

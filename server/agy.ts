@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import type { BackendAdapter, HistoryReadOptions } from './backend.js';
 import { StdioAcpTransport, type AcpTransport } from './acp.js';
-import { CodexError } from './codex.js';
+import { CodexError } from './errors.js';
 import { associateAgyQuota } from './agy-quota.js';
 import { isAgyPreviewSessionId } from './agy-previews.js';
 import { userMessagePreview } from './thread-preview.js';

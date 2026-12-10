@@ -1,31 +1,11 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
 import test from 'node:test';
-import ts from 'typescript';
 import { activityRows, type ActivityRow } from '../shared/activity-groups';
 import type { ConversationItem, EventEnvelope, ThreadSnapshot } from '../shared/protocol';
+import { loadNativeModule } from './helpers/native-module';
 
-function nativeModule<T>(entry: string): T {
-  const base = resolve('harmony/entry/src/main/ets');
-  const cache = new Map<string, object>();
-  function load(filename: string): object {
-    const existing = cache.get(filename);
-    if (existing) return existing;
-    const exports: Record<string, unknown> = {};
-    cache.set(filename, exports);
-    const compiled = ts.transpileModule(readFileSync(filename, 'utf8'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    }).outputText;
-    new Function('exports', 'require', 'Observed', compiled)(
-      exports,
-      (name: string) => load(resolve(dirname(filename), `${name}.ets`)),
-      (value: object) => value,
-    );
-    return exports;
-  }
-  return load(resolve(base, `${entry}.ets`)) as T;
-}
+const nativeModule = <T>(entry: string): T =>
+  loadNativeModule<T>(entry, { globals: { Observed: (value: object) => value } });
 
 interface ItemModel {
   item: ConversationItem;

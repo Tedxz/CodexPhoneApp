@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { activityDetailText } from '../shared/activity-groups';
+import { messageDeliveryLabel } from '../shared/message-delivery';
 import type {
   ConversationItem,
   ModelOption,
@@ -80,14 +81,6 @@ const ITEM_LABELS: Record<string, string> = {
   turnStatus: '任务状态',
   contextCompaction: '上下文整理',
 };
-const DELIVERY_LABELS: Record<NonNullable<ConversationItem['delivery']>, string> = {
-  sending: '正在提交',
-  submitted: '已提交，等待后端确认',
-  confirmed: '',
-  unknown: '结果待确认',
-  failed: '发送失败',
-};
-
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown">
@@ -104,7 +97,7 @@ export const Message = memo(function Message({
   item: ConversationItem;
   targetId?: string;
 }) {
-  const deliveryLabel = item.role === 'user' && item.delivery ? DELIVERY_LABELS[item.delivery] : '';
+  const deliveryLabel = messageDeliveryLabel(item);
   if (!item.role)
     return (
       <details className="tool-card" open={item.type === 'error' || item.type === 'turnStatus'}>

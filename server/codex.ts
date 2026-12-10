@@ -1,10 +1,13 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
+import { userMessagePreview } from './thread-preview.js';
 import { normalizeRateLimits } from './rate-limits.js';
 import { guardianActionDetail, guardianDeniedEvent } from './guardian.js';
 import { isMcpConfirmation, mcpConfirmationDetail } from './mcp-elicitation.js';
-import { userMessagePreview } from './thread-preview.js';
+import { BackendError, CodexError, normalizeThreadName } from './errors.js';
+import { parseQuestionReply } from './validators.js';
+export { BackendError, CodexError, normalizeThreadName };
 import {
   allowedPermissionProfiles,
   normalizePermissions,
@@ -46,28 +49,6 @@ export interface CodexAdapterOptions {
   socketFactory?: (url: string) => CodexSocket;
   requestTimeoutMs?: number;
   reconnectDelayMs?: number;
-}
-export class CodexError extends Error {
-  constructor(
-    public code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = 'CodexError';
-  }
-}
-export function normalizeThreadName(value: unknown): string {
-  const name = typeof value === 'string' ? value.trim() : '';
-  if (
-    !name ||
-    name.length > 200 ||
-    (typeof value === 'string' && /[\u0000-\u001f\u007f]/.test(value))
-  )
-    throw new CodexError(
-      'INVALID_THREAD_NAME',
-      '会话名称须为 1–200 个字符，且不能包含换行或控制字符',
-    );
-  return name;
 }
 interface Inflight {
   resolve: (value: any) => void;
@@ -186,44 +167,10 @@ const asyncQuestions = (raw: ObjectValue): InputQuestion[] | undefined => {
 const asyncQuestionReply = (
   text: string,
 ): { text: string; answeredQuestionIds: string[] } | undefined => {
-  const match =
-    /^\s*<send_user_message_question_reply>\s*([\s\S]*?)\s*<\/send_user_message_question_reply>\s*$/.exec(
-      text,
-    );
-  if (!match) return undefined;
-  try {
-    const answers: unknown = JSON.parse(match[1]!);
-    if (!Array.isArray(answers) || !answers.length) return undefined;
-    const ids = new Set<string>(),
-      readable: string[] = [];
-    for (const value of answers) {
-      const answer = record(value);
-      if (
-        Object.keys(answer).length !== 3 ||
-        !str(answer.questionItemId) ||
-        !str(answer.question).trim() ||
-        !str(answer.answer).trim()
-      )
-        return undefined;
-      const id: unknown = JSON.parse(answer.questionItemId as string);
-      if (
-        !Array.isArray(id) ||
-        id.length !== 3 ||
-        id[0] !== 'request_user_input_async' ||
-        !str(id[1]) ||
-        !Number.isSafeInteger(id[2]) ||
-        id[2] < 0
-      )
-        return undefined;
-      const questionId = JSON.stringify(id);
-      if (ids.has(questionId)) return undefined;
-      ids.add(questionId);
-      readable.push(`${answer.question}\n${answer.answer}`);
-    }
-    return { text: readable.join('\n\n'), answeredQuestionIds: [...ids] };
-  } catch {
-    return undefined;
-  }
+  const parsed = parseQuestionReply(text);
+  return parsed
+    ? { text: parsed.readable, answeredQuestionIds: parsed.answeredQuestionIds }
+    : undefined;
 };
 
 /** Shared-backend client: never launches an app-server or reads rollout files. */

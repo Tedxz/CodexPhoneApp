@@ -249,6 +249,7 @@ export interface Bootstrap {
   projectsWarning?: string;
   connection: ConnectionState;
   capabilities: Capabilities;
+  target?: TargetSummary;
 }
 
 // ArkTS uses an explicit event shape instead of structural discriminated unions.

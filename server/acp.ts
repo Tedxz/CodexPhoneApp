@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events';
 import { StringDecoder } from 'node:string_decoder';
 import type { ChildProcess } from 'node:child_process';
 import { spawnManaged, type CommandSpawner } from './ssh.js';
-import { CodexError } from './codex.js';
+import { CodexError } from './errors.js';
 
 export interface AcpTransport {
   on(event: string, listener: (...args: any[]) => void): unknown;

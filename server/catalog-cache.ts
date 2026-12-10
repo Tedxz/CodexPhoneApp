@@ -1,6 +1,7 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { writeFileAtomic } from './fs-atomic.js';
 interface Page {
   data: unknown[];
   nextCursor?: string | null;
@@ -121,15 +122,12 @@ export class CatalogCache {
       entries.shift();
       json = JSON.stringify(entries);
     }
-    const temporary = `${this.path}.${randomUUID()}.tmp`;
     this.writing = this.writing
       .then(async () => {
         try {
-          await mkdir(join(this.path, '..'), { recursive: true, mode: 0o700 });
-          await writeFile(temporary, json, { mode: 0o600 });
-          await rename(temporary, this.path);
+          await writeFileAtomic(this.path, json, { ensureDir: true });
         } catch {
-          await rm(temporary, { force: true }).catch(() => {});
+          /* Best-effort persistence for optional catalog cache. */
         }
       })
       .catch(() => {});
