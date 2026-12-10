@@ -1995,3 +1995,42 @@ test('agy history prefetch preserves a pending permission request without replay
     false,
   );
 });
+
+test('agy streams subsequent agent message and thought chunks via item.delta instead of repeating full item.updated', async (t) => {
+  const { adapter, transport, events } = fixture(t);
+  await adapter.createThread({ cwd: '/project' });
+  const eventStart = events.length;
+  transport.update('created', {
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: 'step 1' },
+  });
+  transport.update('created', {
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: ' -> step 2' },
+  });
+  transport.update('created', {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Hello' },
+  });
+  transport.update('created', {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: ' world' },
+  });
+  transport.update('created', {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: '!' },
+  });
+  const streamed = events.slice(eventStart);
+  assert.equal(streamed.filter((e) => e.type === 'item.updated').length, 2);
+  const deltas = streamed.filter((e) => e.type === 'item.delta');
+  assert.equal(deltas.length, 3);
+  assert.deepEqual(
+    deltas.map((e) => (e.type === 'item.delta' ? e.delta : '')),
+    [' -> step 2', ' world', '!'],
+  );
+  const snap = await adapter.snapshot('created');
+  assert.equal(snap.items[0].type, 'reasoning');
+  assert.equal(snap.items[0].text, 'step 1 -> step 2');
+  assert.equal(snap.items[1].type, 'agentMessage');
+  assert.equal(snap.items[1].text, 'Hello world!');
+});

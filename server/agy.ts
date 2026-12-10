@@ -1376,6 +1376,44 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     if (broadcast && !session.loading)
       this.event({ type: 'item.updated', threadId: session.thread.id, item: { ...item } }, session);
   }
+  private appendText(
+    session: Session,
+    prior: ConversationItem,
+    deltaText: string,
+    broadcast = true,
+  ): void {
+    if (!deltaText) return;
+    // Exact byte delta of appending deltaText inside a JSON-serialized string property.
+    const deltaBytes = Buffer.byteLength(JSON.stringify(deltaText)) - 2;
+    if (deltaBytes > 0) this.makeHistoryRoom(session, deltaBytes);
+    if (
+      session.bytes + deltaBytes > 32 * 1024 * 1024 ||
+      this.transcriptBytes + deltaBytes > (this.options.maxTranscriptBytes ?? 96 * 1024 * 1024)
+    ) {
+      this.disconnected(
+        new CodexError(
+          'AGY_HISTORY_TOO_LARGE',
+          'agy 会话历史超过网关内存上限，请在电脑端压缩较长会话后重试',
+        ),
+      );
+      return;
+    }
+    session.bytes += deltaBytes;
+    this.transcriptBytes += deltaBytes;
+    session.contentVersion++;
+    session.items.set(prior.id, { ...prior, text: prior.text + deltaText });
+    if (broadcast && !session.loading)
+      this.event(
+        {
+          type: 'item.delta',
+          threadId: session.thread.id,
+          turnId: prior.turnId,
+          itemId: prior.id,
+          delta: deltaText,
+        },
+        session,
+      );
+  }
   private makeHistoryRoom(current: Session, additionalBytes: number): void {
     const limit = this.options.maxTranscriptBytes ?? 96 * 1024 * 1024;
     if (this.transcriptBytes + additionalBytes <= limit) return;
@@ -1748,18 +1786,34 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       const itemId = session.streamKey!,
         prior = session.items.get(itemId);
       if (str(update.messageId)) session.stableItemIds.add(itemId);
+      const turnId = session.thread.activeTurnId ?? `history-${session.historyTurn}`;
+      const itemType =
+        kind === 'agent_thought_chunk'
+          ? 'reasoning'
+          : kind === 'user_message_chunk'
+            ? 'userMessage'
+            : 'agentMessage';
+      const itemRole =
+        kind === 'agent_thought_chunk'
+          ? undefined
+          : kind === 'user_message_chunk'
+            ? ('user' as const)
+            : ('assistant' as const);
+      if (
+        prior &&
+        prior.type === itemType &&
+        prior.role === itemRole &&
+        prior.turnId === turnId &&
+        kind !== 'user_message_chunk'
+      ) {
+        this.appendText(session, prior, text);
+        return;
+      }
       const item: ConversationItem = {
         id: itemId,
-        turnId: session.thread.activeTurnId ?? `history-${session.historyTurn}`,
-        type:
-          kind === 'agent_thought_chunk'
-            ? 'reasoning'
-            : kind === 'user_message_chunk'
-              ? 'userMessage'
-              : 'agentMessage',
-        ...(kind === 'agent_thought_chunk'
-          ? {}
-          : { role: kind === 'user_message_chunk' ? ('user' as const) : ('assistant' as const) }),
+        turnId,
+        type: itemType,
+        ...(itemRole ? { role: itemRole } : {}),
         text: (prior?.text ?? '') + text,
         ...(!session.loading ? { createdAt: prior?.createdAt ?? this.now() } : {}),
       };

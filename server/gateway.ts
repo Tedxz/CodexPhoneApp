@@ -19,8 +19,10 @@ import { creationProjects, manualWorkspacePath } from './creation-projects.js';
 import {
   HttpError,
   decodePathParam,
+  etagMatches,
   object,
   readBody as body,
+  sendCompressedJson,
   serveStaticAsset,
   settings,
   text,
@@ -163,7 +165,7 @@ export function createGateway(
       ...(snapshot.contextUser ? { contextUser: item(snapshot.contextUser) } : {}),
     });
   }
-  function send(ws: WebSocket, message: unknown): number {
+  function sendRaw(ws: WebSocket, content: string, byteLength: number): number {
     if (ws.readyState !== WebSocket.OPEN) return 0;
     if (ws.bufferedAmount > 2 * 1024 * 1024) {
       const client = clients.get(ws);
@@ -179,9 +181,12 @@ export function createGateway(
       ws.close(1013, 'Client too slow; reconnect');
       return 0;
     }
-    const content = JSON.stringify(message);
     ws.send(content);
-    return utf8Bytes(content);
+    return byteLength;
+  }
+  function send(ws: WebSocket, message: unknown): number {
+    const content = JSON.stringify(message);
+    return sendRaw(ws, content, utf8Bytes(content));
   }
   function revokeSockets() {
     for (const [ws, client] of clients)
@@ -214,6 +219,8 @@ export function createGateway(
       }
       const cursor = cursors.get(target.id)!;
       cursor.seq++;
+      let sharedScopedFrame: { content: string; bytes: number } | undefined;
+      let sharedLegacyFrame: { content: string; bytes: number } | undefined;
       // Each target is an independent stream. Legacy and scoped clients for local share its cursor.
       for (const [ws, client] of clients) {
         if (client.target.id !== target.id) continue;
@@ -221,13 +228,29 @@ export function createGateway(
           ws.close(4001);
           continue;
         }
-        const safeEvent =
-          event.type === 'item.updated'
-            ? { ...event, item: itemForBrowser(event.item, target, client.legacy) }
-            : event.type === 'connection'
-              ? { ...event, connection: target.connection }
-              : event;
-        send(ws, { type: 'event', ...cursor, event: safeEvent });
+        if (event.type === 'item.updated' && client.legacy) {
+          if (!sharedLegacyFrame) {
+            const content = JSON.stringify({
+              type: 'event',
+              ...cursor,
+              event: { ...event, item: itemForBrowser(event.item, target, true) },
+            });
+            sharedLegacyFrame = { content, bytes: utf8Bytes(content) };
+          }
+          sendRaw(ws, sharedLegacyFrame.content, sharedLegacyFrame.bytes);
+        } else {
+          if (!sharedScopedFrame) {
+            const safeEvent =
+              event.type === 'item.updated'
+                ? { ...event, item: itemForBrowser(event.item, target, false) }
+                : event.type === 'connection'
+                  ? { ...event, connection: target.connection }
+                  : event;
+            const content = JSON.stringify({ type: 'event', ...cursor, event: safeEvent });
+            sharedScopedFrame = { content, bytes: utf8Bytes(content) };
+          }
+          sendRaw(ws, sharedScopedFrame.content, sharedScopedFrame.bytes);
+        }
       }
     };
     target.codex.on('event', onEvent);
@@ -240,12 +263,9 @@ export function createGateway(
     let selectedTarget: TargetRuntime | undefined;
     let responseBytes = 0;
     let responseStatus = 200;
-    function json(response: ServerResponse, status: number, value: unknown) {
-      const content = JSON.stringify(value);
-      responseBytes = utf8Bytes(content);
+    async function json(response: ServerResponse, status: number, value: unknown) {
       responseStatus = status;
-      response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-      response.end(content);
+      responseBytes = await sendCompressedJson(req, response, status, value);
     }
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
@@ -265,7 +285,7 @@ export function createGateway(
         validateOrigin(req, true);
         if (req.headers['x-codex-phone'] !== '1') throw new HttpError(403, '缺少请求校验头');
       }
-      if (path === '/api/v1/health' && method === 'GET') return json(res, 200, { ok: true });
+      if (path === '/api/v1/health' && method === 'GET') return await json(res, 200, { ok: true });
       if (path === '/api/v1/pair' && method === 'POST') {
         if (!limiter.allow(req.socket.remoteAddress || 'unknown'))
           throw new HttpError(429, '尝试次数过多，请稍后重试');
@@ -286,7 +306,7 @@ export function createGateway(
           throw new HttpError(401, '配对凭据无效或已过期，请在电脑重新生成', 'PAIRING_EXPIRED');
         revokeSockets();
         res.setHeader('Set-Cookie', sessionCookie(result.token, secure));
-        return json(res, 200, { device: result.device });
+        return await json(res, 200, { device: result.device });
       }
       if (path.startsWith('/api/')) {
         const device = deviceFor(req);
@@ -302,17 +322,17 @@ export function createGateway(
             req.headers.origin,
           );
           if (!identified) throw new HttpError(401, '请先配对客户端', 'UNAUTHORIZED');
-          return json(res, 200, { device: identified });
+          return await json(res, 200, { device: identified });
         }
         if (path === '/api/v1/logout' && method === 'POST') {
           auth.revokeSession(sessionToken(req.headers.cookie));
           revokeSockets();
           diagnostics.removeDevice(device.id);
           res.setHeader('Set-Cookie', sessionCookie('', secure, true));
-          return json(res, 200, { ok: true });
+          return await json(res, 200, { ok: true });
         }
         if (path === '/api/v1/devices' && method === 'GET')
-          return json(res, 200, {
+          return await json(res, 200, {
             data: auth.list().map((x) => ({ ...x, current: x.id === device.id })),
           });
         const deviceMatch = /^\/api\/v1\/devices\/([a-f0-9-]{36})$/.exec(path);
@@ -320,10 +340,10 @@ export function createGateway(
           auth.revoke(deviceMatch[1]);
           revokeSockets();
           diagnostics.removeDevice(deviceMatch[1]);
-          return json(res, 200, { ok: true });
+          return await json(res, 200, { ok: true });
         }
         if (path === '/api/v1/targets' && method === 'GET')
-          return json(res, 200, { data: targets.all().map(targetSummary) });
+          return await json(res, 200, { data: targets.all().map(targetSummary) });
         const targetMatch = /^\/api\/v1\/targets\/([^/]+)(\/.*)$/.exec(path);
         const legacy = !targetMatch;
         selectedTarget = targetFor(targetMatch ? decodeURIComponent(targetMatch[1]) : 'local');
@@ -332,7 +352,7 @@ export function createGateway(
         const uploads = target.uploads;
         if (targetMatch) path = '/api/v1' + targetMatch[2];
         if (path === '/api/v1/diagnostics' && method === 'GET')
-          return json(res, 200, diagnostics.report(device.id, target.id));
+          return await json(res, 200, diagnostics.report(device.id, target.id));
         if (path === '/api/v1/bootstrap' && method === 'GET') {
           let projects = creationProjects(target.projects, [], target.kind);
           let projectsWarning: string | undefined;
@@ -352,7 +372,7 @@ export function createGateway(
             }
           }
           deviceFor(req);
-          return json(res, 200, {
+          return await json(res, 200, {
             device,
             projects,
             ...(projectsWarning ? { projectsWarning } : {}),
@@ -372,7 +392,7 @@ export function createGateway(
             cacheScopes.get(target.id)!,
             decodePathParam(previewMatch[1], '会话 ID'),
           );
-          if (cached) return json(res, 200, legacy ? legacySnapshot(cached) : cached);
+          if (cached) return await json(res, 200, legacy ? legacySnapshot(cached) : cached);
         }
         const catalogQuery =
           path === '/api/v1/workspaces'
@@ -392,14 +412,14 @@ export function createGateway(
           url.searchParams.get('force') !== '1'
         ) {
           const cached = await catalogs.peek(cacheScopes.get(target.id)!, catalogQuery);
-          if (cached) return json(res, 200, cached);
+          if (cached) return await json(res, 200, cached);
         }
         if (method === 'GET' && /^\/api\/v1\/(workspaces|models|threads(?:\/[^/]+)?)$/.test(path))
           requireBackend(target);
         if (method === 'GET' && catalogQuery && url.searchParams.get('force') === '1')
           codex.invalidateCatalog?.();
         if (path === '/api/v1/workspaces' && method === 'GET')
-          return json(
+          return await json(
             res,
             200,
             await catalogs.read(
@@ -413,7 +433,7 @@ export function createGateway(
             ),
           );
         if (path === '/api/v1/threads' && method === 'GET')
-          return json(
+          return await json(
             res,
             200,
             await catalogs.read(
@@ -451,7 +471,7 @@ export function createGateway(
           const canonical = historyPreview(snapshotForBrowser(snapshot, target, false));
           await historyStore.put(cacheScopes.get(target.id)!, { ...canonical, cache: undefined });
           const preview = legacy ? legacySnapshot(canonical) : canonical;
-          return json(res, 200, historyReply(preview, input.history));
+          return await json(res, 200, historyReply(preview, input.history));
         }
         if (threadMatch && method === 'GET') {
           const id = decodePathParam(threadMatch[1], '会话 ID');
@@ -460,28 +480,28 @@ export function createGateway(
             !cursor && url.searchParams.get('force') === '1' && codex.refreshSnapshot
               ? await codex.refreshSnapshot(id)
               : await codex.snapshot(id, cursor);
-          if (cursor) return json(res, 200, snapshotForBrowser(snapshot, target, legacy));
+          if (cursor) return await json(res, 200, snapshotForBrowser(snapshot, target, legacy));
           const response = rememberedSnapshot(snapshot, target);
-          return json(res, 200, legacy ? legacySnapshot(response) : response);
+          return await json(res, 200, legacy ? legacySnapshot(response) : response);
         }
         if (path === '/api/v1/models' && method === 'GET')
-          return json(res, 200, { data: await codex.models() });
+          return await json(res, 200, { data: await codex.models() });
         const permissionOptionsMatch = /^\/api\/v1\/threads\/([^/]+)\/permission-options$/.exec(
           path,
         );
         if (permissionOptionsMatch && method === 'GET')
-          return json(
+          return await json(
             res,
             200,
             await codex.permissionOptions(decodePathParam(permissionOptionsMatch[1], '会话 ID')),
           );
         if (path === '/api/v1/rate-limits' && method === 'GET')
-          return json(res, 200, await codex.rateLimits());
+          return await json(res, 200, await codex.rateLimits());
         if (path === '/api/v1/uploads' && method === 'POST') {
           const bytes = await body(req, MAX_IMAGE_BYTES);
           try {
             const saved = uploads.save(bytes, req.headers['content-type'] || '');
-            return json(res, 201, { ...saved, url: imageUrl(target, saved.id, legacy) });
+            return await json(res, 201, { ...saved, url: imageUrl(target, saved.id, legacy) });
           } catch (e) {
             throw new HttpError(400, (e as Error).message);
           }
@@ -490,6 +510,15 @@ export function createGateway(
         if (imageMatch && method === 'GET') {
           const image = uploads.get(imageMatch[1]);
           if (!image) throw new HttpError(404, '图片不存在');
+          const etag = `"${image.id}"`;
+          res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+          res.setHeader('ETag', etag);
+          if (etagMatches(req.headers['if-none-match'], etag)) {
+            responseStatus = 304;
+            res.writeHead(304, {});
+            res.end();
+            return;
+          }
           let content: Buffer;
           try {
             content = await readFile(image.path);
@@ -506,7 +535,7 @@ export function createGateway(
         throw new HttpError(404, '接口不存在', 'NOT_FOUND');
       }
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, '不支持此方法');
-      responseBytes = await serveStaticAsset(path, method, res);
+      responseBytes = await serveStaticAsset(req, path, method, res);
     } catch (error) {
       if (res.headersSent) {
         res.end();
@@ -521,7 +550,7 @@ export function createGateway(
             : selectedTarget && !selectedTarget.connection.connected
               ? 503
               : 500;
-      json(res, status, {
+      await json(res, status, {
         error: {
           code: e.code || (status === 503 ? 'BACKEND_UNAVAILABLE' : 'REQUEST_FAILED'),
           message: status === 500 ? '请求失败，请查看连接状态后重试' : e.message,

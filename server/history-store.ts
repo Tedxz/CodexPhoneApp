@@ -30,6 +30,7 @@ export class HistoryStore {
   private ready: Promise<void>;
   private queue: Promise<void> = Promise.resolve();
   private dirty = new Set<string>();
+  private dirtyItemIds = new Map<string, Set<string>>();
   private timer?: NodeJS.Timeout;
   private closed = false;
   private readonly directory: string;
@@ -135,8 +136,8 @@ export class HistoryStore {
   }
   async get(scope: string, threadId: string): Promise<ThreadSnapshot | undefined> {
     await this.ready;
-    const key = keyFor(scope, threadId),
-      entry = this.entries.get(key);
+    const key = keyFor(scope, threadId);
+    const entry = this.materialize(key);
     if (!entry) return;
     this.entries.delete(key);
     this.entries.set(key, entry);
@@ -145,6 +146,54 @@ export class HistoryStore {
   async put(scope: string, snapshot: ThreadSnapshot): Promise<void> {
     await this.ready;
     this.save(scope, snapshot);
+  }
+  private materialize(key: string): Entry | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) {
+      this.dirtyItemIds.delete(key);
+      return undefined;
+    }
+    const pendingItems = this.dirtyItemIds.get(key);
+    if (!pendingItems) return entry;
+    this.dirtyItemIds.delete(key);
+    const previous = new Map(
+      entry.snapshot.history?.items.map((item) => [item.id, item.hash]) ?? [],
+    );
+    const versions = entry.snapshot.items.map((item) => ({
+      id: item.id,
+      hash:
+        pendingItems.has(item.id) || !previous.has(item.id)
+          ? historyItemHash(item)
+          : previous.get(item.id)!,
+    }));
+    entry.snapshot = {
+      ...entry.snapshot,
+      history: { items: versions, revision: historyRevision(versions) },
+      cache: { savedAt: entry.savedAt },
+    };
+    const bytes = Buffer.byteLength(JSON.stringify(entry));
+    if (bytes > this.limits.entryBytes) {
+      this.entries.delete(key);
+      this.totalBytes -= this.sizes.get(key) ?? 0;
+      this.sizes.delete(key);
+      this.dirty.add(key);
+      this.schedule();
+      return undefined;
+    }
+    this.totalBytes += bytes - (this.sizes.get(key) ?? 0);
+    this.sizes.set(key, bytes);
+    this.enforceBounds();
+    return this.entries.get(key);
+  }
+  private enforceBounds(): void {
+    while (this.entries.size > this.limits.entries || this.totalBytes > this.limits.bytes) {
+      const oldest = this.entries.keys().next().value!;
+      this.totalBytes -= this.sizes.get(oldest) ?? 0;
+      this.sizes.delete(oldest);
+      this.entries.delete(oldest);
+      this.dirtyItemIds.delete(oldest);
+      this.dirty.add(oldest);
+    }
   }
   private save(scope: string, snapshot: ThreadSnapshot, preNormalized = false): void {
     if (
@@ -157,6 +206,7 @@ export class HistoryStore {
       return;
     const key = keyFor(scope, snapshot.thread.id),
       savedAt = Date.now();
+    this.dirtyItemIds.delete(key);
     const entry: Entry = {
       key,
       scope,
@@ -180,13 +230,7 @@ export class HistoryStore {
     this.totalBytes += bytes - (this.sizes.get(key) ?? 0);
     this.sizes.set(key, bytes);
     this.dirty.add(key);
-    while (this.entries.size > this.limits.entries || this.totalBytes > this.limits.bytes) {
-      const oldest = this.entries.keys().next().value!;
-      this.totalBytes -= this.sizes.get(oldest) ?? 0;
-      this.sizes.delete(oldest);
-      this.entries.delete(oldest);
-      this.dirty.add(oldest);
-    }
+    this.enforceBounds();
     this.schedule();
   }
   async event(scope: string, event: GatewayEvent): Promise<void> {
@@ -199,9 +243,35 @@ export class HistoryStore {
           ? event.threadId
           : undefined;
     if (!id) return;
-    const entry = this.entries.get(keyFor(scope, id));
+    const key = keyFor(scope, id);
+    const entry = this.entries.get(key);
     if (!entry) return;
-    const current = entry.snapshot;
+    if (event.type === 'item.delta') {
+      const index = entry.snapshot.items.findIndex((item) => item.id === event.itemId);
+      if (index < 0) return;
+      const items = entry.snapshot.items.slice();
+      items[index] = {
+        ...entry.snapshot.items[index],
+        text: entry.snapshot.items[index].text + event.delta,
+      };
+      const savedAt = Date.now();
+      entry.savedAt = savedAt;
+      entry.snapshot = { ...entry.snapshot, items, cache: { savedAt } };
+      this.entries.delete(key);
+      this.entries.set(key, entry);
+      let pending = this.dirtyItemIds.get(key);
+      if (!pending) {
+        pending = new Set();
+        this.dirtyItemIds.set(key, pending);
+      }
+      pending.add(event.itemId);
+      this.dirty.add(key);
+      this.schedule();
+      return;
+    }
+    const materialized = this.materialize(key);
+    if (!materialized) return;
+    const current = materialized.snapshot;
     let thread = current.thread;
     let items = current.items;
     let contextUser = current.contextUser;
@@ -220,12 +290,6 @@ export class HistoryStore {
         const removed = items.splice(0, items.length - 80);
         contextUser = removed.reverse().find((item) => item.role === 'user') ?? contextUser;
       }
-    } else if (event.type === 'item.delta') {
-      changedId = event.itemId;
-      const index = current.items.findIndex((item) => item.id === event.itemId);
-      if (index < 0) return;
-      items = current.items.slice();
-      items[index] = { ...current.items[index], text: current.items[index].text + event.delta };
     } else return;
     // Streaming a short delta must not hash every unchanged tool transcript again.
     const versions = items.map((item) => ({
@@ -261,10 +325,13 @@ export class HistoryStore {
     this.timer = undefined;
     const batch = [...this.dirty];
     this.dirty.clear();
-    const copies = batch.map((key) => ({
-      key,
-      json: this.entries.has(key) ? JSON.stringify(this.entries.get(key)) : undefined,
-    }));
+    const copies = batch.map((key) => {
+      const entry = this.materialize(key);
+      return {
+        key,
+        json: entry ? JSON.stringify(entry) : undefined,
+      };
+    });
     this.queue = this.queue
       .then(async () => {
         for (const { key, json } of copies) {

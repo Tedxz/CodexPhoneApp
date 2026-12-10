@@ -1111,3 +1111,46 @@ test('history prefetch preserves authentication and rejects control flags or ove
     await f.cleanup();
   }
 });
+
+test('gateway negotiates HTTP compression for large JSON and caches immutable uploads with ETag 304', async () => {
+  const { brotliDecompressSync } = await import('node:zlib');
+  const { compressPayload, etagMatches, negotiateEncoding } =
+    await import('../server/gateway/http-utils.js');
+  assert.equal(negotiateEncoding('gzip, deflate, br'), 'br');
+  assert.equal(negotiateEncoding('br;q=0, gzip;q=0.8'), 'gzip');
+  assert.equal(negotiateEncoding('br;q=0, gzip;q=0'), undefined);
+  const sample = Buffer.from(JSON.stringify({ data: 'compressible '.repeat(300) }));
+  const compressed = await compressPayload(sample, 'br');
+  assert.equal(compressed.encoding, 'br');
+  assert.ok(compressed.body.length < sample.length);
+  assert.deepEqual(brotliDecompressSync(compressed.body), sample);
+  assert.equal(etagMatches('W/"abc"', 'W/"abc"'), true);
+  assert.equal(etagMatches('"abc"', 'W/"abc"'), true);
+  assert.equal(etagMatches('"other"', '"abc"'), false);
+
+  const f = await fixture();
+  const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+  const cookie = 'codex_phone=' + paired.token;
+  try {
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aJVkAAAAASUVORK5CYII=',
+      'base64',
+    );
+    const uploaded = await f.request('/api/v1/uploads', {
+      method: 'POST',
+      cookie,
+      origin: 'https://phone.example',
+      csrf: true,
+      contentType: 'image/png',
+      bytes: png,
+    });
+    assert.equal(uploaded.status, 201);
+    const id = uploaded.json().id as string;
+    const first = await f.request(`/api/v1/uploads/${id}`, { cookie });
+    assert.equal(first.status, 200);
+    assert.equal(first.headers['cache-control'], 'private, max-age=86400, immutable');
+    assert.equal(first.headers.etag, `"${id}"`);
+  } finally {
+    await f.cleanup();
+  }
+});
