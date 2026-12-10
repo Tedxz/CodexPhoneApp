@@ -145,8 +145,9 @@
     gap: 5px;
   }
   .header-actions .icon-button {
-    min-width: 33px;
-    padding: 5px;
+    min-width: 38px;
+    min-height: 38px;
+    padding: 6px;
   }
   .icon-button {
     min-height: 38px;
@@ -207,14 +208,15 @@
     font-size: 16px;
   }
   .composer {
-    margin: 0 10px calc(10px + env(safe-area-inset-bottom));
+    margin: 0 calc(10px + env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom))
+      calc(10px + env(safe-area-inset-left));
     padding: 9px 10px 9px;
     border-radius: 13px;
   }
   .composer textarea {
     font-size: 16px;
-    min-height: 68px;
-    max-height: 130px;
+    min-height: 44px;
+    max-height: 150px;
     padding: 5px 4px;
     resize: none;
   }
@@ -225,11 +227,19 @@
   .composer-model-button {
     padding: 6px 7px;
     gap: 5px;
-    font-size: 10px;
+    font-size: 11px;
   }
   .composer-caption {
-    font-size: 8px;
+    font-size: 11px;
     margin-top: 5px;
+  }
+  .attachment button {
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .jump-to-latest {
+    right: calc(14px + env(safe-area-inset-right));
+    bottom: 12px;
   }
   .composer-tools > span {
     display: none;
@@ -380,9 +390,13 @@
 }
 @media (max-width: 700px) {
   .sync-status {
-    padding: 0 14px;
+    padding: 0 calc(14px + env(safe-area-inset-right)) 0 calc(14px + env(safe-area-inset-left));
   }
   .async-question-dock {
-    padding: 0 18px;
+    padding: 0 calc(18px + env(safe-area-inset-right)) 0 calc(18px + env(safe-area-inset-left));
+  }
+  .timeline {
+    padding-left: calc(var(--timeline-inline) + env(safe-area-inset-left));
+    padding-right: calc(var(--timeline-inline) + env(safe-area-inset-right));
   }
 }

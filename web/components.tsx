@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react';
+import { isValidElement, memo, useEffect, useRef, useState, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { activityDetailText } from '../shared/activity-groups';
@@ -57,6 +57,156 @@ export function Icon({
     </svg>
   );
 }
+function extractCodeText(node: ReactNode): string {
+  if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(extractCodeText).join('');
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractCodeText(node.props.children);
+  return '';
+}
+
+function CopyButton({ text, label = '复制代码' }: { text: string; label?: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+  const copy = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void navigator.clipboard?.writeText(text).then(
+      () => {
+        setCopied(true);
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => setCopied(false), 1800);
+      },
+      () => {},
+    );
+  };
+  return (
+    <button
+      type="button"
+      className="copy-code-button"
+      aria-label={label}
+      data-copied={copied ? 'true' : undefined}
+      onClick={copy}
+    >
+      {copied ? '已复制' : '复制'}
+    </button>
+  );
+}
+
+function CodeBlock({ children }: { children?: ReactNode }) {
+  let language = '';
+  if (isValidElement<{ className?: string }>(children)) {
+    const match = /language-([a-zA-Z0-9_+#.-]+)/.exec(children.props.className || '');
+    if (match) language = match[1];
+  }
+  const raw = extractCodeText(children).replace(/\n$/, '');
+  return (
+    <div className="code-block">
+      <div className="code-block-head">
+        <span className="code-block-lang">{language || 'code'}</span>
+        <CopyButton text={raw} />
+      </div>
+      <pre>{children}</pre>
+    </div>
+  );
+}
+
+function DiffOutput({ text }: { text: string }) {
+  const lines = text.split('\n');
+  return (
+    <pre className="diff-pre">
+      {lines.map((line, index) => {
+        const cls = line.startsWith('@@')
+          ? 'diff-line hunk'
+          : line.startsWith('+') && !line.startsWith('+++')
+            ? 'diff-line added'
+            : line.startsWith('-') && !line.startsWith('---')
+              ? 'diff-line removed'
+              : 'diff-line';
+        return (
+          <span className={cls} key={index}>
+            {line}
+            {index < lines.length - 1 ? '\n' : ''}
+          </span>
+        );
+      })}
+    </pre>
+  );
+}
+
+function MessageImage({
+  url,
+  alt,
+  onPreview,
+}: {
+  url: string;
+  alt: string;
+  onPreview: (image: { url: string; alt: string }) => void;
+}) {
+  const [failed, setFailed] = useState(false);
+  if (failed) {
+    return (
+      <span className="image-fallback" role="img" aria-label={`${alt}（加载失败）`}>
+        {alt}暂不可用
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="image-thumb-button"
+      aria-label={`放大查看${alt}`}
+      onClick={() => onPreview({ url, alt })}
+    >
+      <img src={url} alt={alt} loading="lazy" onError={() => setFailed(true)} />
+    </button>
+  );
+}
+
+function ImageLightbox({
+  image,
+  onClose,
+}: {
+  image: { url: string; alt: string };
+  onClose(): void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const element = dialog.current;
+    element?.showModal();
+    return () => element?.close();
+  }, []);
+  return (
+    <dialog
+      ref={dialog}
+      className="image-lightbox"
+      aria-label={image.alt}
+      onClose={onClose}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div className="image-lightbox-bar">
+        <span>{image.alt}</span>
+        <div className="image-lightbox-actions">
+          <a href={image.url} target="_blank" rel="noreferrer">
+            新窗口打开
+          </a>
+          <button type="button" className="icon-button" aria-label="关闭预览" onClick={onClose}>
+            <Icon name="close" />
+          </button>
+        </div>
+      </div>
+      <img src={image.url} alt={image.alt} />
+    </dialog>
+  );
+}
+
 const MARKDOWN_PLUGINS = [remarkGfm];
 const MARKDOWN_COMPONENTS: Components = {
   a: ({ href, children }) =>
@@ -67,7 +217,8 @@ const MARKDOWN_COMPONENTS: Components = {
     ) : (
       <span>{children}</span>
     ),
-  img: ({ alt }) => <span className="notice">[图片：{alt || '附件'}]</span>,
+  img: ({ alt }) => <span className="markdown-image-placeholder">[图片：{alt || '附件'}]</span>,
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
 };
 const ITEM_LABELS: Record<string, string> = {
   commandExecution: '命令执行',
@@ -97,17 +248,24 @@ export const Message = memo(function Message({
   item: ConversationItem;
   targetId?: string;
 }) {
+  const [previewImage, setPreviewImage] = useState<{ url: string; alt: string } | null>(null);
   const deliveryLabel = messageDeliveryLabel(item);
-  if (!item.role)
+  if (!item.role) {
+    const detail = activityDetailText(item);
+    const isDiff = item.type === 'diff' || item.type === 'fileChange';
     return (
       <details className="tool-card" open={item.type === 'error' || item.type === 'turnStatus'}>
         <summary>
           {ITEM_LABELS[item.type] || item.type}
-          <span>{item.status === 'inProgress' ? '进行中' : item.status || ''}</span>
+          <span className="tool-card-meta">
+            <span>{item.status === 'inProgress' ? '进行中' : item.status || ''}</span>
+            {detail && <CopyButton text={detail} label="复制输出" />}
+          </span>
         </summary>
-        <pre>{activityDetailText(item)}</pre>
+        {isDiff ? <DiffOutput text={detail} /> : <pre>{detail}</pre>}
       </details>
     );
+  }
   return (
     <article className={`message ${item.role}`} data-message-id={item.id} tabIndex={-1}>
       <div className="message-meta">
@@ -121,9 +279,12 @@ export const Message = memo(function Message({
             {item.images.map(
               (url, i) =>
                 safeImageUrl(url, targetId) && (
-                  <a href={url} target="_blank" rel="noreferrer" key={i}>
-                    <img src={url} alt={`附图 ${i + 1}`} loading="lazy" />
-                  </a>
+                  <MessageImage
+                    key={`${i}:${url}`}
+                    url={url}
+                    alt={`附图 ${i + 1}`}
+                    onPreview={setPreviewImage}
+                  />
                 ),
             )}
           </div>
@@ -134,6 +295,7 @@ export const Message = memo(function Message({
           {deliveryLabel}
         </p>
       )}
+      {previewImage && <ImageLightbox image={previewImage} onClose={() => setPreviewImage(null)} />}
     </article>
   );
 });

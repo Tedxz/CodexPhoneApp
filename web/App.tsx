@@ -499,6 +499,17 @@ function TargetWorkspace({
   }, [mobileChat, updateNotificationView]);
   const timeline = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
+  const [awayFromBottom, setAwayFromBottom] = useState(false);
+  const syncNearBottom = useCallback((value: boolean) => {
+    nearBottom.current = value;
+    setAwayFromBottom((current) => (current === !value ? current : !value));
+  }, []);
+  const jumpToLatest = useCallback(() => {
+    reviewingAsyncQuestion.current = false;
+    syncNearBottom(true);
+    const el = timeline.current;
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  }, [syncNearBottom]);
   const readingAnchor = useRef<{ threadId: string; anchor: TimelineAnchor } | undefined>(undefined);
   const commitSnapshot = useCallback(
     (
@@ -673,7 +684,7 @@ function TargetWorkspace({
       );
     if (!container || !question) return;
     reviewingAsyncQuestion.current = true;
-    nearBottom.current = false;
+    syncNearBottom(false);
     container.scrollTop +=
       question.getBoundingClientRect().top -
       container.getBoundingClientRect().top -
@@ -690,7 +701,7 @@ function TargetWorkspace({
       );
     if (!container || !card) return;
     reviewingAsyncQuestion.current = true;
-    nearBottom.current = false;
+    syncNearBottom(false);
     container.scrollTop +=
       card.getBoundingClientRect().top - container.getBoundingClientRect().top - 12;
     updateContextPrompt();
@@ -1087,8 +1098,12 @@ function TargetWorkspace({
     )
       return;
     loadListVersion.current++;
-    setThreads([]);
-    setNextThreads(null);
+    // Keep existing thread rows visible while searching inside the same scope to avoid blanking flicker.
+    const sameScopeSearch = previous.mode === next.mode && previous.workspace === next.workspace;
+    if (!sameScopeSearch) {
+      setThreads([]);
+      setNextThreads(null);
+    }
     setListError('');
     setListBusy(!!boot?.connection.connected);
   };
@@ -1592,7 +1607,7 @@ function TargetWorkspace({
     setNotice('');
     setAttachments(attachmentDrafts.current.get(id) || []);
     reviewingAsyncQuestion.current = false;
-    nearBottom.current = true;
+    syncNearBottom(true);
     const generation = snapshotReadGeneration.current;
     try {
       const store = durableCache.current;
@@ -1765,7 +1780,7 @@ function TargetWorkspace({
       );
       setModal(null);
       reviewingAsyncQuestion.current = false;
-      nearBottom.current = true;
+      syncNearBottom(true);
     } catch (e) {
       commandFailure(e, null, revision, selection);
     } finally {
@@ -2287,7 +2302,7 @@ function TargetWorkspace({
     const selection = selectionRevision.current;
     setOlderBusy(true);
     reviewingAsyncQuestion.current = true;
-    nearBottom.current = false;
+    syncNearBottom(false);
     try {
       const incoming = await targetApi<ThreadSnapshot>(
         `/threads/${encodeURIComponent(id)}?cursor=${encodeURIComponent(cursor)}`,
@@ -2678,10 +2693,12 @@ function TargetWorkspace({
                 }}
                 onScroll={() => {
                   const el = timeline.current;
-                  if (el)
-                    nearBottom.current =
+                  if (el) {
+                    const isNear =
                       !reviewingAsyncQuestion.current &&
                       el.scrollHeight - el.scrollTop - el.clientHeight < 100;
+                    syncNearBottom(isNear);
+                  }
                   updateContextPrompt();
                 }}
               >
@@ -2700,7 +2717,7 @@ function TargetWorkspace({
                     items={snapshot.items}
                     onInspect={() => {
                       reviewingAsyncQuestion.current = true;
-                      nearBottom.current = false;
+                      syncNearBottom(false);
                     }}
                     onLayout={updateContextPrompt}
                     renderItem={(item) => (
@@ -2803,6 +2820,17 @@ function TargetWorkspace({
                     {contextPrompt.text || (contextPrompt.images?.length ? '图片提问' : '空白提问')}
                   </p>
                 </aside>
+              )}
+              {awayFromBottom && snapshot.items.length > 0 && (
+                <button
+                  type="button"
+                  className="jump-to-latest"
+                  aria-label="回到底部查看最新消息"
+                  onClick={jumpToLatest}
+                >
+                  <span aria-hidden="true">↓</span>
+                  {snapshot.thread.status === 'active' ? ' 正在生成' : ' 回到底部'}
+                </button>
               )}
             </div>
             <AsyncQuestionInbox

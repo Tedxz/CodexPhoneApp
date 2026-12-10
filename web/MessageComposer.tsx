@@ -3,8 +3,11 @@ import {
   memo,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent,
+  type DragEvent,
   type FormEvent,
   type ReactNode,
 } from 'react';
@@ -85,12 +88,65 @@ export const MessageComposer = memo(
   ) {
     const [draft, setDraft] = useState(() => readDraft(threadId, targetId));
     const [modelControlsOpen, setModelControlsOpen] = useState(false);
+    const [dragOver, setDragOver] = useState(false);
+    const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(() => new Set());
     const fileInput = useRef<HTMLInputElement>(null);
+    const textareaRef = useRef<HTMLTextAreaElement>(null);
     const draftRef = useRef(draft);
     draftRef.current = draft;
     const activeScopeRef = useRef({ threadId, targetId });
     const draftBuffer = useRef<DraftBuffer | null>(null);
     if (!draftBuffer.current) draftBuffer.current = new DraftBuffer();
+
+    useLayoutEffect(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.style.height = 'auto';
+      const maxHeight = window.matchMedia('(max-width: 700px)').matches ? 150 : 200;
+      el.style.height = `${Math.min(el.scrollHeight, maxHeight)}px`;
+    }, [draft]);
+
+    const canAcceptImages =
+      ready && !readOnly && imagesAvailable && !uploading && !sending && attachments.length < 8;
+
+    const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+      if (!canAcceptImages) return;
+      const items = event.clipboardData?.items;
+      if (!items?.length) return;
+      const files: File[] = [];
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file' && ['image/png', 'image/jpeg', 'image/webp'].includes(item.type)) {
+          const file = item.getAsFile();
+          if (file) files.push(file);
+        }
+      }
+      if (!files.length) return;
+      event.preventDefault();
+      onUploadFiles(files);
+    };
+
+    const handleDragOver = (event: DragEvent<HTMLFormElement>) => {
+      if (!canAcceptImages) return;
+      if (!Array.from(event.dataTransfer?.types || []).includes('Files')) return;
+      event.preventDefault();
+      if (!dragOver) setDragOver(true);
+    };
+
+    const handleDragLeave = (event: DragEvent<HTMLFormElement>) => {
+      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+      setDragOver(false);
+    };
+
+    const handleDrop = (event: DragEvent<HTMLFormElement>) => {
+      setDragOver(false);
+      if (!canAcceptImages) return;
+      const files = Array.from(event.dataTransfer?.files || []).filter((file) =>
+        ['image/png', 'image/jpeg', 'image/webp'].includes(file.type),
+      );
+      if (!files.length) return;
+      event.preventDefault();
+      onUploadFiles(files);
+    };
 
     const flushDraft = () => {
       draftBuffer.current?.flush();
@@ -145,7 +201,13 @@ export const MessageComposer = memo(
     };
 
     return (
-      <form className="composer" onSubmit={handleSubmit}>
+      <form
+        className={`composer${dragOver ? ' drag-over' : ''}`}
+        onSubmit={handleSubmit}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+      >
         {modelControlsOpen && (
           <div className="composer-model-panel" id="composer-model-settings">
             <ModelControls
@@ -161,7 +223,23 @@ export const MessageComposer = memo(
           <div className="attachment-list">
             {attachments.map((image) => (
               <div className="attachment" key={image.id}>
-                <img src={image.url} alt={image.name} />
+                {brokenThumbs.has(image.id) ? (
+                  <span className="attachment-broken" aria-hidden="true">
+                    图
+                  </span>
+                ) : (
+                  <img
+                    src={image.url}
+                    alt={image.name}
+                    onError={() =>
+                      setBrokenThumbs((prev) => {
+                        const next = new Set(prev);
+                        next.add(image.id);
+                        return next;
+                      })
+                    }
+                  />
+                )}
                 <span>{image.name}</span>
                 <button
                   type="button"
@@ -177,6 +255,7 @@ export const MessageComposer = memo(
         )}
         <div className="composer-row">
           <textarea
+            ref={textareaRef}
             aria-label="发送给 Codex 的消息"
             value={draft}
             placeholder={
@@ -189,8 +268,9 @@ export const MessageComposer = memo(
                     : '描述你想做的事…'
             }
             maxLength={64000}
-            rows={3}
+            rows={2}
             disabled={readOnly || sending}
+            onPaste={handlePaste}
             onChange={(e) => {
               if (readOnly) return;
               const value = e.target.value;
