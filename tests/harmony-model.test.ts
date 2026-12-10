@@ -11125,7 +11125,7 @@ test('Harmony history prefetch uses the scoped readonly endpoint with an increme
   const request = mocked.requests[0];
   assert.equal(request.url, 'https://example.com/api/v1/targets/remote/threads/thread/history');
   assert.equal(request.options.method, 'POST');
-  assert.equal(request.options.readTimeout, 15000);
+  assert.equal(request.options.readTimeout, 30000);
   assert.deepEqual(JSON.parse(String(request.options.extraData)), { history: value.history });
 });
 

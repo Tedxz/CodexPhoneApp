@@ -240,11 +240,13 @@ test('deadline and network errors back off even when conversation metadata keeps
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let now = 1000;
   let reads = 0;
+  let signal: AbortSignal | undefined;
   const prefetch = new HistoryPrefetcher({
     scope: 'target',
     now: () => now,
-    read: async () => {
+    read: async (_id, _history, current) => {
       reads++;
+      signal = current;
       return new Promise<ThreadSnapshot>(() => {});
     },
     base: () => undefined,
@@ -257,6 +259,11 @@ test('deadline and network errors back off even when conversation metadata keeps
   now += 15_000;
   t.mock.timers.tick(15_000);
   await setImmediate();
+  assert.equal(signal?.aborted, false, 'a slow backend history check gets more than 15 seconds');
+  now += 15_000;
+  t.mock.timers.tick(15_000);
+  await setImmediate();
+  assert.equal(signal?.aborted, true, 'the background read is still bounded at 30 seconds');
   for (let i = 0; i < 10; i++) {
     now += 1000;
     prefetch.update([summary('one', now)], true);

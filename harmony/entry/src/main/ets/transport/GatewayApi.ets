@@ -104,7 +104,7 @@ export class GatewayApi {
   async historyPrefetch(id: string, history?: HistorySyncCursor): Promise<ThreadSnapshot> {
     const input: HistoryPrefetchInput = { history: history };
     const response = await this.request(`${this.targetPrefix}/threads/${encodeURIComponent(id)}/history`,
-      http.RequestMethod.POST, JSON.stringify(input), 'application/json', false, 15000);
+      http.RequestMethod.POST, JSON.stringify(input), 'application/json', false, 30000);
     return this.parse(this.responseText(response)) as ThreadSnapshot;
   }
 

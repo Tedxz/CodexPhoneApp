@@ -134,7 +134,7 @@ export class HistoryPrefetcher {
     const timeout = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 15_000);
+    }, 30_000);
     let rejectAborted: (() => void) | undefined;
     try {
       const base = this.options.base(thread.id);
