@@ -94,6 +94,47 @@ test('uploads reject MIME spoofing, SVG, oversized data and unowned paths', () =
   }
 });
 
+test('dual UploadStore instances sharing dataDir resolve each other local, remote and removed images', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-dual-upload-'));
+  try {
+    const gatewayA = new UploadStore(dir);
+    const gatewayB = new UploadStore(dir);
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aJVkAAAAASUVORK5CYII=',
+      'base64',
+    );
+
+    // Local image uploaded and attached via Gateway A is immediately visible on Gateway B.
+    const localSaved = gatewayA.save(png, 'image/png');
+    const [localPath] = gatewayA.attach([localSaved.id]);
+    assert.equal(gatewayB.urlForPath(localPath), localSaved.url);
+
+    // Remote SSH image uploaded via Gateway A (even after Gateway B saw initial metadata) resolves on Gateway B.
+    const remoteSaved = gatewayA.save(png, 'image/png');
+    assert.equal(gatewayB.urlForPath(gatewayA.get(remoteSaved.id)!.path), remoteSaved.url);
+    const stagedUuidPath = `/var/tmp/remote-uploads/${remoteSaved.id}.png`;
+    gatewayA.recordRemotePath(remoteSaved.id, stagedUuidPath);
+    gatewayA.attachRemote([remoteSaved.id]);
+    assert.equal(gatewayB.urlForPath(stagedUuidPath), remoteSaved.url);
+
+    // Custom non-UUID remotePath staged via Gateway A also resolves via incremental disk sync on Gateway B.
+    const customSaved = gatewayA.save(png, 'image/png');
+    const customRemotePath = '/var/tmp/remote-uploads/custom-staged-image.png';
+    gatewayA.recordRemotePath(customSaved.id, customRemotePath);
+    gatewayA.attachRemote([customSaved.id]);
+    assert.equal(gatewayB.urlForPath(customRemotePath), customSaved.url);
+
+    // Unattached draft upload removed on Gateway A is evicted on Gateway B.
+    const transient = gatewayA.save(png, 'image/png');
+    const transientPath = gatewayA.get(transient.id)!.path;
+    assert.equal(gatewayB.urlForPath(transientPath), transient.url);
+    gatewayA.remove(transient.id);
+    assert.equal(gatewayB.urlForPath(transientPath), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('AuthStore cache sees cross-instance revocation immediately and prunes expired pairing files', () => {
   const dir = mkdtempSync(join(tmpdir(), 'phone-auth-cache-'));
   let now = 1000;

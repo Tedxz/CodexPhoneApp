@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 go_bin="${GO:-go}"
 export GOTOOLCHAIN=local
 export CGO_ENABLED=0
-release_version=1.0.0
+release_version=1.0.1
 mkdir -p dist
 platforms=(linux-amd64 linux-arm64 darwin-amd64 darwin-arm64)
 if (( $# )); then platforms=("$@"); fi

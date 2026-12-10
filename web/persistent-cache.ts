@@ -281,27 +281,31 @@ interface CacheIndexEntry {
 let scopeIndex: Map<string, CacheIndexEntry> | undefined;
 let writesSinceSync = 0;
 
-function readIndex(store: IDBObjectStore): Promise<Map<string, CacheIndexEntry>> {
-  return new Promise((resolve, reject) => {
-    const index = new Map<string, CacheIndexEntry>();
-    const req = store.openCursor();
-    req.onsuccess = () => {
-      const cursor = req.result;
-      if (!cursor) {
-        resolve(index);
-        return;
-      }
-      const entry = cursor.value as CacheRecord;
-      index.set(entry.scope, {
-        scope: entry.scope,
-        owner: entry.owner,
-        touched: entry.touched,
-        bytes: entry.bytes,
+function syncAndPruneIndex(store: IDBObjectStore, currentRecord: CacheRecord): void {
+  const index = new Map<string, CacheIndexEntry>();
+  const req = store.openCursor();
+  req.onsuccess = () => {
+    const cursor = req.result;
+    if (!cursor) {
+      index.set(currentRecord.scope, {
+        scope: currentRecord.scope,
+        owner: currentRecord.owner,
+        touched: currentRecord.touched,
+        bytes: currentRecord.bytes,
       });
-      cursor.continue();
-    };
-    req.onerror = () => reject(req.error);
-  });
+      pruneIndex(store, index);
+      scopeIndex = index;
+      return;
+    }
+    const entry = cursor.value as CacheRecord;
+    index.set(entry.scope, {
+      scope: entry.scope,
+      owner: entry.owner,
+      touched: entry.touched,
+      bytes: entry.bytes,
+    });
+    cursor.continue();
+  };
 }
 
 function pruneIndex(store: IDBObjectStore, index: Map<string, CacheIndexEntry>): void {
@@ -346,21 +350,7 @@ export const browserCacheStorage: CacheStorage = {
       store.put(record);
       if (shouldSync) {
         writesSinceSync = 0;
-        void readIndex(store).then(
-          (index) => {
-            index.set(record.scope, {
-              scope: record.scope,
-              owner: record.owner,
-              touched: record.touched,
-              bytes: record.bytes,
-            });
-            pruneIndex(store, index);
-            scopeIndex = index;
-          },
-          () => {
-            /* Transaction error handler propagates failures. */
-          },
-        );
+        syncAndPruneIndex(store, record);
       } else {
         scopeIndex!.set(record.scope, {
           scope: record.scope,

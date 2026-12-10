@@ -1,5 +1,5 @@
 import { common } from '@kit.AbilityKit';
-import { MarkdownBlock, MarkdownCell, MarkdownRow, MarkdownRun, parseMarkdown, safeMarkdownUrl } from '../model/LightMarkdown';
+import { MarkdownBlock, markdownBlockKey, MarkdownCell, MarkdownRow, MarkdownRun, parseMarkdown, safeMarkdownUrl } from '../model/LightMarkdown';
 import { BORDER, CARD_BACKGROUND, CODE_BACKGROUND, GREEN, HAIRLINE, INK, MUTED, RADIUS_CONTROL } from './Theme';
 
 @Component
@@ -92,7 +92,7 @@ export struct MarkdownText {
     Column({ space: 7 }) {
       ForEach(this.parsed, (entry: MarkdownBlock) => {
         MarkdownBlockView({ entry: entry, onOpenLink: (value: string) => { void this.openLink(value); } })
-      }, (entry: MarkdownBlock) => `${entry.id}:${entry.kind}`)
+      }, (entry: MarkdownBlock) => markdownBlockKey(entry))
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 }

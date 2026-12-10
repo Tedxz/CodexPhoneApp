@@ -138,6 +138,44 @@ export function applyDeltaBatch(
   return { ...snapshot, items: mergeItems(snapshot.items, [...changed.values()]) };
 }
 
+/** Batch high-frequency item.delta envelopes to animation frames, flushing synchronously before snapshot reconciliation. */
+export class DeltaBatcher {
+  private pending: EventEnvelope[] = [];
+  private frame: number | null = null;
+  constructor(
+    private readonly onFlush: (batch: EventEnvelope[]) => void,
+    private readonly scheduleFrame: (callback: () => void) => number = (cb) =>
+      requestAnimationFrame(cb),
+    private readonly cancelFrame: (handle: number) => void = (id) => cancelAnimationFrame(id),
+  ) {}
+  push(envelope: EventEnvelope): void {
+    this.pending.push(envelope);
+    if (this.frame === null) {
+      this.frame = this.scheduleFrame(() => {
+        this.frame = null;
+        this.flush();
+      });
+    }
+  }
+  flush(): void {
+    if (this.frame !== null) {
+      this.cancelFrame(this.frame);
+      this.frame = null;
+    }
+    if (!this.pending.length) return;
+    const batch = this.pending;
+    this.pending = [];
+    this.onFlush(batch);
+  }
+  clear(): void {
+    if (this.frame !== null) {
+      this.cancelFrame(this.frame);
+      this.frame = null;
+    }
+    this.pending = [];
+  }
+}
+
 /** Reconcile an HTTP/RPC snapshot with events delivered ahead of its response. */
 export class SnapshotTracker {
   private events: EventEnvelope[] = [];
@@ -267,5 +305,44 @@ export function storeDraft(threadId: string, draft: string, targetId = 'local'):
     if (targetId === 'local') sessionStorage.removeItem(`codex-phone:draft:${threadId}`);
   } catch {
     /* Storage is optional. */
+  }
+}
+
+/** Debounce per-thread draft writes while guaranteeing flushes never overwrite another thread's saved draft. */
+export class DraftBuffer {
+  private pending: {
+    timer: ReturnType<typeof setTimeout>;
+    threadId: string;
+    targetId: string;
+    text: string;
+  } | null = null;
+  constructor(private readonly delayMs = 250) {}
+  schedule(threadId: string, targetId: string, text: string): void {
+    if (this.pending) {
+      if (this.pending.threadId !== threadId || this.pending.targetId !== targetId) {
+        this.flush();
+      } else {
+        clearTimeout(this.pending.timer);
+        this.pending = null;
+      }
+    }
+    const timer = setTimeout(() => {
+      this.pending = null;
+      storeDraft(threadId, text, targetId);
+    }, this.delayMs);
+    this.pending = { timer, threadId, targetId, text };
+  }
+  flush(): void {
+    if (!this.pending) return;
+    const { timer, threadId, targetId, text } = this.pending;
+    clearTimeout(timer);
+    this.pending = null;
+    storeDraft(threadId, text, targetId);
+  }
+  clearIfMatch(threadId: string, targetId: string): void {
+    if (this.pending?.threadId === threadId && this.pending.targetId === targetId) {
+      clearTimeout(this.pending.timer);
+      this.pending = null;
+    }
   }
 }

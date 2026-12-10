@@ -11,7 +11,15 @@ import {
   type DiagnosticReport,
 } from '../shared/diagnostics';
 import type { EventEnvelope, ThreadSnapshot } from '../shared/protocol';
-import { EventCursor, SnapshotTracker } from '../web/state';
+import {
+  applyDeltaBatch,
+  DeltaBatcher,
+  DraftBuffer,
+  EventCursor,
+  readDraft,
+  SnapshotTracker,
+  storeDraft,
+} from '../web/state';
 import { loadNativeModule } from './helpers/native-module';
 
 const nativeSync = loadNativeModule<typeof import('../shared/sync')>('model/Sync');
@@ -416,4 +424,97 @@ test('shared delayed snapshot and older page fixtures preserve latest text, mess
     assert.throws(() => tracker.reconcile(current, snapshot('过期回答', 2)), /重新同步/);
   }
   assert.deepEqual(results[0], results[1]);
+});
+
+test('Web animation-frame delta batching interleaved with snapshot reconciliation never duplicates streamed text', () => {
+  let scheduled: (() => void) | null = null;
+  let nextHandle = 1;
+  const tracker = new SnapshotTracker();
+  let current: ThreadSnapshot | null = snapshot('Hello', 10, false);
+  const batcher = new DeltaBatcher(
+    (batch) => {
+      current = applyDeltaBatch(current, batch);
+    },
+    (cb) => {
+      scheduled = cb;
+      return nextHandle++;
+    },
+    () => {
+      scheduled = null;
+    },
+  );
+
+  // Delta seq=11 arrives before syncSnapshot(seq=10) resolves and queues an animation frame.
+  const worldDelta = event(11, ' world');
+  tracker.record(worldDelta);
+  batcher.push(worldDelta);
+  assert.ok(scheduled, 'delta is queued for animation frame');
+
+  // Snapshot response (still at cursor seq=10, text="Hello") arrives before rAF fires.
+  batcher.flush();
+  current = tracker.reconcile(current, snapshot('Hello', 10, false));
+  assert.equal(current.items[0].text, 'Hello world');
+  assert.equal(scheduled, null, 'flush cancels the pending animation frame');
+
+  // Even if an old frame callback had been invoked, nothing remains queued to re-apply seq=11.
+  batcher.flush();
+  assert.equal(current.items[0].text, 'Hello world');
+
+  // Prepending an older history page while another delta seq=12 is buffered preserves it once.
+  const bangDelta = event(12, '!');
+  tracker.record(bangDelta);
+  batcher.push(bangDelta);
+  const olderPage = snapshot('Earlier', 12, true);
+  olderPage.items[0].id = 'older-item';
+  batcher.flush();
+  current = tracker.reconcile(current, olderPage, true);
+  assert.equal(current.items[1].text, 'Hello world!');
+});
+
+test('Web DraftBuffer preserves previous thread draft across new thread creation and thread switches', async () => {
+  const backing = new Map<string, string>();
+  const previousStorage = (globalThis as { sessionStorage?: Storage }).sessionStorage;
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => backing.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        backing.set(key, value);
+      },
+      removeItem: (key: string) => {
+        backing.delete(key);
+      },
+    },
+  });
+  try {
+    // Case 1: Draft already persisted (> debounce), then user creates a brand-new thread.
+    const bufferA = new DraftBuffer(5);
+    bufferA.schedule('thread-old', 'local', '未发送的重要草稿');
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal(readDraft('thread-old', 'local'), '未发送的重要草稿');
+
+    // Simulate createThread: flush old composer, initialize new thread draft to '', unmount old composer.
+    bufferA.flush();
+    storeDraft('thread-new', '', 'local');
+    bufferA.flush();
+    assert.equal(readDraft('thread-old', 'local'), '未发送的重要草稿');
+    assert.equal(readDraft('thread-new', 'local'), '');
+
+    // Case 2: Draft typed < debounce window immediately before creating a new thread.
+    const bufferB = new DraftBuffer(5000);
+    bufferB.schedule('thread-fast', 'local', '刚输入未满250ms的草稿');
+    bufferB.flush();
+    storeDraft('thread-new-2', '', 'local');
+    assert.equal(readDraft('thread-fast', 'local'), '刚输入未满250ms的草稿');
+    assert.equal(readDraft('thread-new-2', 'local'), '');
+  } finally {
+    if (previousStorage === undefined) {
+      delete (globalThis as { sessionStorage?: Storage }).sessionStorage;
+    } else {
+      Object.defineProperty(globalThis, 'sessionStorage', {
+        configurable: true,
+        value: previousStorage,
+      });
+    }
+  }
 });

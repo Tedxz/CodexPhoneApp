@@ -94,6 +94,7 @@ rl.on('line', (line) => {
       JSON.parse((await exec(binary, ['health', '--state-dir', stateDir])).stdout);
     try {
       await until(() => existsSync(join(stateDir, 'host.sock')));
+      assert.equal((await health()).version, '1.0.1');
       transport = new HostAcpTransport({
         config: {
           id: 'isolated-test',
@@ -103,7 +104,7 @@ rl.on('line', (line) => {
           agy: { executable, cwd: root },
           projects: [],
         },
-        installation: { stateDir, executable: binary, version: '1.0.0', protocol: 1 },
+        installation: { stateDir, executable: binary, version: '1.0.1', protocol: 1 },
         reconnectDelayMs: 250,
         reconnectTimeoutMs: 3000,
         spawn() {

@@ -19,6 +19,9 @@ export interface MarkdownBlock {
   runs: MarkdownRun[];
   rows: MarkdownRow[];
 }
+export function markdownBlockKey(entry: MarkdownBlock): string {
+  return `${entry.id}:${entry.kind}:${entry.level}:${entry.depth}:${entry.marker}:${entry.text}`;
+}
 const INLINE_LIMIT: number = 16000;
 const TOKEN_LIMIT: number = 300;
 

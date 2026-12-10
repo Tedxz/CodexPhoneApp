@@ -53,14 +53,14 @@ struct TimelineQuestionSection {
 @Component
 struct TimelineItem {
   @ObjectLink model: TimelineItemModel;
-  store: AppStore | undefined = undefined;
+  @ObjectLink store: AppStore;
   onToggleTool: (id: string) => void = () => {};
 
   build() {
     Column({ space: 10 }) {
-      MessageCard({ item: this.model.item, imageSource: (path: string): string => this.store ? this.store.imageUrl(path) : '',
+      MessageCard({ item: this.model.item, imageSource: (path: string): string => this.store.imageUrl(path),
         expanded: this.model.expanded, onToggle: this.onToggleTool })
-      if (this.model.item.questions?.length && this.store) {
+      if (this.model.item.questions?.length) {
         TimelineQuestionSection({ item: this.model.item, store: this.store })
       }
     }.id(`timeline-item:${this.model.item.id}`).width('100%')
@@ -72,7 +72,7 @@ struct TimelineItem {
 @Component
 export struct TimelineRow {
   @ObjectLink model: TimelineRowModel;
-  store: AppStore | undefined = undefined;
+  @ObjectLink store: AppStore;
   onToggleTool: (id: string) => void = () => {};
   onToggleActivity: (id: string) => void = () => {};
 

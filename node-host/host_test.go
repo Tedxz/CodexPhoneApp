@@ -658,3 +658,66 @@ func TestParseRPCNormalizesEquivalentIDs(t *testing.T) {
 		t.Fatalf("numeric and string IDs must remain distinct: %q", idInt)
 	}
 }
+
+func TestConcurrentCacheEvictionAndActiveBridgePumpNoRace(t *testing.T) {
+	config := defaultLimits()
+	config.channelBytes = 8 * 1024
+	config.totalBytes = 12 * 1024
+	h := newHost(config)
+	defer h.close()
+
+	const workers = 3
+	clients := make([]*testClient, workers)
+	for i := 0; i < workers; i++ {
+		client, hello := testAttach(t, h, requestFor(t, fmt.Sprintf("test-race-evict-channel-%d", i)))
+		if hello["kind"] != "hello" {
+			t.Fatalf("expected hello, got %#v", hello)
+		}
+		clients[i] = client
+	}
+
+	done := make(chan error, workers)
+	for i, client := range clients {
+		go func(idx int, c *testClient) {
+			for round := 0; round < 6; round++ {
+				reqID := idx*100 + round + 1
+				_ = c.conn.SetDeadline(time.Now().Add(10 * time.Second))
+				if err := json.NewEncoder(c.conn).Encode(map[string]any{
+					"kind":    "message",
+					"message": map[string]any{"id": reqID, "method": "flood"},
+				}); err != nil {
+					done <- err
+					return
+				}
+				for {
+					line, err := readLine(c.reader, 64*1024)
+					if err != nil {
+						done <- err
+						return
+					}
+					var frame map[string]any
+					if err := json.Unmarshal(line, &frame); err != nil {
+						done <- err
+						return
+					}
+					if frame["kind"] == "error" {
+						// Under tight eviction pressure EVENT_GAP is a valid protocol outcome, without racing.
+						done <- nil
+						return
+					}
+					msg, _ := frame["message"].(map[string]any)
+					if idFloat, ok := msg["id"].(float64); ok && int(idFloat) == reqID {
+						break
+					}
+				}
+			}
+			done <- nil
+		}(i, client)
+	}
+
+	for i := 0; i < workers; i++ {
+		if err := <-done; err != nil {
+			t.Fatalf("concurrent stream failed: %v", err)
+		}
+	}
+}

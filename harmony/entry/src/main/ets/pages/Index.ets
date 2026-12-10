@@ -1139,16 +1139,16 @@ struct Index {
   }
 
   private threadRowKey(thread: ThreadSummary): string {
-    return `${thread.id}:${thread.updatedAt}:${thread.lastActivityAt ?? ''}:${thread.status}:${thread.title}:${thread.preview}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`;
+    return `${thread.id}:${thread.updatedAt}:${thread.lastActivityAt ?? ''}:${thread.status}:${thread.activeTurnId ?? ''}:${thread.title}:${thread.preview}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`;
   }
 
   private workspaceRowKey(workspace: WorkspaceSummary): string {
     const expanded = this.store.expandedWorkspaces.includes(workspace.cwd);
-    const base = `${workspace.cwd}:${workspace.name}:${workspace.threadCount}:${workspace.activeCount}:${workspace.updatedAt}:${expanded}:${this.store.includeHiddenThreads}`;
+    const base = `${workspace.cwd}:${this.workspaceLabel(workspace.cwd)}:${workspace.threadCount}:${workspace.activeCount}:${workspace.updatedAt}:${expanded}:${this.store.includeHiddenThreads}`;
     if (!expanded) return base;
     const page = this.store.workspacePage(workspace.cwd);
     const displayed = this.store.displayedWorkspaceThreads(workspace.cwd)
-      .map((thread: ThreadSummary) => `${thread.id}:${thread.updatedAt}:${thread.status}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`)
+      .map((thread: ThreadSummary) => this.threadRowKey(thread))
       .join(',');
     return `${base}:${page.busy}:${page.error}:${page.cursor}:${page.threads.length}:${displayed}`;
   }

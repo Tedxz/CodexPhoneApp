@@ -366,3 +366,14 @@ esac
     }
   },
 );
+
+test('node-host release version in build.sh and main.go match and advance past 1.0.0', () => {
+  const buildScript = readFileSync('node-host/build.sh', 'utf8');
+  const mainGo = readFileSync('node-host/main.go', 'utf8');
+  const buildMatch = /^release_version=([0-9]+\.[0-9]+\.[0-9]+)$/m.exec(buildScript);
+  const goMatch = /^var version = "([0-9]+\.[0-9]+\.[0-9]+)"$/m.exec(mainGo);
+  assert.ok(buildMatch, 'build.sh must declare release_version');
+  assert.ok(goMatch, 'main.go must declare version');
+  assert.equal(buildMatch[1], goMatch[1]);
+  assert.notEqual(buildMatch[1], '1.0.0');
+});

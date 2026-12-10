@@ -10,7 +10,7 @@ import {
 import type { ModelOption, SessionSettings, ThreadSnapshot } from '../shared/protocol';
 import { Icon, ModelControls } from './components';
 import { remainingDraftText } from './draft-submission';
-import { readDraft, storeDraft } from './state';
+import { DraftBuffer, readDraft, storeDraft } from './state';
 
 export interface ComposerAttachment {
   id: string;
@@ -21,7 +21,6 @@ export interface ComposerAttachment {
 export interface MessageComposerHandle {
   flushDraft(): void;
   consumeSubmitted(threadId: string, submittedText: string): void;
-  setDraft(text: string): void;
 }
 
 interface MessageComposerProps {
@@ -83,36 +82,21 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
     const fileInput = useRef<HTMLInputElement>(null);
     const draftRef = useRef(draft);
     draftRef.current = draft;
-    const activeThreadRef = useRef(threadId);
-    const pendingSave = useRef<{
-      timer: ReturnType<typeof setTimeout>;
-      threadId: string;
-      text: string;
-    } | null>(null);
+    const activeScopeRef = useRef({ threadId, targetId });
+    const draftBuffer = useRef<DraftBuffer | null>(null);
+    if (!draftBuffer.current) draftBuffer.current = new DraftBuffer();
 
     const flushDraft = () => {
-      if (pendingSave.current) {
-        clearTimeout(pendingSave.current.timer);
-        storeDraft(pendingSave.current.threadId, pendingSave.current.text, targetId);
-        pendingSave.current = null;
-      } else {
-        storeDraft(activeThreadRef.current, draftRef.current, targetId);
-      }
-    };
-
-    const scheduleDraftSave = (id: string, text: string) => {
-      if (pendingSave.current) clearTimeout(pendingSave.current.timer);
-      const timer = setTimeout(() => {
-        pendingSave.current = null;
-        storeDraft(id, text, targetId);
-      }, 250);
-      pendingSave.current = { timer, threadId: id, text };
+      draftBuffer.current?.flush();
     };
 
     useEffect(() => {
-      if (activeThreadRef.current !== threadId) {
-        flushDraft();
-        activeThreadRef.current = threadId;
+      if (
+        activeScopeRef.current.threadId !== threadId ||
+        activeScopeRef.current.targetId !== targetId
+      ) {
+        draftBuffer.current?.flush();
+        activeScopeRef.current = { threadId, targetId };
         const next = readDraft(threadId, targetId);
         draftRef.current = next;
         setDraft(next);
@@ -125,27 +109,19 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
         setModelControlsOpen(false);
     }, [ready, readOnly, snapshot.thread.status, sending]);
 
-    useEffect(
-      () => () => {
-        if (pendingSave.current) {
-          clearTimeout(pendingSave.current.timer);
-          storeDraft(pendingSave.current.threadId, pendingSave.current.text, targetId);
-          pendingSave.current = null;
-        }
-      },
-      [targetId],
-    );
+    useEffect(() => () => draftBuffer.current?.flush(), []);
 
     useImperativeHandle(
       ref,
       () => ({
         flushDraft,
         consumeSubmitted(submittedThreadId: string, submittedText: string) {
-          if (pendingSave.current?.threadId === submittedThreadId) {
-            clearTimeout(pendingSave.current.timer);
-            pendingSave.current = null;
-          }
-          if (activeThreadRef.current !== submittedThreadId) return;
+          draftBuffer.current?.clearIfMatch(submittedThreadId, targetId);
+          if (
+            activeScopeRef.current.threadId !== submittedThreadId ||
+            activeScopeRef.current.targetId !== targetId
+          )
+            return;
           setDraft((current) => {
             const next = remainingDraftText(current, submittedText);
             draftRef.current = next;
@@ -153,25 +129,13 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
             return next;
           });
         },
-        setDraft(text: string) {
-          if (pendingSave.current) {
-            clearTimeout(pendingSave.current.timer);
-            pendingSave.current = null;
-          }
-          draftRef.current = text;
-          setDraft(text);
-        },
       }),
       [targetId],
     );
 
     const handleSubmit = (event: FormEvent) => {
       event.preventDefault();
-      if (pendingSave.current) {
-        clearTimeout(pendingSave.current.timer);
-        storeDraft(pendingSave.current.threadId, pendingSave.current.text, targetId);
-        pendingSave.current = null;
-      }
+      draftBuffer.current?.flush();
       onSend(draftRef.current);
     };
 
@@ -227,7 +191,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
               const value = e.target.value;
               draftRef.current = value;
               setDraft(value);
-              scheduleDraftSave(threadId, value);
+              draftBuffer.current?.schedule(threadId, targetId, value);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) {

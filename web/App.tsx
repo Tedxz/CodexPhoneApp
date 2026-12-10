@@ -86,6 +86,7 @@ import {
 import {
   applyDeltaBatch,
   applyEvent,
+  DeltaBatcher,
   describeError,
   readDraft,
   storeDraft,
@@ -541,6 +542,14 @@ function TargetWorkspace({
     },
     [updateNotificationView],
   );
+  const commitSnapshotRef = useRef(commitSnapshot);
+  commitSnapshotRef.current = commitSnapshot;
+  const deltaBatcher = useRef<DeltaBatcher | null>(null);
+  if (!deltaBatcher.current) {
+    deltaBatcher.current = new DeltaBatcher((batch) => {
+      commitSnapshotRef.current((current) => applyDeltaBatch(current, batch));
+    });
+  }
   const client = useRef<LiveClient | null>(null);
   const snapshotRequestVersion = useRef(0);
   const snapshotReadGeneration = useRef(0);
@@ -691,10 +700,12 @@ function TargetWorkspace({
     else setError(describeError(e));
   };
   const invalidateWorkspace = useCallback(() => {
+    deltaBatcher.current?.flush();
     historyPrefetch.current?.dispose();
     historyPrefetch.current = null;
     notifications.deactivate();
     if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
+    deltaBatcher.current?.clear();
     previewCache.current.clear();
     canonicalHistory.current.clear();
     historyEventVersions.current.clear();
@@ -770,6 +781,7 @@ function TargetWorkspace({
     try {
       localStorage.removeItem(cachedOwnerKey);
     } catch {}
+    composerRef.current?.flushDraft();
     invalidateWorkspace();
     refreshTask.current = null;
     refreshAgain.current = false;
@@ -801,7 +813,6 @@ function TargetWorkspace({
     setListError('');
     setAttachments([]);
     attachmentDrafts.current.clear();
-    composerRef.current?.setDraft('');
     setModal(null);
     setLoading(false);
     setSending(false);
@@ -890,6 +901,7 @@ function TargetWorkspace({
                 ? {
                     show: (incoming) => {
                       if (!isCurrent() || incoming.thread.id !== id) return;
+                      deltaBatcher.current?.flush();
                       const current = compatiblePreview(snapshotRef.current, incoming);
                       if (current && snapshotAheadOf(current, incoming)) return;
                       const preview = snapshotPreview(tracker.current.reconcile(current, incoming));
@@ -906,6 +918,7 @@ function TargetWorkspace({
                   }
                 : undefined,
             );
+            deltaBatcher.current?.flush();
             const incoming = confirmedSnapshot(result.snapshot, historyPreview);
             const confirmed = tracker.current.reconcile(
               incoming.history
@@ -1313,20 +1326,9 @@ function TargetWorkspace({
   useEffect(() => {
     if (!boot?.device.id) return;
     let workspaceRefresh: ReturnType<typeof setTimeout> | undefined;
-    let pendingDeltas: import('../shared/protocol').EventEnvelope[] = [];
-    let deltaFrame: number | null = null;
-    const flushDeltas = () => {
-      if (deltaFrame !== null) {
-        cancelAnimationFrame(deltaFrame);
-        deltaFrame = null;
-      }
-      if (!pendingDeltas.length) return;
-      const batch = pendingDeltas;
-      pendingDeltas = [];
-      commitSnapshot((current) => applyDeltaBatch(current, batch));
-    };
     snapshotReadGeneration.current++;
     snapshotReads.current.clear();
+    deltaBatcher.current?.clear();
     tracker.current.reset();
     const revision = authRevision.current;
     let active = true;
@@ -1337,6 +1339,7 @@ function TargetWorkspace({
           if (!active || revision !== authRevision.current) return;
           setLive(connected);
           if (!connected) {
+            deltaBatcher.current?.flush();
             snapshotReadGeneration.current++;
             snapshotReads.current.clear();
             setSyncFailed(!!selected.current);
@@ -1350,6 +1353,7 @@ function TargetWorkspace({
         },
         resync: () => {
           if (!active || revision !== authRevision.current) return;
+          deltaBatcher.current?.flush();
           snapshotReadGeneration.current++;
           snapshotReads.current.clear();
           void refresh().catch((e) => {
@@ -1419,7 +1423,7 @@ function TargetWorkspace({
             }
           }
           if (event.type === 'resync') {
-            flushDeltas();
+            deltaBatcher.current?.flush();
             const viewingChat =
               !!selected.current &&
               (mobileChatRef.current || window.matchMedia('(min-width: 701px)').matches);
@@ -1430,16 +1434,10 @@ function TargetWorkspace({
             return;
           }
           if (event.type === 'item.delta') {
-            pendingDeltas.push(envelope);
-            if (deltaFrame === null) {
-              deltaFrame = requestAnimationFrame(() => {
-                deltaFrame = null;
-                flushDeltas();
-              });
-            }
+            deltaBatcher.current?.push(envelope);
             return;
           }
-          flushDeltas();
+          deltaBatcher.current?.flush();
           commitSnapshot((current) =>
             current?.eventCursor?.epoch === envelope.epoch &&
             envelope.seq <= current.eventCursor.seq
@@ -1467,8 +1465,7 @@ function TargetWorkspace({
     return () => {
       active = false;
       clearTimeout(workspaceRefresh);
-      if (deltaFrame !== null) cancelAnimationFrame(deltaFrame);
-      pendingDeltas = [];
+      deltaBatcher.current?.clear();
       connection.close();
       if (client.current === connection) client.current = null;
       document.removeEventListener('visibilitychange', visible);
@@ -1548,6 +1545,8 @@ function TargetWorkspace({
     setSending(false);
     setUploading(false);
     setOlderBusy(false);
+    deltaBatcher.current?.flush();
+    composerRef.current?.flushDraft();
     if (selected.current) {
       if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
       attachmentDrafts.current.set(selected.current, attachments);
@@ -1574,7 +1573,6 @@ function TargetWorkspace({
     setMobileChat(true);
     setError('');
     setNotice('');
-    composerRef.current?.flushDraft();
     setAttachments(attachmentDrafts.current.get(id) || []);
     reviewingAsyncQuestion.current = false;
     nearBottom.current = true;
@@ -1720,7 +1718,13 @@ function TargetWorkspace({
       if (revision !== authRevision.current || selection !== selectionRevision.current) return;
       workspaceVisibility.current.record(incoming.thread);
       setWorkspaces((current) => workspaceVisibility.current.apply(current));
-      if (selected.current) attachmentDrafts.current.set(selected.current, attachments);
+      deltaBatcher.current?.flush();
+      composerRef.current?.flushDraft();
+      if (selected.current) {
+        if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
+        attachmentDrafts.current.set(selected.current, attachments);
+      }
+      storeDraft(incoming.thread.id, '', targetId);
       snapshotRequestVersion.current++;
       selected.current = incoming.thread.id;
       previewOnlyRef.current = false;
@@ -1734,7 +1738,6 @@ function TargetWorkspace({
       setMobileChat(true);
       commitSnapshot(tracker.current.reconcile(null, incoming));
       notifications.seed(incoming);
-      composerRef.current?.setDraft('');
       setAttachments([]);
       const query = browserQueryRef.current;
       if (query.mode === 'workspaces')
@@ -1992,6 +1995,7 @@ function TargetWorkspace({
     try {
       const incoming = await targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(threadId)}`);
       if (revision !== authRevision.current) return { success: false };
+      deltaBatcher.current?.flush();
       const checked = tracker.current.reconcile(
         snapshotRef.current?.thread.id === threadId ? snapshotRef.current : null,
         incoming,
@@ -2272,6 +2276,7 @@ function TargetWorkspace({
         `/threads/${encodeURIComponent(id)}?cursor=${encodeURIComponent(cursor)}`,
       );
       if (revision === authRevision.current && selection === selectionRevision.current) {
+        deltaBatcher.current?.flush();
         notifications.seed(incoming);
         commitSnapshot((current) => tracker.current.reconcile(current, incoming, true));
       }
@@ -2801,6 +2806,7 @@ function TargetWorkspace({
               </p>
             )}
             <MessageComposer
+              key={`${targetId}:${snapshot.thread.id}`}
               ref={composerRef}
               targetId={targetId}
               snapshot={snapshot}

@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, writeFileSync, unlinkSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  statSync,
+  writeFileSync,
+  unlinkSync,
+} from 'node:fs';
+import { join, posix } from 'node:path';
 import { writeFileAtomicSync } from './fs-atomic.js';
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 export interface Upload {
@@ -12,9 +20,16 @@ export interface Upload {
   remotePath?: string;
   remotePendingPath?: string;
 }
+interface CachedUploadFile {
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  entry: Upload;
+}
 export class UploadStore {
   private dir: string;
   private pathToId = new Map<string, string>();
+  private fileCache = new Map<string, CachedUploadFile>();
   constructor(
     dataDir: string,
     private readonly urlPrefix = '/api/v1/uploads',
@@ -39,12 +54,13 @@ export class UploadStore {
       id + { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' }[mime],
     );
     const entry: Upload = { id, path, mime, createdAt: Date.now(), attached: false };
+    const metaPath = join(this.dir, id + '.json');
     writeFileSync(path, bytes, { mode: 0o600, flag: 'wx' });
-    writeFileSync(join(this.dir, id + '.json'), JSON.stringify(entry), {
+    writeFileSync(metaPath, JSON.stringify(entry), {
       mode: 0o600,
       flag: 'wx',
     });
-    this.indexEntry(entry);
+    this.cacheMetadataFile(id + '.json', metaPath, entry);
     return { id, url: `${this.urlPrefix}/${id}` };
   }
   get(id: string): Upload | undefined {
@@ -95,7 +111,7 @@ export class UploadStore {
     if (!entry || entry.attached) return;
     unlinkSync(entry.path);
     unlinkSync(join(this.dir, id + '.json'));
-    this.unindexEntry(entry);
+    this.evictMetadataFile(id + '.json', entry);
   }
   private indexEntry(entry: Upload): void {
     this.pathToId.set(entry.path, entry.id);
@@ -106,13 +122,90 @@ export class UploadStore {
     if (entry.remotePath && this.pathToId.get(entry.remotePath) === entry.id)
       this.pathToId.delete(entry.remotePath);
   }
-  private write(entry: Upload): void {
-    writeFileAtomicSync(join(this.dir, entry.id + '.json'), JSON.stringify(entry));
+  private cacheMetadataFile(file: string, fullPath: string, entry: Upload): void {
+    const previous = this.fileCache.get(file);
+    if (previous) this.unindexEntry(previous.entry);
     this.indexEntry(entry);
+    try {
+      const info = statSync(fullPath);
+      this.fileCache.set(file, {
+        ino: info.ino,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        entry,
+      });
+    } catch {
+      this.fileCache.delete(file);
+    }
+  }
+  private evictMetadataFile(file: string, fallback?: Upload): void {
+    const existing = this.fileCache.get(file);
+    if (existing) {
+      this.fileCache.delete(file);
+      this.unindexEntry(existing.entry);
+    } else if (fallback) {
+      this.unindexEntry(fallback);
+    }
+  }
+  private syncIndexFromDisk(): void {
+    const files = new Set(
+      readdirSync(this.dir).filter((name) => /^[a-f0-9-]{36}\.json$/.test(name)),
+    );
+    for (const cachedFile of [...this.fileCache.keys()]) {
+      if (!files.has(cachedFile)) this.evictMetadataFile(cachedFile);
+    }
+    for (const file of files) {
+      const fullPath = join(this.dir, file);
+      try {
+        const info = statSync(fullPath);
+        const cached = this.fileCache.get(file);
+        if (
+          cached &&
+          cached.ino === info.ino &&
+          cached.mtimeMs === info.mtimeMs &&
+          cached.size === info.size
+        )
+          continue;
+        const parsed = JSON.parse(readFileSync(fullPath, 'utf8')) as Upload;
+        if (cached) this.unindexEntry(cached.entry);
+        this.indexEntry(parsed);
+        this.fileCache.set(file, {
+          ino: info.ino,
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          entry: parsed,
+        });
+      } catch {
+        this.evictMetadataFile(file);
+      }
+    }
+  }
+  private write(entry: Upload): void {
+    const file = entry.id + '.json';
+    const fullPath = join(this.dir, file);
+    writeFileAtomicSync(fullPath, JSON.stringify(entry));
+    this.cacheMetadataFile(file, fullPath, entry);
   }
   urlForPath(path: string): string | undefined {
-    const id = this.pathToId.get(path);
-    return id ? `${this.urlPrefix}/${id}` : undefined;
+    const cachedId = this.pathToId.get(path);
+    if (cachedId) {
+      if (existsSync(join(this.dir, cachedId + '.json'))) return `${this.urlPrefix}/${cachedId}`;
+      this.evictMetadataFile(cachedId + '.json');
+    }
+    const base = posix.basename(path.replaceAll('\\', '/'));
+    const match = /^([0-9a-f-]{36})\.(?:png|jpg|webp)$/i.exec(base);
+    if (match) {
+      const id = match[1].toLowerCase();
+      const entry = this.get(id);
+      if (entry && (entry.path === path || entry.remotePath === path)) {
+        this.cacheMetadataFile(id + '.json', join(this.dir, id + '.json'), entry);
+        return `${this.urlPrefix}/${entry.id}`;
+      }
+    }
+    // Another gateway sharing dataDir may have uploaded or staged a custom remotePath.
+    this.syncIndexFromDisk();
+    const resolvedId = this.pathToId.get(path);
+    return resolvedId ? `${this.urlPrefix}/${resolvedId}` : undefined;
   }
   private all(): Upload[] {
     return readdirSync(this.dir)
@@ -131,11 +224,11 @@ export class UploadStore {
           unlinkSync(item.path);
           unlinkSync(join(this.dir, item.id + '.json'));
         } catch {
-          this.indexEntry(item);
+          this.cacheMetadataFile(item.id + '.json', join(this.dir, item.id + '.json'), item);
           /* Retry next startup. */
         }
       } else {
-        this.indexEntry(item);
+        this.cacheMetadataFile(item.id + '.json', join(this.dir, item.id + '.json'), item);
       }
   }
 }

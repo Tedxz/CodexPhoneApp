@@ -303,30 +303,38 @@ func (h *host) attach(conn net.Conn, r attachRequest) (*channel, *bridge, error)
 			return nil, nil, perr("AGY_START_FAILED", "Cannot start the configured ACP executable")
 		}
 		started := &channel{id: r.Channel, executable: r.Executable, cwd: r.Cwd, cmd: cmd, stdin: stdin, processDone: make(chan struct{}), clientRequests: make(map[string]bool), agentRequests: make(map[string]bool), promptSessions: make(map[string]string)}
+		abortStarted := func() {
+			_ = stdout.Close()
+			go func() {
+				_ = cmd.Wait()
+				close(started.processDone)
+			}()
+			started.stop()
+		}
+		h.mu.Lock()
+		if h.closed || h.draining {
+			h.mu.Unlock()
+			abortStarted()
+			return nil, nil, perr("HOST_DRAINING", "Node Host is preparing an update")
+		}
+		if h.channels[r.Channel] != nil {
+			h.mu.Unlock()
+			abortStarted()
+			return nil, nil, perr("CHANNEL_BUSY", "Existing channels require their original Host epoch")
+		}
+		if len(h.channels) >= h.limits.channels {
+			h.mu.Unlock()
+			abortStarted()
+			return nil, nil, perr("HOST_CAPACITY", "Node Host channel limit reached")
+		}
+		h.channels[started.id] = started
+		ch = started
 		go func() {
 			h.readAgent(started, stdout)
 			_ = cmd.Wait()
 			close(started.processDone)
 			h.end(started, perr("AGY_EXITED", "The Host-owned ACP process has ended"))
 		}()
-		h.mu.Lock()
-		if h.closed || h.draining {
-			h.mu.Unlock()
-			started.stop()
-			return nil, nil, perr("HOST_DRAINING", "Node Host is preparing an update")
-		}
-		if h.channels[r.Channel] != nil {
-			h.mu.Unlock()
-			started.stop()
-			return nil, nil, perr("CHANNEL_BUSY", "Existing channels require their original Host epoch")
-		}
-		if len(h.channels) >= h.limits.channels {
-			h.mu.Unlock()
-			started.stop()
-			return nil, nil, perr("HOST_CAPACITY", "Node Host channel limit reached")
-		}
-		h.channels[started.id] = started
-		ch = started
 	} else {
 		if r.Epoch == "" {
 			h.mu.Unlock()
@@ -369,8 +377,13 @@ func (h *host) detach(ch *channel, b *bridge) {
 
 func (h *host) pump(ch *channel, b *bridge) {
 	defer h.detach(ch, b)
+	var delivered uint64
 	for {
 		h.mu.Lock()
+		if delivered > 0 {
+			b.after += delivered
+			delivered = 0
+		}
 		if ch.bridge != b {
 			h.mu.Unlock()
 			return
@@ -399,7 +412,7 @@ func (h *host) pump(ch *channel, b *bridge) {
 			if _, err := b.conn.Write(data); err != nil {
 				return
 			}
-			b.after++
+			delivered = 1
 			continue
 		}
 		select {

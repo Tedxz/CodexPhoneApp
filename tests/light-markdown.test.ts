@@ -22,12 +22,13 @@ interface Block {
 }
 interface MarkdownModule {
   parseMarkdown(value: string): Block[];
+  markdownBlockKey(entry: Block): string;
   markdownInline(value: string): Run[];
   safeMarkdownUrl(value: string): string;
 }
 
 // Run the shipped pure ArkTS parser, rather than a second implementation.
-const { parseMarkdown, markdownInline, safeMarkdownUrl } =
+const { parseMarkdown, markdownBlockKey, markdownInline, safeMarkdownUrl } =
   loadNativeModule<MarkdownModule>('model/LightMarkdown');
 const visible = (runs: Run[]) => runs.map((run) => run.text).join('');
 
@@ -154,4 +155,39 @@ test('native parser bounds expensive inline work without dropping large response
   const blocks = parseMarkdown(Array.from({ length: 1000 }, (_, i) => `第${i}行`).join('\n\n'));
   assert.ok(blocks.length <= 801);
   assert.ok(blocks[blocks.length - 1].text.endsWith('第999行'));
+});
+
+test('Harmony Markdown streaming block keys update on every content/marker mutation while keeping finished blocks stable', async () => {
+  const { readFileSync } = await import('node:fs');
+  const step1 = parseMarkdown('第一段已完成\n\n正在输出 Hello');
+  const step2 = parseMarkdown('第一段已完成\n\n正在输出 Hello world');
+  assert.equal(markdownBlockKey(step1[0]), markdownBlockKey(step2[0]));
+  assert.notEqual(markdownBlockKey(step1[1]), markdownBlockKey(step2[1]));
+
+  // Heading level, task marker, list depth, code language and table rows must all invalidate the block key.
+  assert.notEqual(
+    markdownBlockKey(parseMarkdown('# 标题')[0]),
+    markdownBlockKey(parseMarkdown('## 标题')[0]),
+  );
+  assert.notEqual(
+    markdownBlockKey(parseMarkdown('- [ ] 任务')[0]),
+    markdownBlockKey(parseMarkdown('- [x] 任务')[0]),
+  );
+  assert.notEqual(
+    markdownBlockKey(parseMarkdown('```\ncode')[0]),
+    markdownBlockKey(parseMarkdown('```ts\ncode')[0]),
+  );
+
+  // Guard ArkTS component contracts that real signed hvigor builds enforce.
+  const markdownComponent = readFileSync(
+    'harmony/entry/src/main/ets/components/MarkdownText.ets',
+    'utf8',
+  );
+  assert.match(markdownComponent, /markdownBlockKey\(entry\)/);
+
+  const indexPage = readFileSync('harmony/entry/src/main/ets/pages/Index.ets', 'utf8');
+  assert.doesNotMatch(indexPage, /\bworkspace\.name\b/);
+
+  const timelineRow = readFileSync('harmony/entry/src/main/ets/components/TimelineRow.ets', 'utf8');
+  assert.equal((timelineRow.match(/@ObjectLink\s+store:\s*AppStore;/g) ?? []).length, 3);
 });
