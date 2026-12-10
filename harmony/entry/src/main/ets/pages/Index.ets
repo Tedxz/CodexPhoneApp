@@ -1194,7 +1194,7 @@ struct Index {
                       Text('加载更多会话').fontSize(12).fontColor(GREEN)
                       Text('›').fontSize(16).fontColor(GREEN).width(12).height(16).textAlign(TextAlign.Center).rotate({ angle: 90 })
                     }
-                  }.width('100%').height(28).padding(0).backgroundColor(Color.Transparent)
+                  }.width('100%').height(38).padding(0).backgroundColor(Color.Transparent)
                     .enabled(!this.store.workspacePage(workspace.cwd).busy)
                     .onClick(() => this.store.loadWorkspaceThreads(workspace.cwd, true))
                 } else if (!this.store.workspacePage(workspace.cwd).busy && this.store.workspacePage(workspace.cwd).threads.length === 0) {
@@ -1421,7 +1421,7 @@ struct Index {
               Text('加载更多会话').fontSize(12).fontColor(GREEN)
               Text('›').fontSize(16).fontColor(GREEN).width(12).height(16).textAlign(TextAlign.Center).rotate({ angle: 90 })
             }
-          }.width('100%').height(28).padding(0).backgroundColor(Color.Transparent)
+          }.width('100%').height(38).padding(0).backgroundColor(Color.Transparent)
             .enabled(!this.store.listBusy).onClick(() => this.store.loadMore())
         }
       }
@@ -1489,7 +1489,7 @@ struct Index {
         TextArea({ text: this.store.draft,
           placeholder: this.store.previewOnly || this.store.historyOnly ? '可先编写草稿，同步后发送' : this.store.readOnly ? '只读会话，已有草稿会保留' : (this.store.snapshot?.thread.status === 'active' ? '补充要求，继续当前任务…' : '描述任务，或附上一张截图…') })
           .id('message-draft')
-          .height(80)
+          .constraintSize({ minHeight: 48, maxHeight: 150 })
           .padding({ left: 16, right: 16, top: 14, bottom: 8 })
           .fontSize(15)
           .fontColor(INK)
@@ -1768,11 +1768,16 @@ struct Index {
           .id('jump-to-latest')
           .width(44).height(44).padding(0).backgroundColor(CARD_BACKGROUND)
           .shadow({ radius: 12, color: SUBTLE_SHADOW, offsetX: 0, offsetY: 2 })
-          .border({ width: 0.5, color: HAIRLINE })
-          .margin({ right: this.composerAnchor.right + (this.composerCollapsed ? 56 : 0),
-            bottom: this.composerCollapsed ? this.composerAnchor.bottom : this.composerHeight + 12 })
+          .border({
+            width: this.store.snapshot?.thread.status === 'active' ? 1.5 : 0.5,
+            color: this.store.snapshot?.thread.status === 'active' ? GREEN : HAIRLINE
+          })
+          .margin({
+            right: this.composerAnchor.right + (this.composerCollapsed && this.store.pendingActionCount === 0 ? 56 : 0),
+            bottom: this.composerCollapsed && this.store.pendingActionCount === 0 ? this.composerAnchor.bottom : this.composerHeight + 12
+          })
           .animation({ duration: 220, curve: Curve.EaseInOut })
-          .accessibilityText('跳到最新消息')
+          .accessibilityText(this.store.snapshot?.thread.status === 'active' ? '正在生成回复，跳到最新消息' : '跳到最新消息')
           .onClick(() => this.jumpToLatest())
         }
       }

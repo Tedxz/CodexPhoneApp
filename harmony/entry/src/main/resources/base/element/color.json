@@ -95,6 +95,22 @@
     {
       "name": "subtle_shadow",
       "value": "#1020382D"
+    },
+    {
+      "name": "diff_added_bg",
+      "value": "#E7F6EC"
+    },
+    {
+      "name": "diff_added_text",
+      "value": "#1F5C35"
+    },
+    {
+      "name": "diff_removed_bg",
+      "value": "#FDECEB"
+    },
+    {
+      "name": "diff_removed_text",
+      "value": "#8F2A24"
     }
   ]
 }

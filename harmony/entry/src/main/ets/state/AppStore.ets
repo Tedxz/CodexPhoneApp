@@ -910,6 +910,7 @@ export class AppStore {
     context.eventHub.on('codex:notification', this.notificationLaunch);
     this.notifications.onChange = () => this.updateNotificationState();
     try {
+      void this.cleanupOrphanedImageCache(context.cacheDir);
       await this.notifications.initialize(context);
       this.localCache = new ConversationCacheStore(context.filesDir, this.snapshotCache, this.catalogCache);
       await this.localCache.restore();
@@ -2807,15 +2808,21 @@ export class AppStore {
       let attachments = this.attachments.slice();
       for (const uri of selection.photoUris) {
         if (this.readOnly || this.selected !== id || revision !== this.authVersion) break;
-        const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+        let file: fileIo.File | undefined = undefined;
         let bytes = new ArrayBuffer(0);
         try {
-          const size = fileIo.statSync(file.fd).size;
+          file = await fileIo.open(uri, fileIo.OpenMode.READ_ONLY);
+          const info = await fileIo.stat(file.fd);
+          const size = info.size;
           if (size <= 0 || size > 10 * 1024 * 1024) throw new Error('请选择 10 MiB 以内的图片。');
           bytes = new ArrayBuffer(size);
-          const read = fileIo.readSync(file.fd, bytes);
+          const read = await fileIo.read(file.fd, bytes);
           if (read !== size) throw new Error('图片未读取完整，请重新选择。');
-        } finally { fileIo.closeSync(file); }
+        } finally {
+          if (file) {
+            try { await fileIo.close(file); } catch {}
+          }
+        }
         const header = new Uint8Array(bytes);
         let mime = header[0] === 0x89 && header[1] === 0x50 ? 'image/png' : header[0] === 0xff && header[1] === 0xd8 ? 'image/jpeg' : header[0] === 0x52 && header[8] === 0x57 ? 'image/webp' : '';
         if (!mime) {
@@ -2839,6 +2846,34 @@ export class AppStore {
   }
   imageUrl(path: string): string { return this.imageCache.get(this.draftKey(path)) || ''; }
   imageHeaders(): Record<string, string> { return {}; }
+  private async cleanupOrphanedImageCache(cacheDir: string): Promise<void> {
+    try {
+      const names = await fileIo.listFile(cacheDir);
+      for (const name of names) {
+        if (!name.startsWith('codex-image-')) continue;
+        const uri = `file://${cacheDir}/${name}`;
+        let active = false;
+        this.imageCache.forEach((cachedUri: string) => {
+          if (cachedUri === uri) active = true;
+        });
+        if (!active) {
+          try { await fileIo.unlink(`${cacheDir}/${name}`); } catch {}
+        }
+      }
+    } catch { /* Startup temp cache cleanup is best-effort. */ }
+  }
+  private trimImageCache(maxEntries: number = 64): void {
+    while (this.imageCache.size > maxEntries) {
+      const keys = Array.from(this.imageCache.keys());
+      if (keys.length === 0) break;
+      const firstKey = keys[0];
+      const uri = this.imageCache.get(firstKey);
+      this.imageCache.delete(firstKey);
+      if (uri && uri.startsWith('file://')) {
+        void fileIo.unlink(uri.slice('file://'.length)).catch(() => {});
+      }
+    }
+  }
   private async cacheImages(): Promise<void> {
     const api = this.api;
     const context = this.context;
@@ -2846,24 +2881,54 @@ export class AppStore {
     const revision = this.authVersion;
     const items = this.snapshot?.items || [];
     const contextUser = this.snapshot?.contextUser;
+    const queue: string[] = [];
+    const seen = new Set<string>();
     for (const item of contextUser ? [contextUser].concat(items) : items) {
       for (const path of item.images || []) {
         const key = this.draftKey(path);
         const pendingKey = `${revision}|${key}`;
-        if (!safeImagePath(path) || this.imageCache.has(key) || this.imagePending.has(pendingKey)) continue;
+        if (!safeImagePath(path) || seen.has(key) || this.imageCache.has(key) || this.imagePending.has(pendingKey)) continue;
+        seen.add(key);
         this.imagePending.add(pendingKey);
-        try {
-          const bytes = await api.image(path);
-          if (revision !== this.authVersion) return;
-          const filePath = `${context.cacheDir}/codex-image-${util.generateRandomUUID(true)}`;
-          const file = fileIo.openSync(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-          try { fileIo.writeSync(file.fd, bytes); } finally { fileIo.closeSync(file); }
-          this.imageCache.set(key, `file://${filePath}`);
-          this.imageVersion++;
-        } catch { /* The message remains readable if an image cannot be retrieved. */ }
-        finally { this.imagePending.delete(pendingKey); }
+        queue.push(path);
       }
     }
+    if (queue.length === 0) return;
+    let cursor = 0;
+    const workers: Promise<void>[] = [];
+    const concurrency = Math.min(3, queue.length);
+    for (let w = 0; w < concurrency; w++) {
+      workers.push((async () => {
+        while (cursor < queue.length) {
+          const path = queue[cursor++];
+          const key = this.draftKey(path);
+          const pendingKey = `${revision}|${key}`;
+          try {
+            const bytes = await api.image(path);
+            if (revision !== this.authVersion) return;
+            const filePath = `${context.cacheDir}/codex-image-${util.generateRandomUUID(true)}`;
+            let file: fileIo.File | undefined = undefined;
+            try {
+              file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+              await fileIo.write(file.fd, bytes);
+            } finally {
+              if (file) {
+                try { await fileIo.close(file); } catch {}
+              }
+            }
+            if (revision !== this.authVersion) {
+              void fileIo.unlink(filePath).catch(() => {});
+              return;
+            }
+            this.imageCache.set(key, `file://${filePath}`);
+            this.trimImageCache();
+            this.imageVersion++;
+          } catch { /* The message remains readable if an image cannot be retrieved. */ }
+          finally { this.imagePending.delete(pendingKey); }
+        }
+      })());
+    }
+    await Promise.all(workers);
   }
 
   async loadDevices(): Promise<void> {
@@ -3039,7 +3104,7 @@ export class AppStore {
     clearTimeout(this.draftTimer);
     this.workspaceTimer = -1;
     for (const uri of this.imageCache.values()) {
-      try { fileIo.unlinkSync(uri.slice('file://'.length)); } catch { /* Cache may already have expired. */ }
+      void fileIo.unlink(uri.slice('file://'.length)).catch(() => {});
     }
     this.imageCache.clear();
     this.imagePending.clear();

@@ -23,13 +23,21 @@ interface Block {
 interface MarkdownModule {
   parseMarkdown(value: string): Block[];
   markdownBlockKey(entry: Block): string;
+  markdownTableColumnWidths(rows: Block['rows']): number[];
+  markdownTableTotalWidth(widths: number[]): number;
   markdownInline(value: string): Run[];
   safeMarkdownUrl(value: string): string;
 }
 
 // Run the shipped pure ArkTS parser, rather than a second implementation.
-const { parseMarkdown, markdownBlockKey, markdownInline, safeMarkdownUrl } =
-  loadNativeModule<MarkdownModule>('model/LightMarkdown');
+const {
+  parseMarkdown,
+  markdownBlockKey,
+  markdownTableColumnWidths,
+  markdownTableTotalWidth,
+  markdownInline,
+  safeMarkdownUrl,
+} = loadNativeModule<MarkdownModule>('model/LightMarkdown');
 const visible = (runs: Run[]) => runs.map((run) => run.text).join('');
 
 test('native inline Markdown renders emphasis, nested emphasis, strike and literal inline code', () => {
@@ -190,4 +198,26 @@ test('Harmony Markdown streaming block keys update on every content/marker mutat
 
   const timelineRow = readFileSync('harmony/entry/src/main/ets/components/TimelineRow.ets', 'utf8');
   assert.equal((timelineRow.match(/@ObjectLink\s+store:\s*AppStore;/g) ?? []).length, 3);
+
+  // Verify adaptive table column widths scale between short and long columns cleanly.
+  const table = parseMarkdown(
+    '| ID | 路径说明 |\n| --- | --- |\n| 1 | /very/long/workspace/path/to/project/module.ts |',
+  )[0];
+  const widths = markdownTableColumnWidths(table.rows);
+  assert.equal(widths.length, 2);
+  assert.equal(widths[0], 84);
+  assert.equal(widths[1], 240);
+  assert.equal(markdownTableTotalWidth(widths), 324);
+
+  // Verify light and dark Harmony color resources keep 100% key parity.
+  const baseColors = JSON.parse(
+    readFileSync('harmony/entry/src/main/resources/base/element/color.json', 'utf8'),
+  ) as { color: { name: string }[] };
+  const darkColors = JSON.parse(
+    readFileSync('harmony/entry/src/main/resources/dark/element/color.json', 'utf8'),
+  ) as { color: { name: string }[] };
+  assert.deepEqual(
+    baseColors.color.map((c) => c.name).sort(),
+    darkColors.color.map((c) => c.name).sort(),
+  );
 });

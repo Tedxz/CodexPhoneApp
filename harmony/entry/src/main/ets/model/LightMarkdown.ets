@@ -22,6 +22,33 @@ export interface MarkdownBlock {
 export function markdownBlockKey(entry: MarkdownBlock): string {
   return `${entry.id}:${entry.kind}:${entry.level}:${entry.depth}:${entry.marker}:${entry.text}`;
 }
+export function markdownTableColumnWidths(rows: MarkdownRow[]): number[] {
+  if (rows.length === 0) return [];
+  const count = rows[0].cells.length;
+  const widths: number[] = [];
+  for (let col = 0; col < count; col++) {
+    let maxUnits = 0;
+    for (let r = 0; r < rows.length; r++) {
+      const cell = rows[r].cells[col];
+      if (!cell) continue;
+      let units = 0;
+      for (let i = 0; i < cell.runs.length; i++) {
+        const text = cell.runs[i].text;
+        for (let k = 0; k < text.length; k++) {
+          units += text.charCodeAt(k) > 255 ? 2 : 1;
+        }
+      }
+      if (units > maxUnits) maxUnits = units;
+    }
+    widths.push(Math.max(84, Math.min(240, maxUnits * 8 + 28)));
+  }
+  return widths;
+}
+export function markdownTableTotalWidth(widths: number[]): number {
+  let sum = 0;
+  for (let i = 0; i < widths.length; i++) sum += widths[i];
+  return sum;
+}
 const INLINE_LIMIT: number = 16000;
 const TOKEN_LIMIT: number = 300;
 

@@ -99,7 +99,7 @@ export struct TimelineRow {
             }
             Text(this.model.expanded ? '收起' : '展开').fontSize(12).lineHeight(18).fontColor(GREEN)
           }.width('100%').alignItems(VerticalAlign.Center)
-        }.id(`activity-group:${this.model.row.id}`).width('100%').height(32)
+        }.id(`activity-group:${this.model.row.id}`).width('100%').height(40)
           .padding({ left: 12, right: 12, top: 0, bottom: 0 })
           .backgroundColor(Color.Transparent)
           .accessibilityText(`${activitySummary(this.model.row.items)}，点击${this.model.expanded ? '收起' : '展开'}`)

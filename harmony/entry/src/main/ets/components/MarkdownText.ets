@@ -1,11 +1,36 @@
 import { common } from '@kit.AbilityKit';
-import { MarkdownBlock, markdownBlockKey, MarkdownCell, MarkdownRow, MarkdownRun, parseMarkdown, safeMarkdownUrl } from '../model/LightMarkdown';
+import { pasteboard } from '@kit.BasicServicesKit';
+import {
+  MarkdownBlock,
+  markdownBlockKey,
+  MarkdownCell,
+  MarkdownRow,
+  MarkdownRun,
+  markdownTableColumnWidths,
+  markdownTableTotalWidth,
+  parseMarkdown,
+  safeMarkdownUrl,
+} from '../model/LightMarkdown';
 import { BORDER, CARD_BACKGROUND, CODE_BACKGROUND, GREEN, HAIRLINE, INK, MUTED, RADIUS_CONTROL } from './Theme';
 
 @Component
 struct MarkdownBlockView {
   @Prop entry: MarkdownBlock = { id: '', kind: 'paragraph', text: '', level: 0, marker: '', depth: 0, runs: [], rows: [] };
   onOpenLink: (value: string) => void = () => {};
+  onCopyCode: (value: string) => void = () => {};
+
+  private columnWidths(): number[] {
+    return markdownTableColumnWidths(this.entry.rows);
+  }
+
+  private columnWidthAt(index: number): number {
+    const widths = this.columnWidths();
+    return index < widths.length ? widths[index] : 120;
+  }
+
+  private totalTableWidth(): number {
+    return markdownTableTotalWidth(this.columnWidths());
+  }
 
   @Builder
   private inlineText(runs: MarkdownRun[], size: number = 16, color: ResourceColor = INK, heading: boolean = false) {
@@ -25,10 +50,16 @@ struct MarkdownBlockView {
 
   build() {
     if (this.entry.kind === 'code') {
-      Column({ space: 4 }) {
-        if (this.entry.marker) {
-          Text(this.entry.marker).fontSize(12).fontColor(MUTED).width('100%')
-        }
+      Column({ space: 6 }) {
+        Row({ space: 8 }) {
+          Text(this.entry.marker || 'code').fontSize(12).fontFamily('monospace').fontColor(MUTED).layoutWeight(1)
+          Button('复制')
+            .height(28).fontSize(12).fontColor(GREEN).backgroundColor(CARD_BACKGROUND)
+            .border({ width: 0.5, color: HAIRLINE }).borderRadius(8)
+            .padding({ left: 10, right: 10 })
+            .accessibilityText('复制代码块')
+            .onClick(() => this.onCopyCode(this.entry.text))
+        }.width('100%').alignItems(VerticalAlign.Center)
         Scroll() {
           Text(this.entry.text || ' ')
             .fontSize(13).lineHeight(20).fontFamily('monospace').fontColor(INK)
@@ -44,9 +75,9 @@ struct MarkdownBlockView {
               ForEach(row.cells, (cell: MarkdownCell, cellIndex: number) => {
                 Column() {
                   this.inlineText(cell.runs, 13, INK, rowIndex === 0)
-                }.width(160).padding(8).alignItems(HorizontalAlign.Start)
+                }.width(this.columnWidthAt(cellIndex)).padding(8).alignItems(HorizontalAlign.Start)
               }, (cell: MarkdownCell, cellIndex: number) => `${cellIndex}`)
-            }.alignItems(VerticalAlign.Top).width(this.entry.rows[0].cells.length * 160)
+            }.alignItems(VerticalAlign.Top).width(this.totalTableWidth())
               .backgroundColor(rowIndex === 0 ? CODE_BACKGROUND : CARD_BACKGROUND)
               .border({ width: { bottom: 0.5 }, color: HAIRLINE })
           }, (row: MarkdownRow, rowIndex: number) => `${rowIndex}`)
@@ -88,10 +119,23 @@ export struct MarkdownText {
     }
   }
 
+  private async copyCode(value: string): Promise<void> {
+    try {
+      await pasteboard.getSystemPasteboard().setData(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, value));
+      this.getUIContext().getPromptAction().showToast({ message: '已复制代码' });
+    } catch {
+      this.getUIContext().getPromptAction().showToast({ message: '复制失败，请重试。' });
+    }
+  }
+
   build() {
     Column({ space: 7 }) {
       ForEach(this.parsed, (entry: MarkdownBlock) => {
-        MarkdownBlockView({ entry: entry, onOpenLink: (value: string) => { void this.openLink(value); } })
+        MarkdownBlockView({
+          entry: entry,
+          onOpenLink: (value: string) => { void this.openLink(value); },
+          onCopyCode: (value: string) => { void this.copyCode(value); }
+        })
       }, (entry: MarkdownBlock) => markdownBlockKey(entry))
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
