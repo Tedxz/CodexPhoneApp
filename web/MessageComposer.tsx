@@ -1,5 +1,6 @@
 import {
   forwardRef,
+  memo,
   useEffect,
   useImperativeHandle,
   useRef,
@@ -7,7 +8,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from 'react';
-import type { ModelOption, SessionSettings, ThreadSnapshot } from '../shared/protocol';
+import type { ModelOption, SessionSettings, ThreadStatus } from '../shared/protocol';
 import { Icon, ModelControls } from './components';
 import { remainingDraftText } from './draft-submission';
 import { DraftBuffer, readDraft, storeDraft } from './state';
@@ -25,7 +26,10 @@ export interface MessageComposerHandle {
 
 interface MessageComposerProps {
   targetId: string;
-  snapshot: ThreadSnapshot;
+  threadId: string;
+  threadStatus: ThreadStatus;
+  activeTurnId?: string;
+  canAcceptDirectInput?: boolean;
   models: ModelOption[];
   settings: SessionSettings;
   onChangeSettings: (value: SessionSettings) => void;
@@ -48,11 +52,14 @@ interface MessageComposerProps {
   quotaControl: ReactNode;
 }
 
-export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposerProps>(
-  function MessageComposer(
+export const MessageComposer = memo(
+  forwardRef<MessageComposerHandle, MessageComposerProps>(function MessageComposer(
     {
       targetId,
-      snapshot,
+      threadId,
+      threadStatus,
+      activeTurnId,
+      canAcceptDirectInput,
       models,
       settings,
       onChangeSettings,
@@ -76,7 +83,6 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
     },
     ref,
   ) {
-    const threadId = snapshot.thread.id;
     const [draft, setDraft] = useState(() => readDraft(threadId, targetId));
     const [modelControlsOpen, setModelControlsOpen] = useState(false);
     const fileInput = useRef<HTMLInputElement>(null);
@@ -105,9 +111,8 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
     }, [threadId, targetId]);
 
     useEffect(() => {
-      if (!ready || readOnly || snapshot.thread.status === 'active' || sending)
-        setModelControlsOpen(false);
-    }, [ready, readOnly, snapshot.thread.status, sending]);
+      if (!ready || readOnly || threadStatus === 'active' || sending) setModelControlsOpen(false);
+    }, [ready, readOnly, threadStatus, sending]);
 
     useEffect(() => () => draftBuffer.current?.flush(), []);
 
@@ -147,7 +152,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
               models={models}
               value={settings}
               onChange={onChangeSettings}
-              disabled={!ready || readOnly || snapshot.thread.status === 'active' || sending}
+              disabled={!ready || readOnly || threadStatus === 'active' || sending}
               planAvailable={planAvailable}
             />
           </div>
@@ -179,7 +184,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
                 ? '正在读取历史，实时同步恢复后可发送'
                 : readOnly
                   ? '只读模式，恢复编辑后可发送消息'
-                  : snapshot.thread.status === 'active'
+                  : threadStatus === 'active'
                     ? '追加一条指令…'
                     : '描述你想做的事…'
             }
@@ -209,7 +214,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
                 aria-expanded={modelControlsOpen}
                 aria-controls="composer-model-settings"
                 title={`${selectedModelLabel} · ${selectedEffortLabel}`}
-                disabled={!ready || readOnly || snapshot.thread.status === 'active' || sending}
+                disabled={!ready || readOnly || threadStatus === 'active' || sending}
                 onClick={() => setModelControlsOpen((open) => !open)}
                 onKeyDown={(event) => {
                   if (event.key === 'Escape') setModelControlsOpen(false);
@@ -255,7 +260,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
               {uploading ? <span className="spinner" /> : <Icon name="image" />}
             </button>
             <div className="input-actions">
-              {snapshot.thread.activeTurnId && (
+              {activeTurnId && (
                 <button
                   type="button"
                   className="secondary composer-stop-button"
@@ -270,7 +275,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
               <button
                 className="send-button primary"
                 aria-label="发送消息"
-                title={snapshot.thread.status === 'active' ? '追加到当前任务' : '发送消息'}
+                title={threadStatus === 'active' ? '追加到当前任务' : '发送消息'}
                 disabled={
                   !ready ||
                   deliveryOutcomePending ||
@@ -278,7 +283,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
                   sending ||
                   uploading ||
                   (!draft.trim() && !attachments.length) ||
-                  snapshot.thread.canAcceptDirectInput === false
+                  canAcceptDirectInput === false
                 }
               >
                 {sending ? <span className="spinner" /> : <Icon name="send" />}
@@ -289,7 +294,7 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
         <div className="composer-caption" role="status">
           {readOnly
             ? notice || '草稿与图片已保留。只读时无法发送、停止任务或处理确认。'
-            : snapshot.thread.canAcceptDirectInput === false
+            : canAcceptDirectInput === false
               ? '此会话暂不接受远程输入，请在电脑处理。'
               : deliveryOutcomePending
                 ? '请先核对待确认消息并点击“我已核对”，再发送新的内容。'
@@ -297,5 +302,5 @@ export const MessageComposer = forwardRef<MessageComposerHandle, MessageComposer
         </div>
       </form>
     );
-  },
+  }),
 );

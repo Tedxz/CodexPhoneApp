@@ -48,14 +48,14 @@ export function createGateway(
   const diagnostics = new GatewayDiagnostics();
   const historyStore = new HistoryStore(config.dataDir);
   const catalogs = new CatalogCache(config.dataDir);
-  // A reused target ID must not reveal history from a different backend/account.
+  // A reused target ID must not reveal history from a different backend/account,
+  // while LAN and Funnel gateways sharing dataDir share the same target cache scope.
   const cacheScopes = new Map(
     targets.all().map((target) => [
       target.id,
       createHash('sha256')
         .update(
           JSON.stringify([
-            config.publicUrl,
             target.id,
             config.sshTargets?.find((entry) => entry.id === target.id) ?? config.socketPath,
           ]),

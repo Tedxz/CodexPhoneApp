@@ -1,7 +1,7 @@
 import type { ThreadSummary, ThreadVisibilitySummary, WorkspaceSummary } from '../shared/protocol';
 import { Icon } from './components';
 import { workspaceName, type ThreadBrowserMode } from './thread-browser';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import { recentHistoryCandidates } from '../shared/history-prefetch';
 import {
   parseThreadVisibility,
@@ -53,7 +53,7 @@ const threadTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
 });
 const timeLabel = (time: number) => (time ? threadTimeFormatter.format(time) : '');
 
-export function ThreadBrowser({
+export const ThreadBrowser = memo(function ThreadBrowser({
   threadNames = [],
   targetId,
   loadWorkspaceThreads,
@@ -152,18 +152,22 @@ export function ThreadBrowser({
   const overview = mode === 'workspaces' && workspace === null;
   const inFolder = mode === 'workspaces' && workspace !== null;
   const includeHidden = showHidden || !!search.trim();
-  const sections = workspaceSections(
-    workspaces.filter((item) => workspaceHasVisibleThreads(item, visibility, includeHidden, now)),
-    pins,
-    search,
+  const sections = useMemo(
+    () =>
+      workspaceSections(
+        workspaces.filter((item) =>
+          workspaceHasVisibleThreads(item, visibility, includeHidden, now),
+        ),
+        pins,
+        search,
+      ),
+    [workspaces, visibility, includeHidden, now, pins, search],
   );
-  const visibleWorkspaces = sections.flatMap((section) => section.items);
-  const paths = workspaces.map((item) => item.cwd);
-  const displayedThreads = visibleThreads(
-    applyThreadNames(threads, threadNames),
-    visibility,
-    includeHidden,
-    now,
+  const visibleWorkspaces = useMemo(() => sections.flatMap((section) => section.items), [sections]);
+  const paths = useMemo(() => workspaces.map((item) => item.cwd), [workspaces]);
+  const displayedThreads = useMemo(
+    () => visibleThreads(applyThreadNames(threads, threadNames), visibility, includeHidden, now),
+    [threads, threadNames, visibility, includeHidden, now],
   );
   const empty = overview ? visibleWorkspaces.length === 0 : displayedThreads.length === 0;
   const searchLabel = overview ? '搜索工作路径' : inFolder ? '搜索此路径下的会话' : '搜索会话';
@@ -413,7 +417,7 @@ export function ThreadBrowser({
       </nav>
     </section>
   );
-}
+});
 
 type WorkspaceLoader = (
   cwd: string,

@@ -134,11 +134,48 @@ export class HistoryStore {
       if (!this.entries.has(file.slice(0, -5)))
         await rm(join(this.directory, file), { force: true }).catch(() => {});
   }
+  private async loadFromDisk(key: string): Promise<Entry | undefined> {
+    const path = join(this.directory, `${key}.json`);
+    try {
+      const info = await stat(path);
+      if (!info.isFile() || info.size > this.limits.entryBytes) return undefined;
+      const json = await readFile(path, 'utf8');
+      const value: unknown = JSON.parse(json);
+      if (!this.valid(value, key)) return undefined;
+      const entry: Entry = {
+        ...value,
+        snapshot: this.display(value.snapshot, value.savedAt),
+      };
+      const bytes = Buffer.byteLength(JSON.stringify(entry));
+      if (bytes > this.limits.entryBytes) return undefined;
+      this.entries.delete(key);
+      this.entries.set(key, entry);
+      this.totalBytes += bytes - (this.sizes.get(key) ?? 0);
+      this.sizes.set(key, bytes);
+      this.enforceBounds();
+      return this.entries.get(key);
+    } catch {
+      return undefined;
+    }
+  }
   async get(scope: string, threadId: string): Promise<ThreadSnapshot | undefined> {
     await this.ready;
     const key = keyFor(scope, threadId);
-    const entry = this.materialize(key);
-    if (!entry) return;
+    let entry = this.materialize(key);
+    if (!entry) {
+      entry = await this.loadFromDisk(key);
+      if (!entry) return;
+    } else if (!this.dirty.has(key)) {
+      try {
+        const info = await stat(join(this.directory, `${key}.json`));
+        if (info.isFile() && info.mtimeMs > entry.savedAt + 1) {
+          const reloaded = await this.loadFromDisk(key);
+          if (reloaded && reloaded.savedAt >= entry.savedAt) entry = reloaded;
+        }
+      } catch {
+        /* Keep in-memory entry if disk file was concurrently rotated. */
+      }
+    }
     this.entries.delete(key);
     this.entries.set(key, entry);
     return this.display(entry.snapshot, entry.savedAt);

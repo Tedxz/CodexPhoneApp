@@ -30,20 +30,26 @@ export class CatalogCache {
     this.path = join(dataDir, 'catalog-cache-v1.json');
     this.ready = this.restore().catch(() => {});
   }
+  private async readDiskEntries(): Promise<Entry[]> {
+    try {
+      if ((await stat(this.path)).size > 8 * 1024 * 1024) return [];
+      const entries = JSON.parse(await readFile(this.path, 'utf8'));
+      if (!Array.isArray(entries) || entries.length > 128) return [];
+      return entries.filter(
+        (entry): entry is Entry =>
+          !!entry &&
+          typeof entry.scope === 'string' &&
+          typeof entry.key === 'string' &&
+          typeof entry.savedAt === 'number' &&
+          typeof entry.indexed === 'boolean' &&
+          Array.isArray(entry.value?.data),
+      );
+    } catch {
+      return [];
+    }
+  }
   private async restore() {
-    if ((await stat(this.path)).size > 8 * 1024 * 1024) return;
-    const entries = JSON.parse(await readFile(this.path, 'utf8'));
-    if (!Array.isArray(entries) || entries.length > 128) return;
-    for (const entry of entries)
-      if (
-        entry &&
-        typeof entry.scope === 'string' &&
-        typeof entry.key === 'string' &&
-        typeof entry.savedAt === 'number' &&
-        typeof entry.indexed === 'boolean' &&
-        Array.isArray(entry.value?.data)
-      )
-        this.entries.set(entry.key, entry);
+    for (const entry of await this.readDiskEntries()) this.entries.set(entry.key, entry);
   }
   private key(scope: string, query: unknown, indexed: boolean) {
     return createHash('sha256')
@@ -116,15 +122,26 @@ export class CatalogCache {
     await this.ready;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
-    const entries = [...this.entries.values()];
-    let json = JSON.stringify(entries);
-    while (Buffer.byteLength(json) > 8 * 1024 * 1024 && entries.length) {
-      entries.shift();
-      json = JSON.stringify(entries);
-    }
+    const localEntries = [...this.entries.values()];
+    const invalidatedScopes = new Set(this.revisions.keys());
     this.writing = this.writing
       .then(async () => {
         try {
+          // Merge with peer gateway entries sharing dataDir so neither wipes the other's cache.
+          const merged = new Map<string, Entry>();
+          for (const diskEntry of await this.readDiskEntries()) {
+            if (!invalidatedScopes.has(diskEntry.scope)) merged.set(diskEntry.key, diskEntry);
+          }
+          for (const entry of localEntries) {
+            const existing = merged.get(entry.key);
+            if (!existing || entry.savedAt >= existing.savedAt) merged.set(entry.key, entry);
+          }
+          const entries = [...merged.values()].sort((a, b) => a.savedAt - b.savedAt).slice(-128);
+          let json = JSON.stringify(entries);
+          while (Buffer.byteLength(json) > 8 * 1024 * 1024 && entries.length) {
+            entries.shift();
+            json = JSON.stringify(entries);
+          }
           await writeFileAtomic(this.path, json, { ensureDir: true });
         } catch {
           /* Best-effort persistence for optional catalog cache. */

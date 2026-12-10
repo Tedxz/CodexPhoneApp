@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { ConversationItem, InputQuestion, PendingRequest } from '../shared/protocol';
 import { unansweredQuestions } from '../shared/async-questions';
 import type { AsyncAnswerState } from './async-questions';
 import { Icon } from './components';
 import { requestStatus, type RequestSubmissionState } from './approval-requests';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 export interface PendingAsyncQuestion {
   itemId: string;
@@ -103,33 +104,13 @@ export function AsyncQuestionInbox({
     if (!count) setOpen(false);
   }, [count]);
   useEffect(() => {
-    if (!visible) return;
-    navigating.current = false;
-    const frame = requestAnimationFrame(() => panel.current?.querySelector('button')?.focus());
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setOpen(false);
-      }
-      if (event.key !== 'Tab') return;
-      const controls = [...(panel.current?.querySelectorAll<HTMLButtonElement>('button') || [])];
-      const first = controls[0];
-      const last = controls.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
-      }
-    };
-    document.addEventListener('keydown', keydown);
-    return () => {
-      cancelAnimationFrame(frame);
-      document.removeEventListener('keydown', keydown);
-      if (!navigating.current) trigger.current?.focus({ preventScroll: true });
-    };
-  }, [visible, count]);
+    if (visible) navigating.current = false;
+  }, [visible]);
+  const closeInbox = useCallback(() => setOpen(false), []);
+  useDialogFocusTrap(panel, visible, closeInbox, true, {
+    returnFocusRef: trigger,
+    shouldRestoreFocus: () => !navigating.current,
+  });
   if (!count) return null;
   return (
     <>

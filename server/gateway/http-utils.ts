@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Stats } from 'node:fs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -172,7 +173,7 @@ export async function serveStaticAsset(
   const file = resolve(root, '.' + decoded);
   if (file !== root && !file.startsWith(root + sep)) throw new HttpError(404, '页面不存在');
   let target: string | null = null;
-  let info: Awaited<ReturnType<typeof stat>> | undefined;
+  let info: Stats | undefined;
   try {
     const candidate = await stat(file);
     if (candidate.isFile()) {

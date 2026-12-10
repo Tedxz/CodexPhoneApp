@@ -159,3 +159,68 @@ test('catalog caches completed reads, shares in-flight work and revalidates whil
   );
   await restored.flush();
 });
+
+test('dual gateways sharing dataDir preserve each other HistoryStore, CatalogCache and AgySentMessageStore entries', async (t) => {
+  const { AgySentMessageStore } = await import('../server/agy-sent-messages.js');
+  const dir = await mkdtemp(join(tmpdir(), 'dual-gateway-stores-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. HistoryStore: Gateway B reads history persisted by Gateway A after startup.
+  const historyA = new HistoryStore(dir);
+  const historyB = new HistoryStore(dir);
+  t.after(() => Promise.all([historyA.close(), historyB.close()]));
+  await historyA.put('shared-target', snapshot('from-a'));
+  await historyA.flush();
+  const loadedByB = await historyB.get('shared-target', 'from-a');
+  assert.ok(loadedByB);
+  assert.equal(loadedByB.thread.id, 'from-a');
+
+  // 2. CatalogCache: flushing Gateway B preserves entries written earlier by Gateway A.
+  const catalogA = new CatalogCache(dir, () => 200_000, 60_000);
+  const catalogB = new CatalogCache(dir, () => 200_100, 60_000);
+  await catalogA.read('scope-a', { kind: 'workspaces' }, false, async () => ({
+    data: [{ cwd: '/a' }],
+  }));
+  await catalogA.flush();
+  await catalogB.read('scope-b', { kind: 'workspaces' }, false, async () => ({
+    data: [{ cwd: '/b' }],
+  }));
+  await catalogB.flush();
+  const catalogC = new CatalogCache(dir, () => 200_200, 60_000);
+  assert.deepEqual(await catalogC.peek('scope-a', { kind: 'workspaces' }), {
+    data: [{ cwd: '/a' }],
+  });
+  assert.deepEqual(await catalogC.peek('scope-b', { kind: 'workspaces' }), {
+    data: [{ cwd: '/b' }],
+  });
+
+  // 3. AgySentMessageStore: Gateway B reloads Gateway A's saved receipt before saving its own.
+  const sentA = new AgySentMessageStore(dir, 'target-agy');
+  const sentB = new AgySentMessageStore(dir, 'target-agy');
+  await sentA.save('thread-shared', {
+    id: 'msg-a',
+    turnId: 'turn-1',
+    type: 'userMessage',
+    role: 'user',
+    text: 'from LAN',
+    createdAt: 1000,
+    delivery: 'confirmed',
+    status: 'confirmed',
+  });
+  assert.equal((await sentB.load('thread-shared')).length, 1);
+  await sentB.save('thread-shared', {
+    id: 'msg-b',
+    turnId: 'turn-2',
+    type: 'userMessage',
+    role: 'user',
+    text: 'from Funnel',
+    createdAt: 2000,
+    delivery: 'confirmed',
+    status: 'confirmed',
+  });
+  const combined = await sentA.load('thread-shared');
+  assert.deepEqual(
+    combined.map((entry) => entry.item.id),
+    ['msg-a', 'msg-b'],
+  );
+});

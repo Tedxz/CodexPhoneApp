@@ -9,16 +9,21 @@ export function useDialogFocusTrap(
   open: boolean,
   onClose: () => void,
   canClose = true,
+  options?: {
+    returnFocusRef?: RefObject<HTMLElement | null>;
+    shouldRestoreFocus?: () => boolean;
+  },
 ): void {
   useEffect(() => {
     if (!open) return;
     const previous = document.activeElement as HTMLElement | null;
     const frame = requestAnimationFrame(() => {
       const root = containerRef.current;
-      root?.querySelector<HTMLElement>('input, select, textarea, button')?.focus();
+      root?.querySelector<HTMLElement>(FOCUSABLE_SELECTOR)?.focus();
     });
     const keydown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && canClose) {
+        event.preventDefault();
         onClose();
         return;
       }
@@ -41,7 +46,9 @@ export function useDialogFocusTrap(
     return () => {
       cancelAnimationFrame(frame);
       document.removeEventListener('keydown', keydown);
-      previous?.focus();
+      if (options?.shouldRestoreFocus && !options.shouldRestoreFocus()) return;
+      const target = options?.returnFocusRef?.current ?? previous;
+      target?.focus({ preventScroll: true });
     };
   }, [containerRef, open, onClose, canClose]);
 }

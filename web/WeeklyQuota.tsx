@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react';
 import type {
   PendingRequest,
   PermissionOptions,
@@ -11,6 +11,7 @@ import { requestStatus } from './approval-requests';
 import { PermissionModeControls } from './PermissionModeControls';
 import { permissionProfileLabel } from './permission-modes';
 import { resetCreditsView } from '../shared/reset-credits';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 
 export const QUOTA_MAX_AGE_MS = 5 * 60 * 1000;
 
@@ -157,41 +158,24 @@ export function WeeklyQuota({
   const navigating = useRef(false);
   const titleId = useId();
   useEffect(() => {
-    if (!open) return;
-    navigating.current = false;
-    const frame = requestAnimationFrame(() => panel.current?.querySelector('button')?.focus());
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setOpen(false);
-      }
-      if (event.key !== 'Tab') return;
-      const controls = [
-        ...(panel.current?.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), select:not(:disabled)',
-        ) || []),
-      ];
-      const first = controls[0];
-      const last = controls.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
-      }
-    };
-    document.addEventListener('keydown', keydown);
-    return () => {
-      cancelAnimationFrame(frame);
-      document.removeEventListener('keydown', keydown);
-      if (!navigating.current) trigger.current?.focus({ preventScroll: true });
-    };
+    if (open) {
+      navigating.current = false;
+      setNow(Date.now());
+    }
   }, [open]);
+  const closeQuota = useCallback(() => setOpen(false), []);
+  useDialogFocusTrap(panel, open, closeQuota, true, {
+    returnFocusRef: trigger,
+    shouldRestoreFocus: () => !navigating.current,
+  });
+  const hasResetTimer = !!data?.buckets.some((bucket) => bucket.weekly?.resetsAt !== undefined);
   useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), 30_000);
+    if (!open && !hasResetTimer) return;
+    const timer = setInterval(() => {
+      if (open || document.visibilityState === 'visible') setNow(Date.now());
+    }, 30_000);
     return () => clearInterval(timer);
-  }, []);
+  }, [open, hasResetTimer]);
   const view = weeklyQuotaView(data, model, connected, now);
   return (
     <>

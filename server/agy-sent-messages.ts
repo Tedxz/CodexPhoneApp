@@ -23,10 +23,17 @@ const states = new Set(['sending', 'submitted', 'confirmed', 'unknown', 'failed'
 const pending = (item: ConversationItem) =>
   item.delivery === 'sending' || item.delivery === 'submitted';
 
+interface CachedThreadMessages {
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  messages: AgySentMessage[];
+}
+
 /** A send journal, never a retry queue. Missing ACP replay is not a deletion of local input. */
 export class AgySentMessageStore implements AgySentMessages {
   private readonly directory: string;
-  private readonly entries = new Map<string, AgySentMessage[]>();
+  private readonly entries = new Map<string, CachedThreadMessages>();
   private queue: Promise<unknown> = Promise.resolve();
   constructor(
     dataDir: string,
@@ -50,13 +57,20 @@ export class AgySentMessageStore implements AgySentMessages {
   }
   private async read(threadId: string): Promise<AgySentMessage[]> {
     const cached = this.entries.get(threadId);
-    if (cached) return cached;
     let values: AgySentMessage[] = [];
     const path = this.path(threadId);
     try {
       const info = await lstat(path);
       if (!info.isFile() || info.isSymbolicLink() || info.size > this.limits.entryBytes)
         throw new Error('发送记录不可用');
+      if (
+        cached &&
+        cached.ino === info.ino &&
+        cached.mtimeMs === info.mtimeMs &&
+        cached.size === info.size
+      ) {
+        return cached.messages;
+      }
       const value = JSON.parse(await readFile(path, 'utf8'));
       if (
         value.threadId !== threadId ||
@@ -98,11 +112,20 @@ export class AgySentMessageStore implements AgySentMessages {
         }
         values.push(record);
       }
+      this.entries.set(threadId, {
+        ino: info.ino,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        messages: values,
+      });
+      return values;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        this.entries.delete(threadId);
+        return [];
+      }
+      throw error;
     }
-    this.entries.set(threadId, values);
-    return values;
   }
   load(threadId: string): Promise<AgySentMessage[]> {
     return this.serial(async () => structuredClone(await this.read(threadId)));
@@ -154,7 +177,17 @@ export class AgySentMessageStore implements AgySentMessages {
           bytes += (await stat(join(this.directory, name))).size;
       if (bytes > this.limits.bytes) throw new Error('发送记录容量已满');
       await writeFileAtomic(path, raw);
-      this.entries.set(threadId, messages);
+      try {
+        const info = await lstat(path);
+        this.entries.set(threadId, {
+          ino: info.ino,
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          messages,
+        });
+      } catch {
+        this.entries.delete(threadId);
+      }
     });
   }
 }

@@ -1,8 +1,11 @@
 import {
   Fragment,
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type FormEvent,
@@ -53,10 +56,14 @@ import {
   type QuestionDismissal,
 } from '../shared/async-questions';
 import { MessageComposer, type MessageComposerHandle } from './MessageComposer';
-import { NewThreadModal } from './NewThreadModal';
-import { PairingPage } from './PairingPage';
-import { SettingsModal } from './SettingsModal';
 import { useDialogFocusTrap } from './useDialogFocusTrap';
+const NewThreadModal = lazy(() =>
+  import('./NewThreadModal').then((m) => ({ default: m.NewThreadModal })),
+);
+const PairingPage = lazy(() => import('./PairingPage').then((m) => ({ default: m.PairingPage })));
+const SettingsModal = lazy(() =>
+  import('./SettingsModal').then((m) => ({ default: m.SettingsModal })),
+);
 import { readQuestionDismissals, storeQuestionDismissal } from './question-dismissals';
 import {
   creationLocation,
@@ -155,7 +162,9 @@ export function App() {
       const next = await loadTargetDirectory();
       if (version !== requestVersion.current) return;
       unauthenticated.current = false;
-      setDirectory(next);
+      setDirectory((current) =>
+        current && JSON.stringify(current) === JSON.stringify(next) ? current : next,
+      );
       setDirectoryError('');
     } catch (error) {
       if (version !== requestVersion.current) return;
@@ -437,7 +446,7 @@ function TargetWorkspace({
   });
   const requestSubmissions = useRef(new RequestSubmissions());
   notifications.setIgnoredQuestions(dismissalState.entries);
-  const [, updateAsyncSubmissions] = useState(0);
+  const [asyncSubmissionTick, updateAsyncSubmissions] = useState(0);
   const [uploading, setUploading] = useState(false);
   const [olderBusy, setOlderBusy] = useState(false);
   const [restoringEdit, setRestoringEdit] = useState(false);
@@ -623,17 +632,25 @@ function TargetWorkspace({
     requestSubmissions.current.hasSending(selected.current) ||
     permissionChanges.current.get(selected.current || '') === 'sending';
   const readOnly = previewOnly || historyOnly || !!snapshot?.readOnly;
-  const ignoredQuestionIds = dismissalState.entries
-    .filter((entry) => entry.threadId === snapshot?.thread.id)
-    .map((entry) => entry.questionId);
-  const pendingQuestions = snapshot
-    ? pendingAsyncQuestions(
-        snapshot.items,
-        (itemId) => asyncSubmissions.current.get(snapshot.thread.id, itemId),
-        ignoredQuestionIds,
-        (itemId) => asyncSubmissions.current.questionIds(snapshot.thread.id, itemId),
-      )
-    : [];
+  const ignoredQuestionIds = useMemo(
+    () =>
+      dismissalState.entries
+        .filter((entry) => entry.threadId === snapshot?.thread.id)
+        .map((entry) => entry.questionId),
+    [dismissalState.entries, snapshot?.thread.id],
+  );
+  const pendingQuestions = useMemo(
+    () =>
+      snapshot
+        ? pendingAsyncQuestions(
+            snapshot.items,
+            (itemId) => asyncSubmissions.current.get(snapshot.thread.id, itemId),
+            ignoredQuestionIds,
+            (itemId) => asyncSubmissions.current.questionIds(snapshot.thread.id, itemId),
+          )
+        : [],
+    [snapshot?.thread.id, snapshot?.items, ignoredQuestionIds, asyncSubmissionTick],
+  );
   const selectedModelId = settings.model || snapshot?.thread.model;
   const selectedModelLabel = selectedModelId
     ? models.find((model) => model.id === selectedModelId)?.label || selectedModelId
@@ -2407,17 +2424,19 @@ function TargetWorkspace({
     );
   if (!boot)
     return (
-      <PairingPage
-        deviceName={deviceName}
-        onDeviceNameChange={setDeviceName}
-        pairToken={pairToken}
-        onPairTokenChange={setPairToken}
-        pairing={pairing}
-        error={error}
-        notice={notice}
-        identityNotice={identityNotice}
-        onSubmit={pair}
-      />
+      <Suspense fallback={null}>
+        <PairingPage
+          deviceName={deviceName}
+          onDeviceNameChange={setDeviceName}
+          pairToken={pairToken}
+          onPairTokenChange={setPairToken}
+          pairing={pairing}
+          error={error}
+          notice={notice}
+          identityNotice={identityNotice}
+          onSubmit={pair}
+        />
+      </Suspense>
     );
 
   return (
@@ -2809,7 +2828,10 @@ function TargetWorkspace({
               key={`${targetId}:${snapshot.thread.id}`}
               ref={composerRef}
               targetId={targetId}
-              snapshot={snapshot}
+              threadId={snapshot.thread.id}
+              threadStatus={snapshot.thread.status}
+              activeTurnId={snapshot.thread.activeTurnId}
+              canAcceptDirectInput={snapshot.thread.canAcceptDirectInput}
               models={models}
               settings={settings}
               onChangeSettings={(value) => {
@@ -2909,51 +2931,53 @@ function TargetWorkspace({
                 <Icon name="close" />
               </button>
             </div>
-            {modal === 'new' ? (
-              <NewThreadModal
-                targetName={targetName}
-                mode={newLocationMode}
-                onMode={setNewLocationMode}
-                path={newCwd}
-                onPath={setNewCwd}
-                projects={newProjects}
-                projectId={newProject}
-                onProject={setNewProject}
-                projectsLoading={newProjectsLoading}
-                projectsWarning={newProjectsWarning}
-                projectsError={newProjectsError}
-                onRefreshProjects={() => void refreshNewProjects()}
-                models={models}
-                settings={newSettings}
-                onSettingsChange={setNewSettings}
-                planAvailable={boot.capabilities.planMode}
-                creating={creating}
-                creationOutcomeUnknown={creationOutcomeUnknown}
-                onAcknowledgeUnknown={() => {
-                  setCreationOutcomeUnknown(false);
-                  setError('');
-                }}
-                transportReady={transportReady}
-                error={error}
-                onCancel={() => setModal(null)}
-                onSubmit={createThread}
-              />
-            ) : (
-              <SettingsModal
-                transportReady={transportReady}
-                connectionMessage={boot.connection.message}
-                targetName={targetName}
-                notificationState={notifications.state()}
-                onEnableNotifications={() => void notifications.enable()}
-                onDisableNotifications={() => notifications.disable()}
-                identityNotice={identityNotice}
-                devices={devices}
-                clientTypeLabel={clientTypeLabel}
-                timeLabel={timeLabel}
-                onRevokeDevice={(device) => void revoke(device)}
-                onLogout={() => void logout()}
-              />
-            )}
+            <Suspense fallback={null}>
+              {modal === 'new' ? (
+                <NewThreadModal
+                  targetName={targetName}
+                  mode={newLocationMode}
+                  onMode={setNewLocationMode}
+                  path={newCwd}
+                  onPath={setNewCwd}
+                  projects={newProjects}
+                  projectId={newProject}
+                  onProject={setNewProject}
+                  projectsLoading={newProjectsLoading}
+                  projectsWarning={newProjectsWarning}
+                  projectsError={newProjectsError}
+                  onRefreshProjects={() => void refreshNewProjects()}
+                  models={models}
+                  settings={newSettings}
+                  onSettingsChange={setNewSettings}
+                  planAvailable={boot.capabilities.planMode}
+                  creating={creating}
+                  creationOutcomeUnknown={creationOutcomeUnknown}
+                  onAcknowledgeUnknown={() => {
+                    setCreationOutcomeUnknown(false);
+                    setError('');
+                  }}
+                  transportReady={transportReady}
+                  error={error}
+                  onCancel={() => setModal(null)}
+                  onSubmit={createThread}
+                />
+              ) : (
+                <SettingsModal
+                  transportReady={transportReady}
+                  connectionMessage={boot.connection.message}
+                  targetName={targetName}
+                  notificationState={notifications.state()}
+                  onEnableNotifications={() => void notifications.enable()}
+                  onDisableNotifications={() => notifications.disable()}
+                  identityNotice={identityNotice}
+                  devices={devices}
+                  clientTypeLabel={clientTypeLabel}
+                  timeLabel={timeLabel}
+                  onRevokeDevice={(device) => void revoke(device)}
+                  onLogout={() => void logout()}
+                />
+              )}
+            </Suspense>
           </section>
         </div>
       )}
