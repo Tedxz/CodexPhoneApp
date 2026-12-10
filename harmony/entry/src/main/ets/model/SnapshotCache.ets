@@ -12,6 +12,7 @@ interface SnapshotCacheEntry extends StoredSnapshot {
   encoded: string;
   bytes: number;
   verified: boolean;
+  version: number;
 }
 
 const MAX_ENTRIES: number = 10;
@@ -22,6 +23,7 @@ const MAX_ENTRY_BYTES: number = 4 * 1024 * 1024;
 export class SnapshotCache {
   private entries: Map<string, SnapshotCacheEntry> = new Map();
   private bytes: number = 0;
+  private version: number = 0;
   private now: () => number;
 
   constructor(now: () => number = (): number => Date.now()) { this.now = now; }
@@ -59,7 +61,7 @@ export class SnapshotCache {
       if (!oldest) return;
       this.remove(oldest);
     }
-    this.entries.set(key, { scope: scope, threadId: threadId, savedAt: savedAt, encoded: encoded, bytes: bytes, verified: verified });
+    this.entries.set(key, { scope: scope, threadId: threadId, savedAt: savedAt, encoded: encoded, bytes: bytes, verified: verified, version: ++this.version });
     this.bytes += bytes;
   }
 
@@ -81,6 +83,10 @@ export class SnapshotCache {
 
   hasLargeEntry(scope: string, threadId: string): boolean {
     return (this.entries.get(JSON.stringify([scope, threadId]))?.bytes || 0) > 128 * 1024;
+  }
+
+  revision(scope: string, threadId: string): number {
+    return this.entries.get(JSON.stringify([scope, threadId]))?.version || 0;
   }
 
   dump(): string { return JSON.stringify(Array.from(this.entries.values())); }

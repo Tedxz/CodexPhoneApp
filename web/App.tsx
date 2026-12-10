@@ -22,6 +22,7 @@ import type {
   TargetSummary,
   ThreadSnapshot,
   ThreadSummary,
+  ThreadVisibilitySummary,
   WorkspaceSummary,
 } from '../shared/protocol';
 import { api, ApiError, LiveClient, LiveCommandError } from './api';
@@ -36,6 +37,7 @@ import { sanitizeDiagnosticReport } from '../shared/diagnostics';
 import { diagnostics } from './diagnostics';
 import { readLatestSnapshot, SnapshotReads } from './sync';
 import { readIncrementalHistory } from './history-read';
+import { HistoryContentVersions, HistoryPrefetcher } from './history-prefetch';
 import { remainingDraftAttachments, remainingDraftText } from './draft-submission';
 import { MessageDeliveries } from './message-delivery';
 import {
@@ -300,6 +302,15 @@ function TargetWorkspace({
         setThreadNames(threadNameTracker.current.values());
         if (!cursor)
           durableCache.current?.putCatalog(key, { threads: data, nextCursor: result.nextCursor });
+        setLoadedWorkspaceThreads((previous) =>
+          [
+            ...previous.filter(
+              (thread) =>
+                thread.cwd !== cwd || (!!cursor && !data.some((item) => item.id === thread.id)),
+            ),
+            ...data,
+          ].slice(-500),
+        );
         return { ...result, data };
       });
     },
@@ -350,8 +361,12 @@ function TargetWorkspace({
   const previewCache = useRef(new SnapshotPreviewCache());
   const durableCache = useRef<PersistentWorkspaceCache | null>(null);
   const canonicalHistory = useRef(new Map<string, ThreadSnapshot>());
+  const historyPrefetch = useRef<HistoryPrefetcher | null>(null);
+  const historyEventVersions = useRef(new HistoryContentVersions());
   const rememberHistory = useCallback((value: ThreadSnapshot) => {
-    if (value.delta) return;
+    // A background read can be newer than the retained chat snapshot after returning to the list.
+    // Only a new authoritative sync may replace that replica, never saving the old view again.
+    if (value.delta || previewCache.current.isPrefetched(value.thread.id)) return;
     previewCache.current.put(value);
     const base = previewCache.current.get(value.thread.id);
     if (!value.cache && validHistoryBase(value))
@@ -369,6 +384,8 @@ function TargetWorkspace({
   const messageDeliveries = useRef(new MessageDeliveries());
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
+  const [loadedWorkspaceThreads, setLoadedWorkspaceThreads] = useState<ThreadSummary[]>([]);
+  const [prefetchCandidates, setPrefetchCandidates] = useState<ThreadVisibilitySummary[]>([]);
   const [nextThreads, setNextThreads] = useState<string | null>(null);
   const [browserQuery, setBrowserQuery] = useState<BrowserQuery>(initialBrowserQuery);
   const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]);
@@ -657,10 +674,13 @@ function TargetWorkspace({
     else setError(describeError(e));
   };
   const invalidateWorkspace = useCallback(() => {
+    historyPrefetch.current?.dispose();
+    historyPrefetch.current = null;
     notifications.deactivate();
     if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
     previewCache.current.clear();
     canonicalHistory.current.clear();
+    historyEventVersions.current.clear();
     durableCache.current?.close();
     snapshotReadGeneration.current++;
     snapshotReads.current.clear();
@@ -754,6 +774,8 @@ function TargetWorkspace({
     uncertainThreads.current.clear();
     diagnostics.clear();
     setThreads([]);
+    setLoadedWorkspaceThreads([]);
+    setPrefetchCandidates([]);
     setNextThreads(null);
     setWorkspaces([]);
     browserQueryRef.current = initialBrowserQuery;
@@ -840,6 +862,7 @@ function TargetWorkspace({
                   forceRefresh,
                 );
                 syncedBase = read.base;
+                if (!read.snapshot.cache) previewCache.current.acceptAuthoritative(id);
                 rememberHistory(read.snapshot);
                 return read.snapshot;
               },
@@ -1003,6 +1026,8 @@ function TargetWorkspace({
       previous.search === next.search
     )
       return;
+    historyPrefetch.current?.pause();
+    setPrefetchCandidates([]);
     browserQueryRef.current = next;
     setBrowserQuery(next);
     // Folder search is local; all other changes invalidate old responses now,
@@ -1151,6 +1176,69 @@ function TargetWorkspace({
     };
   }, [boot?.device.id, boot?.device.createdAt, targetId, rememberHistory]);
   useEffect(() => {
+    if (!boot?.device.id) return;
+    const prefetch = new HistoryPrefetcher({
+      scope: JSON.stringify([location.origin, targetId, boot.device.id, boot.device.createdAt]),
+      read: (id, history, signal) =>
+        targetApi<ThreadSnapshot>(`/threads/${encodeURIComponent(id)}/history`, {
+          method: 'POST',
+          body: JSON.stringify({ history }),
+          signal,
+        }),
+      base: (id) => previewCache.current.get(id) ?? durableCache.current?.snapshot(id),
+      revision: (id) => historyEventVersions.current.get(id),
+      save: (value) => {
+        if (!previewCache.current.putPrefetched(value, selected.current)) return false;
+        canonicalHistory.current.delete(value.thread.id);
+        canonicalHistory.current.set(value.thread.id, value);
+        while (canonicalHistory.current.size > 10) {
+          const oldest = canonicalHistory.current.keys().next().value!;
+          canonicalHistory.current.delete(oldest);
+        }
+        durableCache.current?.putSnapshot(value);
+        return (
+          previewCache.current.get(value.thread.id)?.history?.revision === value.history?.revision
+        );
+      },
+      unauthorized: clearSession,
+    });
+    historyPrefetch.current = prefetch;
+    return () => {
+      prefetch.dispose();
+      if (historyPrefetch.current === prefetch) historyPrefetch.current = null;
+    };
+  }, [boot?.device.id, boot?.device.createdAt, targetId, targetApi, clearSession]);
+  useEffect(() => {
+    const desktop = window.matchMedia('(min-width: 701px)');
+    const update = () => {
+      const viewingChat = !!selected.current && (mobileChatRef.current || desktop.matches);
+      historyPrefetch.current?.update(
+        prefetchCandidates,
+        !!boot?.device.id &&
+          !!boot.connection.connected &&
+          !listBusy &&
+          !modal &&
+          !viewingChat &&
+          document.visibilityState === 'visible',
+      );
+    };
+    update();
+    document.addEventListener('visibilitychange', update);
+    desktop.addEventListener('change', update);
+    return () => {
+      document.removeEventListener('visibilitychange', update);
+      desktop.removeEventListener('change', update);
+    };
+  }, [
+    prefetchCandidates,
+    boot?.device.id,
+    boot?.device.createdAt,
+    boot?.connection.connected,
+    listBusy,
+    modal,
+    mobileChat,
+  ]);
+  useEffect(() => {
     if (snapshotRef.current && !previewOnlyRef.current) rememberHistory(snapshotRef.current);
   }, [
     snapshot?.thread.id,
@@ -1246,6 +1334,7 @@ function TargetWorkspace({
           tracker.current.record(envelope);
           notifications.observe(envelope);
           const event = envelope.event;
+          historyEventVersions.current.observe(event);
           if (event.type === 'rateLimits.updated') {
             rateLimitsVersion.current++;
             setRateLimits((current) =>
@@ -1301,7 +1390,10 @@ function TargetWorkspace({
             }
           }
           if (event.type === 'resync') {
-            if (event.threadId && event.threadId !== selected.current) return;
+            const viewingChat =
+              !!selected.current &&
+              (mobileChatRef.current || window.matchMedia('(min-width: 701px)').matches);
+            if (event.threadId && (!viewingChat || event.threadId !== selected.current)) return;
             snapshotReadGeneration.current++;
             snapshotReads.current.clear();
             void refresh().catch(setFailure);
@@ -1431,6 +1523,7 @@ function TargetWorkspace({
   }, [modal, creating]);
 
   async function chooseThread(id: string) {
+    historyPrefetch.current?.pause();
     const revision = authRevision.current;
     const selection = ++selectionRevision.current;
     setSending(false);
@@ -2401,6 +2494,7 @@ function TargetWorkspace({
           workspace={browserQuery.workspace}
           workspaces={workspaces}
           threads={threads}
+          loadedWorkspaceThreads={loadedWorkspaceThreads}
           search={browserQuery.search}
           loading={listBusy}
           error={listError}
@@ -2417,6 +2511,7 @@ function TargetWorkspace({
             if (nextThreads && !listBusy) void loadThreads(nextThreads);
           }}
           onRetry={() => void loadThreads()}
+          onPrefetchCandidates={setPrefetchCandidates}
         />
         <footer className="sidebar-foot">
           <button onClick={() => void openSettings()}>

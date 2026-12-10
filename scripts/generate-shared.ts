@@ -6,6 +6,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const check = process.argv.includes('--check');
 const modules = [
   ['shared/history-sync.ts', 'harmony/entry/src/main/ets/model/HistorySync.ets'],
+  ['shared/history-prefetch.ts', 'harmony/entry/src/main/ets/model/HistoryPrefetch.ets'],
   ['shared/sync.ts', 'harmony/entry/src/main/ets/model/Sync.ets'],
   ['shared/diagnostics.ts', 'harmony/entry/src/main/ets/model/Diagnostics.ets'],
   ['shared/async-questions.ts', 'harmony/entry/src/main/ets/model/AsyncQuestions.ets'],
@@ -18,7 +19,7 @@ const modules = [
 
 for (const [source, destination] of modules) {
   const body = await readFile(resolve(root, source), 'utf8');
-  const generated = `// Generated from ${source}; run npm run generate:shared. Do not edit.\n${body.replace("from './protocol'", "from './Protocol'")}`;
+  const generated = `// Generated from ${source}; run npm run generate:shared. Do not edit.\n${body.replace("from './protocol'", "from './Protocol'").replace("from './thread-visibility'", "from './ThreadVisibility'")}`;
   if (check) {
     const current = await readFile(resolve(root, destination), 'utf8').catch(() => '');
     if (current !== generated) {

@@ -4,11 +4,12 @@ import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { image } from '@kit.ImageKit';
-import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, HistorySyncCursor, ThreadSummary, ThreadPage, WorkspacePage, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
+import { Attachment, Bootstrap, ConversationItem, Device, EventEnvelope, InputQuestion, ModelOption, PendingRequest, PermissionOptions, PermissionProfileOption, PermissionUpdateReply, Project, QuestionAnswer, RateLimitsSnapshot, SessionSettings, ThreadSnapshot, HistorySyncCursor, ThreadSummary, ThreadVisibilitySummary, ThreadPage, WorkspacePage, WorkspaceSummary, TargetSummary, ConnectionState, Capabilities } from '../model/Protocol';
 import { applyDeltaBatch, applyEvent, SnapshotTracker } from '../model/State';
 import { SnapshotCache } from '../model/SnapshotCache';
 import { CatalogCache, parseCachedThreadPage, parseCachedWorkspacePage } from '../model/CatalogCache';
 import { applyHistoryDelta, validHistoryBase, rebaseHistoryWindow, historyCursor, sha256 } from '../model/HistorySync';
+import { recentHistoryCandidates, HistoryPrefetchLedger } from '../model/HistoryPrefetch';
 import { ConversationCacheStore } from '../transport/ConversationCacheStore';
 import { asyncAnswerText, questionsAnswered, unansweredQuestions, QuestionDismissal, parseQuestionDismissals,
   questionDismissalsKey, setQuestionDismissed, isQuestionDismissed } from '../model/AsyncQuestions';
@@ -237,6 +238,14 @@ export class AppStore {
   private catalogCache: CatalogCache = new CatalogCache();
   private localCache: ConversationCacheStore | undefined = undefined;
   private historySaveTimer: number = -1;
+  private historyPrefetchTimer: number = -1;
+  private historyPrefetchGeneration: number = 0;
+  private historyPrefetchTask: Promise<void> | undefined = undefined;
+  private historyPrefetchUnsupported: GatewayApi | undefined = undefined;
+  private historyPrefetchLedger: HistoryPrefetchLedger = new HistoryPrefetchLedger();
+  private prefetchedHistory: Set<string> = new Set();
+  private historyPrefetchReadingThread: string = '';
+  private historyPrefetchLiveVersion: number = 0;
   private snapshotTask: Promise<void> | undefined = undefined;
   private snapshotTaskKey: string = '';
   private syncGeneration: number = 0;
@@ -451,6 +460,8 @@ export class AppStore {
   private changeThreadVisibility(id: string, mode: 'hidden' | 'visible'): void {
     if (!id || !this.activeServerId || !this.activeTargetId) return;
     this.threadVisibility = setThreadVisibility(this.threadVisibility, id, mode);
+    this.stopHistoryPrefetch();
+    this.scheduleHistoryPrefetch();
     const key = threadVisibilityKey(this.activeServerId, this.activeTargetId);
     const value = JSON.stringify(this.threadVisibility);
     const revision = this.authVersion;
@@ -972,6 +983,7 @@ export class AppStore {
   }
 
   private invalidateForegroundReads(): void {
+    this.stopHistoryPrefetch();
     this.foregroundVersion++;
     this.foregroundRecoveryVersion = -1;
     this.foregroundRecoveryError = undefined;
@@ -1327,6 +1339,7 @@ export class AppStore {
   }
 
   private async activate(api: GatewayApi, initialThreadId: string = '', notificationVersion: number = 0): Promise<void> {
+    this.stopHistoryPrefetch();
     this.startVisibilityClock();
     this.authVersion++;
     this.client?.close();
@@ -1408,6 +1421,7 @@ export class AppStore {
         if (revision !== this.authVersion) return;
         if (this.live !== connected) this.syncGeneration++;
         this.live = connected;
+        if (!connected) this.stopHistoryPrefetch();
         if (this.screen === 'chat' && this.selected) this.syncing = connected;
       },
       event: (envelope: EventEnvelope) => { if (revision === this.authVersion) this.receive(envelope); },
@@ -1518,6 +1532,12 @@ export class AppStore {
   }
 
   private receive(envelope: EventEnvelope): void {
+    const incomingEvent = envelope.event;
+    // Catalog previews and the resync emitted by a completed backend history
+    // read do not prove that local message content is newer than that read.
+    const changedThread = (incomingEvent.type === 'item.updated' || incomingEvent.type === 'item.delta' ||
+      incomingEvent.type === 'turn.completed') ? incomingEvent.threadId : '';
+    if (changedThread && changedThread === this.historyPrefetchReadingThread) this.historyPrefetchLiveVersion++;
     // Final items, questions and approvals must observe all preceding text.
     if (envelope.event.type !== 'item.delta') this.flushPendingDeltas();
     this.tracker.record(envelope);
@@ -1533,7 +1553,7 @@ export class AppStore {
       diagnosticLog.record({ at: Date.now(), layer: 'backend', action: 'status', outcome: event.connection.connected ? 'connected' : 'disconnected' });
       this.boot = { device: this.boot.device, projects: this.boot.projects, projectsWarning: this.boot.projectsWarning,
         capabilities: this.boot.capabilities, connection: event.connection };
-      if (!event.connection.connected) { this.listVersion++; this.listBusy = false; }
+      if (!event.connection.connected) { this.listVersion++; this.listBusy = false; this.stopHistoryPrefetch(); }
       else if (!wasConnected || !this.sharingListRefresh()) void this.refresh();
     }
     if (event.type === 'thread.changed' && event.thread) {
@@ -1552,6 +1572,7 @@ export class AppStore {
           .sort((a: ThreadSummary, b: ThreadSummary) => b.updatedAt - a.updatedAt);
       }
       this.workspacePages = this.workspacePages.slice();
+      this.scheduleHistoryPrefetch();
       if (this.foregroundActive && this.screen === 'threads' && this.mode === 'workspaces' && this.workspace === null && !completeMembership && this.workspaceTimer < 0) {
         this.workspaceTimer = setTimeout(() => {
           this.workspaceTimer = -1;
@@ -1767,6 +1788,7 @@ export class AppStore {
       page.loadedPages = (more ? previous.loadedPages : 0) + pagesRead;
       page.catalogKey = catalogKey;
       this.rememberCatalog(this.threadQuery('', cwd), JSON.stringify({ data: page.threads, nextCursor: page.cursor || null } as ThreadPage));
+      this.scheduleHistoryPrefetch();
     } catch (caught) {
       complete = true;
       if (!isCurrent()) return;
@@ -1793,6 +1815,7 @@ export class AppStore {
     this.invalidateList();
   }
   private invalidateList(debounce: boolean = true): void {
+    this.stopHistoryPrefetch();
     this.listVersion++;
     this.threads = [];
     this.nextThreads = '';
@@ -1875,6 +1898,7 @@ export class AppStore {
         if (this.error === this.syncError) this.error = '';
         this.syncError = '';
         this.syncFailed = false;
+        this.scheduleHistoryPrefetch();
       }
     } catch (caught) {
       complete = true;
@@ -1891,7 +1915,121 @@ export class AppStore {
     }
   }
 
+  private historyPrefetchCandidates(): ThreadVisibilitySummary[] {
+    let threads: ThreadVisibilitySummary[] = this.threads;
+    if (this.mode === 'workspaces' && this.workspace === null) {
+      threads = [];
+      for (const workspace of this.workspaces) {
+        if (workspace.visibilityThreads) threads = threads.concat(workspace.visibilityThreads);
+        else {
+          const page = this.workspacePages.find((entry: WorkspaceThreads) => entry.cwd === workspace.cwd);
+          if (page) threads = threads.concat(page.threads);
+        }
+      }
+    }
+    return recentHistoryCandidates(threads, this.threadVisibility, Date.now());
+  }
+
+  private canPrefetchHistory(): boolean {
+    return this.foregroundActive && this.screen === 'threads' && !this.listBusy && !this.syncing && !this.snapshotTask &&
+      !!this.api && this.historyPrefetchUnsupported !== this.api && this.live &&
+      this.boot?.connection.connected === true;
+  }
+
+  private stopHistoryPrefetch(): void {
+    this.historyPrefetchGeneration++;
+    clearTimeout(this.historyPrefetchTimer);
+    this.historyPrefetchTimer = -1;
+    // Leave an in-flight read alone; it can never delay the selected conversation
+    // or regain permission to write a cache after navigation invalidated it.
+  }
+
+  private scheduleHistoryPrefetch(delayMs: number = 500): void {
+    clearTimeout(this.historyPrefetchTimer);
+    this.historyPrefetchTimer = -1;
+    if (!this.foregroundActive || this.screen !== 'threads' || !this.api ||
+      this.historyPrefetchUnsupported === this.api || !this.boot?.connection.connected) return;
+    this.historyPrefetchTimer = setTimeout(() => {
+      this.historyPrefetchTimer = -1;
+      this.startHistoryPrefetch();
+    }, delayMs);
+  }
+
+  private startHistoryPrefetch(): void {
+    if (this.historyPrefetchTask || !this.canPrefetchHistory()) return;
+    const generation = this.historyPrefetchGeneration;
+    const task = this.prefetchRecentHistory(generation).finally(() => {
+      if (this.historyPrefetchTask !== task) return;
+      this.historyPrefetchTask = undefined;
+      this.scheduleHistoryPrefetch(generation === this.historyPrefetchGeneration ? 30000 : 500);
+    });
+    this.historyPrefetchTask = task;
+  }
+
+  private async prefetchRecentHistory(generation: number): Promise<void> {
+    const api = this.api;
+    if (!api) return;
+    const revision = this.authVersion;
+    const foreground = this.foregroundVersion;
+    const scope = this.snapshotScope();
+    const current = (): boolean => generation === this.historyPrefetchGeneration &&
+      revision === this.authVersion && foreground === this.foregroundVersion && api === this.api &&
+      scope === this.snapshotScope() && this.canPrefetchHistory();
+    for (const candidate of this.historyPrefetchCandidates()) {
+      if (!current()) return;
+      if (!this.historyPrefetchCandidates().some((thread: ThreadVisibilitySummary) => thread.id === candidate.id) ||
+        !this.historyPrefetchLedger.shouldRead(scope, candidate)) continue;
+      this.historyPrefetchLedger.mark(scope, candidate);
+      const base = this.snapshotCache.get(scope, candidate.id);
+      const cacheVersion = this.snapshotCache.revision(scope, candidate.id);
+      this.historyPrefetchReadingThread = candidate.id;
+      const liveVersion = this.historyPrefetchLiveVersion;
+      try {
+        const hint = base && validHistoryBase(base) ? base.history : undefined;
+        let reply = await api.historyPrefetch(candidate.id, hint);
+        if (!current()) return;
+        let complete = applyHistoryDelta(base, reply);
+        if (!complete && reply.delta) {
+          // A damaged delta retries only this read, without a hint or control request.
+          reply = await api.historyPrefetch(candidate.id);
+          if (!current()) return;
+          complete = applyHistoryDelta(undefined, reply);
+        }
+        if (!complete || complete.thread.id !== candidate.id || complete.readOnly !== true ||
+          !complete.history || !validHistoryBase(complete) || complete.items.length > 80 ||
+          !complete.cache || !Number.isFinite(complete.cache.savedAt) || complete.cache.savedAt < 0) {
+          this.historyPrefetchLedger.markFailure(scope, candidate);
+          continue;
+        }
+        // Live updates of the retained last-opened conversation always win over
+        // a background read that began before those updates were saved.
+        if (this.snapshotCache.revision(scope, candidate.id) !== cacheVersion ||
+          this.historyPrefetchLiveVersion !== liveVersion) continue;
+        this.snapshotCache.put(scope, complete, complete.cache.savedAt);
+        if (!this.snapshotCache.revision(scope, candidate.id)) {
+          this.historyPrefetchLedger.markUncacheable(scope, candidate);
+          continue;
+        }
+        this.prefetchedHistory.add(JSON.stringify([scope, candidate.id]));
+        this.removeHistoryBase(JSON.stringify([scope, candidate.id]));
+        this.localCache?.schedule();
+      } catch (caught) {
+        if (!current()) return;
+        this.historyPrefetchLedger.markFailure(scope, candidate);
+        if (caught instanceof GatewayError && caught.status === 401) { await this.expired(); return; }
+        if (caught instanceof GatewayError && (caught.status === 404 || caught.status === 405)) {
+          this.historyPrefetchUnsupported = api;
+          return;
+        }
+        // Optional prefetch failures never replace the list, a draft, or a send receipt.
+      } finally {
+        if (this.historyPrefetchReadingThread === candidate.id) this.historyPrefetchReadingThread = '';
+      }
+    }
+  }
+
   async chooseThread(id: string): Promise<void> {
+    this.stopHistoryPrefetch();
     this.flushPendingDeltas();
     // Leave catalog requests behind; their late failures and deadlines do not belong to the chat.
     this.listVersion++;
@@ -1989,7 +2127,11 @@ export class AppStore {
   }
   private rememberSnapshot(): void {
     if (this.snapshot && !this.previewOnly && !this.snapshot.cache) {
-      this.snapshotCache.put(this.snapshotScope(), this.snapshot);
+      const scope = this.snapshotScope();
+      // A retained chat can be older than content prefetched while on the list.
+      // Only a fresh authoritative read may replace that newer display cache.
+      if (this.prefetchedHistory.has(JSON.stringify([scope, this.snapshot.thread.id]))) return;
+      this.snapshotCache.put(scope, this.snapshot);
       this.localCache?.schedule();
     }
   }
@@ -2174,7 +2316,10 @@ export class AppStore {
       const retained = wasPreview || forceRefresh || recovered ? undefined : !cursor && incoming.history ? rebaseHistoryWindow(this.snapshot, historyBase, incoming) : this.snapshot;
       this.snapshot = this.tracker.reconcile(retained, incoming, cursor !== undefined);
       if (wasPreview) this.settings = this.snapshot.settings || {};
-      if (!cursor) { this.previewOnly = false; this.loading = false; this.historyOnly = historyOnly; this.rememberSnapshot(); }
+      if (!cursor) {
+        if (!incoming.cache) this.prefetchedHistory.delete(JSON.stringify([this.snapshotScope(), id]));
+        this.previewOnly = false; this.loading = false; this.historyOnly = historyOnly; this.rememberSnapshot();
+      }
       this.seedNotifications(incoming);
       if (firstSnapshot || wasPreview) this.clearVisibleThreadNotifications();
       this.reconcileAsyncAnswers();
@@ -2207,6 +2352,7 @@ export class AppStore {
       finished = true;
       clearTimeout(previewTimer);
       if (!cursor && isCurrent()) this.syncing = false;
+      if (!cursor && this.screen === 'threads') this.scheduleHistoryPrefetch();
     }
   }
 
@@ -2813,8 +2959,11 @@ export class AppStore {
 
   private async leaveContext(): Promise<void> {
     this.invalidateForegroundReads();
+    this.historyPrefetchUnsupported = undefined;
+    this.historyPrefetchLedger.clear();
     this.flushPendingDeltas();
     this.rememberSnapshot();
+    this.prefetchedHistory.clear();
     clearTimeout(this.historySaveTimer);
     this.historySaveTimer = -1;
     const draftSaved = this.flushDraft();

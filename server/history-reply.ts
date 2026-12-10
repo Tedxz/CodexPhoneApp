@@ -46,3 +46,25 @@ export function historyReply(snapshot: ThreadSnapshot, hint?: unknown): ThreadSn
   // Recovering a different/empty window can be cheaper as a normal snapshot.
   return JSON.stringify(delta).length < JSON.stringify(full).length ? delta : full;
 }
+
+/** Speculative history is display data only, even when the backend already holds a writer. */
+export function historyPreview(snapshot: ThreadSnapshot, savedAt = Date.now()): ThreadSnapshot {
+  const start = Math.max(0, snapshot.items.length - 80);
+  let contextUser = snapshot.contextUser;
+  for (let index = start - 1; index >= 0; index--) {
+    if (snapshot.items[index].role === 'user') {
+      contextUser = snapshot.items[index];
+      break;
+    }
+  }
+  return historyReply({
+    thread: snapshot.thread,
+    items: snapshot.items.slice(start),
+    ...(contextUser ? { contextUser } : {}),
+    settings: snapshot.settings,
+    readOnly: true,
+    pendingRequests: [],
+    nextCursor: null,
+    cache: { savedAt },
+  });
+}

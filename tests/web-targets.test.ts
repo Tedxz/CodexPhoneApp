@@ -145,3 +145,28 @@ test('image rendering rejects another target and never lets remote history use t
   ])
     assert.equal(safeImageUrl(url, 'remote'), undefined);
 });
+
+test('a speculative request signal can abort independently while target invalidation cancels every request', async () => {
+  const requests: { signal: AbortSignal; resolve(value: unknown): void }[] = [];
+  const request = ((_path: string, options: RequestInit) =>
+    new Promise((resolve) => {
+      requests.push({ signal: options.signal as AbortSignal, resolve });
+    })) as typeof api;
+  const scope = new TargetRequestScope('remote', false, request);
+  const speculative = new AbortController();
+  const prefetch = scope.fetch('/threads/one/history', {
+    method: 'POST',
+    signal: speculative.signal,
+  });
+  const interactive = scope.fetch('/threads/two');
+  speculative.abort();
+  assert.equal(requests[0].signal.aborted, true);
+  assert.equal(requests[1].signal.aborted, false);
+  requests[0].resolve({ stale: true });
+  await prefetch;
+  const staleInteractive = assert.rejects(interactive, StaleTargetRequest);
+  scope.invalidate();
+  assert.equal(requests[1].signal.aborted, true);
+  requests[1].resolve({ ignored: true });
+  await staleInteractive;
+});

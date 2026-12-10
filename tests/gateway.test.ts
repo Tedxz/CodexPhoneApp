@@ -14,7 +14,9 @@ import { UploadStore } from '../server/uploads.js';
 import { WebSocket } from 'ws';
 import type { Duplex } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { ConnectionState, ConversationItem } from '../shared/protocol.js';
+import type { ConnectionState, ConversationItem, ThreadSnapshot } from '../shared/protocol.js';
+import { applyHistoryDelta, validHistoryBase } from '../shared/history-sync.js';
+import type { HistoryReadOptions } from '../server/backend.js';
 
 class FakeCodex extends EventEmitter {
   connection: ConnectionState = { connected: true, message: 'Connected', sharedBackend: true };
@@ -49,7 +51,7 @@ class FakeCodex extends EventEmitter {
     await delay(10);
     return { turn: { id: 'turn-1' } };
   }
-  async subscribe(id: string, retryWrite = false) {
+  async subscribe(id: string, retryWrite = false): Promise<ThreadSnapshot> {
     this.subscriptions.push({ id, retryWrite });
     return {
       thread: { id, title: 'test', cwd: '/project', preview: '', status: 'idle', updatedAt: 0 },
@@ -60,7 +62,7 @@ class FakeCodex extends EventEmitter {
       nextCursor: null,
     };
   }
-  async snapshot(id: string) {
+  async snapshot(id: string): Promise<ThreadSnapshot> {
     return this.subscribe(id);
   }
 }
@@ -967,6 +969,144 @@ test('images require authenticated reads and reject forged payload; no raw RPC/f
     );
     assert.equal((await f.request('/api/v1/rpc', { cookie })).status, 404);
     assert.equal((await f.request('/api/v1/file?path=/etc/passwd', { cookie })).status, 404);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('history prefetch returns only a bounded display replica and incremental changes without subscribing', async () => {
+  const f = await fixture([], true);
+  const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+  const cookie = 'codex_phone=' + paired.token;
+  const reads: { target: string; id: string; options?: HistoryReadOptions }[] = [];
+  const items: ConversationItem[] = Array.from({ length: 82 }, (_, index) => ({
+    id: `item-${index}`,
+    turnId: 'turn',
+    type: index === 1 ? 'userMessage' : 'agentMessage',
+    role: index === 1 ? 'user' : 'assistant',
+    text: `${index} `.repeat(1000),
+  }));
+  const make = (id: string, target: string): ThreadSnapshot => ({
+    thread: { id, title: target, cwd: '/project', preview: '', status: 'idle', updatedAt: 10 },
+    items: items.map((item) => ({ ...item })),
+    readOnly: false,
+    metadata: { permissions: { updatedAt: 10, approvalPolicy: 'never' } },
+    settings: { model: 'test-model' },
+    pendingRequests: [
+      { id: 'approval', threadId: id, kind: 'command', title: 'Allow?', detail: '' },
+    ],
+    eventCursor: { epoch: 'backend', seq: 40 },
+    warning: 'writer-only warning',
+    nextCursor: 'private-page-cursor',
+  });
+  for (const [target, adapter] of [
+    ['local', f.codex],
+    ['remote', f.remote!],
+  ] as const) {
+    adapter.snapshot = async (id: string, _cursor?: string, options?: HistoryReadOptions) => {
+      reads.push({ target, id, options });
+      return make(id, target);
+    };
+  }
+  const post = (path: string, input: unknown = {}) =>
+    f.request(path, {
+      method: 'POST',
+      cookie,
+      origin: 'https://phone.example',
+      csrf: true,
+      input,
+    });
+  try {
+    for (const prefix of ['/api/v1', '/api/v1/targets/remote']) {
+      const path = `${prefix}/threads/shared-id/history`;
+      const first = await post(path);
+      assert.equal(first.status, 200);
+      const preview = first.json() as ThreadSnapshot;
+      assert.equal(preview.thread.title, prefix.endsWith('remote') ? 'remote' : 'local');
+      assert.equal(preview.items.length, 80);
+      assert.equal(preview.items[0].id, 'item-2');
+      assert.equal(preview.contextUser?.id, 'item-1');
+      assert.equal(preview.readOnly, true);
+      assert.deepEqual(preview.pendingRequests, []);
+      assert.equal(preview.metadata, undefined);
+      assert.equal(preview.eventCursor, undefined);
+      assert.equal(preview.warning, undefined);
+      assert.equal(preview.nextCursor, null);
+      assert.ok(preview.cache!.savedAt > 0);
+      assert.ok(validHistoryBase(preview));
+      const unchanged = (await post(path, { history: preview.history })).json() as ThreadSnapshot;
+      assert.ok(unchanged.delta);
+      assert.equal(unchanged.items.length, 0);
+      assert.deepEqual(applyHistoryDelta(preview, unchanged)?.items, preview.items);
+      items[81].text += ' changed';
+      const changed = (await post(path, { history: preview.history })).json() as ThreadSnapshot;
+      assert.deepEqual(
+        changed.items.map((item) => item.id),
+        ['item-81'],
+      );
+      assert.ok(validHistoryBase(applyHistoryDelta(preview, changed)!));
+      const invalid = (await post(path, { history: { revision: 'invalid', items: [] } })).json();
+      assert.equal(invalid.delta, undefined);
+      assert.equal(invalid.items.length, 80);
+      const cached = await f.request(`${prefix}/threads/shared-id?preview=1`, { cookie });
+      assert.equal(cached.status, 200);
+      assert.ok(validHistoryBase(cached.json()));
+      assert.equal(cached.json().items.at(-1).text, items[81].text);
+    }
+    assert.equal(reads.length, 8);
+    assert.ok(reads.every((read) => read.options?.waitForHistoryCheck === true));
+    assert.deepEqual(f.codex.subscriptions, []);
+    assert.deepEqual(f.remote!.subscriptions, []);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('history prefetch preserves authentication and rejects control flags or oversized bodies before reading', async () => {
+  const f = await fixture();
+  const paired = f.gateway.auth.pair(f.gateway.auth.createPairing().token, 'Phone')!;
+  const cookie = 'codex_phone=' + paired.token;
+  const path = '/api/v1/threads/saved/history';
+  let reads = 0;
+  f.codex.snapshot = async () => {
+    reads++;
+    throw new Error('must not read');
+  };
+  const request = (options: Parameters<typeof f.request>[1] = {}) =>
+    f.request(path, {
+      method: 'POST',
+      cookie,
+      origin: 'https://phone.example',
+      csrf: true,
+      input: {},
+      ...options,
+    });
+  try {
+    assert.equal((await request({ cookie: '' })).status, 401);
+    assert.equal((await request({ origin: '' })).status, 403);
+    assert.equal((await request({ origin: 'https://foreign.example' })).status, 403);
+    assert.equal((await request({ csrf: false })).status, 403);
+    assert.equal((await request({ contentType: 'text/plain' })).status, 415);
+    for (const input of [null, [], { retryWrite: true }, { forceRefresh: true }, { cursor: 'old' }])
+      assert.equal((await request({ input })).status, 400);
+    assert.equal((await request({ bytes: Buffer.from('{not-json') })).status, 400);
+    assert.equal((await request({ input: { history: 'x'.repeat(128 * 1024) } })).status, 413);
+    assert.equal(
+      (
+        await f.request(path + '?force=1', {
+          method: 'POST',
+          cookie,
+          origin: 'https://phone.example',
+          csrf: true,
+          input: {},
+        })
+      ).status,
+      400,
+    );
+    f.codex.connection.connected = false;
+    assert.equal((await request()).status, 503);
+    assert.equal(reads, 0);
+    assert.deepEqual(f.codex.subscriptions, []);
   } finally {
     await f.cleanup();
   }

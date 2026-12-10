@@ -14,7 +14,7 @@ import { TargetManager, type TargetRuntime } from './targets.js';
 import { GatewayDiagnostics } from './diagnostics.js';
 import { HistoryStore } from './history-store.js';
 import { CatalogCache } from './catalog-cache.js';
-import { historyReply } from './history-reply.js';
+import { historyPreview, historyReply } from './history-reply.js';
 import { creationProjects, manualWorkspacePath } from './creation-projects.js';
 import { diagnosticOperation, utf8Bytes } from '../shared/diagnostics.js';
 import type {
@@ -466,6 +466,23 @@ export function createGateway(
             ),
           );
         const threadMatch = /^\/api\/v1\/threads\/([^/]+)$/.exec(path);
+        const historyMatch = /^\/api\/v1\/threads\/([^/]+)\/history$/.exec(path);
+        if (historyMatch && method === 'POST') {
+          if (!req.headers['content-type']?.startsWith('application/json'))
+            throw new HttpError(415, '需要 JSON 请求');
+          const input = object(JSON.parse((await body(req, 128 * 1024)).toString()));
+          if (Object.keys(input).some((key) => key !== 'history') || url.search)
+            throw new HttpError(400, '历史预加载仅接受增量校验信息');
+          const id = text(decodeURIComponent(historyMatch[1]), '会话 ID', 512);
+          requireBackend(target);
+          const snapshot = await codex.snapshot(id, undefined, { waitForHistoryCheck: true });
+          // Authentication may have been revoked during an expensive native history read.
+          deviceFor(req);
+          const canonical = historyPreview(snapshotForBrowser(snapshot, target, false));
+          await historyStore.put(cacheScopes.get(target.id)!, { ...canonical, cache: undefined });
+          const preview = legacy ? legacySnapshot(canonical) : canonical;
+          return json(res, 200, historyReply(preview, input.history));
+        }
         if (threadMatch && method === 'GET') {
           const id = decodeURIComponent(threadMatch[1]);
           const cursor = url.searchParams.get('cursor') || undefined;

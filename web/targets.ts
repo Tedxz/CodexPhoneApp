@@ -54,16 +54,28 @@ export class TargetRequestScope {
 
   async fetch<T>(path: string, options: RequestInit = {}): Promise<T> {
     const revision = this.revision;
+    const scopeSignal = this.controller.signal;
+    const requestSignal = options.signal;
+    const combined = requestSignal ? new AbortController() : undefined;
+    const abort = () => combined?.abort();
+    if (combined) {
+      scopeSignal.addEventListener('abort', abort, { once: true });
+      requestSignal!.addEventListener('abort', abort, { once: true });
+      if (scopeSignal.aborted || requestSignal!.aborted) abort();
+    }
     try {
       const result = await this.request<T>(targetPath(this.targetId, path, this.legacy), {
         ...options,
-        signal: this.controller.signal,
+        signal: combined?.signal ?? scopeSignal,
       });
       if (revision !== this.revision) throw new StaleTargetRequest();
       return result;
     } catch (error) {
       if (revision !== this.revision) throw new StaleTargetRequest();
       throw error;
+    } finally {
+      scopeSignal.removeEventListener('abort', abort);
+      requestSignal?.removeEventListener('abort', abort);
     }
   }
 

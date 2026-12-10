@@ -56,6 +56,7 @@ interface CachedSnapshot {
 /** Fast in-memory tier; durable replicas live in PersistentWorkspaceCache. No history TTL. */
 export class SnapshotPreviewCache {
   private entries = new Map<string, CachedSnapshot>();
+  private prefetched = new Set<string>();
   private bytes = 0;
 
   constructor(
@@ -64,17 +65,46 @@ export class SnapshotPreviewCache {
     private readonly now = Date.now,
   ) {}
 
-  put(snapshot: ThreadSnapshot): void {
+  put(snapshot: ThreadSnapshot): boolean {
     const id = snapshot.thread.id;
-    this.remove(id);
+    if (this.prefetched.has(id)) return false;
     const json = JSON.stringify(persistentTail(snapshot, this.now()));
     // Count UTF-16 storage as well as limiting entries; large histories stay uncached.
     const bytes = json.length * 2;
-    if (!id || bytes > this.maxBytes / 2) return;
+    if (!id || bytes > this.maxBytes / 2) return false;
+    this.remove(id);
     this.entries.set(id, { json, bytes });
     this.bytes += bytes;
     while (this.entries.size > this.maxEntries || this.bytes > this.maxBytes)
       this.remove(this.entries.keys().next().value!);
+    return true;
+  }
+
+  /** A retained chat view may be older than this background read. */
+  putPrefetched(snapshot: ThreadSnapshot, retainedId?: string | null): boolean {
+    const id = snapshot.thread.id;
+    const protectedBefore = this.prefetched.has(id);
+    this.prefetched.delete(id);
+    if (!this.put(snapshot)) {
+      if (protectedBefore) this.prefetched.add(id);
+      return false;
+    }
+    this.prefetched.add(id);
+    // The durable tier may outlive this tier's LRU. Keep its fence independently,
+    // especially for the chat view retained while browsing other conversations.
+    while (this.prefetched.size > 256) {
+      const oldest = Array.from(this.prefetched).find((key) => key !== retainedId)!;
+      this.prefetched.delete(oldest);
+    }
+    return true;
+  }
+
+  isPrefetched(id: string): boolean {
+    return this.prefetched.has(id);
+  }
+
+  acceptAuthoritative(id: string): void {
+    this.prefetched.delete(id);
   }
 
   get(id: string): ThreadSnapshot | null {
@@ -94,6 +124,7 @@ export class SnapshotPreviewCache {
 
   clear(): void {
     this.entries.clear();
+    this.prefetched.clear();
     this.bytes = 0;
   }
 }

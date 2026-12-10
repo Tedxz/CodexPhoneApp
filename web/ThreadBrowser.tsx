@@ -1,7 +1,8 @@
-import type { ThreadSummary, WorkspaceSummary } from '../shared/protocol';
+import type { ThreadSummary, ThreadVisibilitySummary, WorkspaceSummary } from '../shared/protocol';
 import { Icon } from './components';
 import { workspaceName, type ThreadBrowserMode } from './thread-browser';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { recentHistoryCandidates } from '../shared/history-prefetch';
 import {
   parseThreadVisibility,
   setThreadVisibility,
@@ -28,6 +29,7 @@ interface ThreadBrowserProps {
   workspace: string | null;
   workspaces: WorkspaceSummary[];
   threads: ThreadSummary[];
+  loadedWorkspaceThreads?: ThreadSummary[];
   search: string;
   loading: boolean;
   error: string;
@@ -40,6 +42,7 @@ interface ThreadBrowserProps {
   onChooseThread: (id: string) => void;
   onLoadMore: () => void;
   onRetry: () => void;
+  onPrefetchCandidates?: (threads: ThreadVisibilitySummary[]) => void;
 }
 
 const timeLabel = (time: number) =>
@@ -60,6 +63,7 @@ export function ThreadBrowser({
   workspace,
   workspaces,
   threads,
+  loadedWorkspaceThreads = [],
   search,
   loading,
   error,
@@ -72,6 +76,7 @@ export function ThreadBrowser({
   onChooseThread,
   onLoadMore,
   onRetry,
+  onPrefetchCandidates,
 }: ThreadBrowserProps) {
   const storageKey = workspacePinsKey(location.origin, targetId);
   const visibilityKey = threadVisibilityKey(location.origin, targetId);
@@ -164,6 +169,26 @@ export function ThreadBrowser({
   );
   const empty = overview ? visibleWorkspaces.length === 0 : displayedThreads.length === 0;
   const searchLabel = overview ? '搜索工作路径' : inFolder ? '搜索此路径下的会话' : '搜索会话';
+  const prefetchCandidates = useMemo(() => {
+    const source =
+      mode === 'workspaces' && workspace === null
+        ? workspaces
+            .filter(
+              (item) =>
+                !search.trim() || item.cwd.toLowerCase().includes(search.trim().toLowerCase()),
+            )
+            .flatMap(
+              (item) =>
+                item.visibilityThreads ??
+                loadedWorkspaceThreads.filter((thread) => thread.cwd === item.cwd),
+            )
+        : threads;
+    // Showing/searching hidden rows never opts those conversations into speculative reads.
+    return recentHistoryCandidates(source, visibility, now);
+  }, [mode, workspace, workspaces, threads, loadedWorkspaceThreads, search, visibility, now]);
+  useEffect(() => {
+    onPrefetchCandidates?.(prefetchCandidates);
+  }, [onPrefetchCandidates, prefetchCandidates]);
 
   return (
     <section className="thread-browser" aria-label="浏览会话">

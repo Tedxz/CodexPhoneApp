@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
-import type { BackendAdapter } from './backend.js';
+import type { BackendAdapter, HistoryReadOptions } from './backend.js';
 import { StdioAcpTransport, type AcpTransport } from './acp.js';
 import { CodexError } from './codex.js';
 import { associateAgyQuota } from './agy-quota.js';
@@ -1033,8 +1033,16 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       ...(session.warning ? { warning: session.warning } : {}),
     };
   }
-  async snapshot(threadId: string, cursor?: string): Promise<ThreadSnapshot> {
+  async snapshot(
+    threadId: string,
+    cursor?: string,
+    options?: HistoryReadOptions,
+  ): Promise<ThreadSnapshot> {
     const session = await this.load(threadId);
+    // Preloading should save the result of a due source check, not a stale tail
+    // that needs another list visit. The checker is throttled and only replays
+    // committed changes; active prompts/approvals retain their existing guard.
+    if (options?.waitForHistoryCheck && !cursor) await session.historyCheck;
     // A completed background check may start replay between the resolved cache
     // read above and this continuation. Never expose the replay's partial map.
     if (this.loads.has(threadId)) await this.loads.get(threadId);

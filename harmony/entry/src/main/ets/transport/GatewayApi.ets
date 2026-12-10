@@ -3,7 +3,7 @@ import { util } from '@kit.ArkTS';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import {
   Bootstrap, ClientType, Device, DevicePage, ErrorReply, ModelPage, PairReply,
-  ThreadPage, ThreadSnapshot, UploadResult, WorkspacePage, TargetPage, RateLimitsSnapshot, PermissionOptions
+  ThreadPage, ThreadSnapshot, HistorySyncCursor, UploadResult, WorkspacePage, TargetPage, RateLimitsSnapshot, PermissionOptions
 } from '../model/Protocol';
 import { diagnosticLog } from './Diagnostics';
 import { diagnosticOperation, utf8Bytes, sanitizeDiagnosticReport } from '../model/Diagnostics';
@@ -18,6 +18,8 @@ interface PairInput extends ClientIdentityInput {
   token: string;
   name: string;
 }
+
+interface HistoryPrefetchInput { history?: HistorySyncCursor }
 
 interface GatewayHeaders {
   Accept: string;
@@ -97,6 +99,13 @@ export class GatewayApi {
   async snapshot(id: string, cursor?: string, preview: boolean = false): Promise<ThreadSnapshot> {
     const path = `/threads/${encodeURIComponent(id)}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : preview ? '?preview=1' : ''}`;
     return this.parse(await this.targetJson(path, preview && !cursor ? 15000 : 60000)) as ThreadSnapshot;
+  }
+
+  async historyPrefetch(id: string, history?: HistorySyncCursor): Promise<ThreadSnapshot> {
+    const input: HistoryPrefetchInput = { history: history };
+    const response = await this.request(`${this.targetPrefix}/threads/${encodeURIComponent(id)}/history`,
+      http.RequestMethod.POST, JSON.stringify(input), 'application/json', false, 15000);
+    return this.parse(this.responseText(response)) as ThreadSnapshot;
   }
 
   async diagnostics(): Promise<string> {

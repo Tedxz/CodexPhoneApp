@@ -1888,3 +1888,110 @@ test('agy heartbeat checks do not race the baseline write after a long owned tur
   assert.equal(checks, 4);
   assert.equal(transport.methods('session/load').length, 1);
 });
+
+test('agy history prefetch waits for due source validation without taking write access or replaying unchanged history', async (t) => {
+  let now = 1_000;
+  let revision = 'a'.repeat(64);
+  let release: (() => void) | undefined;
+  let blocked = false;
+  let checks = 0;
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () => {
+      checks++;
+      if (blocked)
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      return revision;
+    },
+  });
+  const first = await adapter.snapshot('saved', undefined, { waitForHistoryCheck: true });
+  assert.equal(first.readOnly, true);
+  assert.equal(transport.methods('session/load').length, 1);
+  assert.equal(checks, 2);
+  now += 30_001;
+  blocked = true;
+  let completed = false;
+  const unchanged = adapter
+    .snapshot('saved', undefined, { waitForHistoryCheck: true })
+    .then((value) => {
+      completed = true;
+      return value;
+    });
+  await tick();
+  assert.equal(completed, false);
+  assert.equal(checks, 3);
+  blocked = false;
+  release!();
+  assert.deepEqual((await unchanged).items, first.items);
+  assert.equal(transport.methods('session/load').length, 1);
+  await adapter.snapshot('saved', undefined, { waitForHistoryCheck: true });
+  assert.equal(checks, 3, 'warm prefetch shares the source-check throttle');
+  now += 30_001;
+  revision = 'b'.repeat(64);
+  transport.history.push({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'external-prefetch-tool',
+    kind: 'execute',
+    title: 'external command',
+    status: 'completed',
+  });
+  const changed = await adapter.snapshot('saved', undefined, { waitForHistoryCheck: true });
+  assert.ok(changed.items.some((item) => item.id === 'external-prefetch-tool'));
+  assert.equal(changed.readOnly, true);
+  assert.equal(transport.methods('session/load').length, 2);
+  assert.equal(transport.methods('session/prompt').length, 0);
+  assert.equal(transport.methods('session/cancel').length, 0);
+});
+
+test('agy history prefetch never replays or interrupts an active prompt', async (t) => {
+  let now = 1_000;
+  let reads = 0;
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () => {
+      reads++;
+      return 'a'.repeat(64);
+    },
+  });
+  await adapter.subscribe('saved');
+  await adapter.send({ threadId: 'saved', text: 'Run' });
+  const before = reads;
+  now += 30_001;
+  const history = await adapter.snapshot('saved', undefined, { waitForHistoryCheck: true });
+  assert.equal(history.thread.status, 'active');
+  assert.equal(reads, before);
+  assert.equal(transport.methods('session/load').length, 1);
+  assert.equal(transport.methods('session/prompt').length, 1);
+  assert.equal(transport.methods('session/cancel').length, 0);
+});
+
+test('agy history prefetch preserves a pending permission request without replay or response', async (t) => {
+  let now = 1_000;
+  let reads = 0;
+  const { adapter, transport } = fixture(t, {
+    now: () => now,
+    loadHistoryRevision: async () => {
+      reads++;
+      return 'a'.repeat(64);
+    },
+  });
+  await adapter.subscribe('saved');
+  transport.request(999, 'session/request_permission', {
+    sessionId: 'saved',
+    toolCall: { toolCallId: 'approval-tool', title: 'command' },
+    options: [{ optionId: 'yes', kind: 'allow_once' }],
+  });
+  const before = reads;
+  now += 30_001;
+  const history = await adapter.snapshot('saved', undefined, { waitForHistoryCheck: true });
+  assert.equal(history.pendingRequests.length, 1);
+  assert.equal(reads, before);
+  assert.equal(transport.methods('session/load').length, 1);
+  assert.equal(transport.methods('session/cancel').length, 0);
+  assert.equal(
+    transport.sent.some((message) => message.id === 999 && message.result),
+    false,
+  );
+});

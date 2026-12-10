@@ -15,6 +15,7 @@ import type {
   SessionSettings,
   ThreadMetadata,
   ThreadSnapshot,
+  HistorySyncCursor,
   ThreadSummary,
   WorkspaceSummary,
 } from '../shared/protocol';
@@ -532,6 +533,7 @@ interface NativeApi {
   threads(search?: string, cwd?: string, cursor?: string, indexed?: boolean): Promise<object>;
   workspaces(indexed?: boolean): Promise<object>;
   snapshot(id: string, cursor?: string, preview?: boolean): Promise<ThreadSnapshot>;
+  historyPrefetch(id: string, history?: HistorySyncCursor): Promise<ThreadSnapshot>;
   upload(bytes: ArrayBuffer, mime: string): Promise<object>;
   image(path: string): Promise<ArrayBuffer>;
 }
@@ -1459,6 +1461,7 @@ interface StoreApi {
   permissionOptions(threadId: string): Promise<PermissionOptions>;
   devices(): Promise<{ data: Device[] }>;
   snapshot(id: string, cursor?: string): Promise<ThreadSnapshot>;
+  historyPrefetch(id: string, history?: HistorySyncCursor): Promise<ThreadSnapshot>;
   revoke(id: string): Promise<void>;
 }
 interface StoreContext {
@@ -1672,6 +1675,7 @@ interface NativeAppStore {
     loadedPages: number;
     catalogKey: string;
   };
+  workspacePages: (ReturnType<NativeAppStore['workspacePage']> & { cwd: string })[];
   toggleWorkspacePin(cwd: string): void;
   pinWriteTask: Promise<void>;
   browserPreferences?: StorePreferences;
@@ -1728,6 +1732,12 @@ interface NativeAppStore {
     put(scope: string, snapshot: ThreadSnapshot): void;
     get(scope: string, threadId: string): ThreadSnapshot | undefined;
   };
+  scheduleHistoryPrefetch(delayMs?: number): void;
+  stopHistoryPrefetch(): void;
+  historyPrefetchTask?: Promise<void>;
+  historyPrefetchLedger: { clear(): void };
+  localCache?: { schedule(): void; flush(): Promise<void> };
+  rememberSnapshot(): void;
   readOnly: boolean;
   writerReadOnly: boolean;
   historyOnly: boolean;
@@ -1825,6 +1835,7 @@ function mockedStore() {
     imageSelections: 0,
     notifications: [] as Record<string, unknown>[],
     canceledNotifications: [] as number[],
+    historyPrefetches: [] as { id: string; history?: HistorySyncCursor }[],
   };
   const prefs: StorePreferences = {
     get: async (key, fallback) => preferences.get(key) ?? fallback,
@@ -1883,6 +1894,15 @@ function mockedStore() {
     snapshot: async (id: string, _cursor?: string): Promise<ThreadSnapshot> => {
       const value = snapshot('confirmed', 4);
       value.thread.id = id;
+      return value;
+    },
+    historyPrefetch: async (id: string, _history?: HistorySyncCursor): Promise<ThreadSnapshot> => {
+      const value = snapshot('prefetched', 4);
+      value.thread.id = id;
+      value.history = historyCursor(value.items);
+      value.readOnly = true;
+      value.cache = { savedAt: Date.now() };
+      value.pendingRequests = [];
       return value;
     },
     revoke: async (_id: string): Promise<void> => {},
@@ -1957,6 +1977,10 @@ function mockedStore() {
     }
     snapshot(id: string, cursor?: string) {
       return responses.snapshot(id, cursor);
+    }
+    historyPrefetch(id: string, history?: HistorySyncCursor) {
+      calls.historyPrefetches.push({ id, history });
+      return responses.historyPrefetch(id, history);
     }
     revoke(id: string) {
       return responses.revoke(id);
@@ -11077,5 +11101,509 @@ test('Harmony an absent live client or API ends conversation synchronization wit
     } finally {
       store.dispose();
     }
+  }
+});
+
+function prefetched(id: string, text: string): ThreadSnapshot {
+  const value = snapshot(text, 4);
+  value.thread = { ...value.thread, id, updatedAt: Date.now() };
+  value.items = value.items.map((item) => ({ ...item, id: `${id}-${item.id}` }));
+  value.history = historyCursor(value.items);
+  value.readOnly = true;
+  value.cache = { savedAt: Date.now() };
+  return value;
+}
+const prefetchScope = (server = 'server', target = 'local') =>
+  JSON.stringify([server, target, 'https://example.com', sha256(`codex_phone=${token}`)]);
+
+test('Harmony history prefetch uses the scoped readonly endpoint with an incremental hint and bounded timeout', async () => {
+  const mocked = mockedGateway();
+  const api = new mocked.GatewayApi('https://example.com', `codex_phone=${token}`, 'remote', false);
+  const value = prefetched('thread', 'saved');
+  mocked.setResponse({ result: JSON.stringify(value) });
+  await api.historyPrefetch('thread', value.history);
+  const request = mocked.requests[0];
+  assert.equal(request.url, 'https://example.com/api/v1/targets/remote/threads/thread/history');
+  assert.equal(request.options.method, 'POST');
+  assert.equal(request.options.readTimeout, 15000);
+  assert.deepEqual(JSON.parse(String(request.options.extraData)), { history: value.history });
+});
+
+test('Harmony list prefetch is delayed, serial, limited to three visible conversations and stores only display history', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  store.mode = 'all';
+  store.showHidden = true;
+  const now = Date.now();
+  const threads = ['hidden', 'first', 'second', 'third', 'fourth'].map((id, i) => ({
+    ...prefetched(id, id).thread,
+    updatedAt: now - i * 1000,
+  }));
+  store.threadVisibility = [{ id: 'hidden', mode: 'hidden' }];
+  responses.threads = async () => ({ data: threads, nextCursor: null });
+  const pending = deferred<ThreadSnapshot>();
+  responses.historyPrefetch = async (id) => (id === 'first' ? pending.promise : prefetched(id, id));
+  let saved = 0;
+  store.localCache = { schedule: () => saved++, flush: async () => {} };
+  let subscriptions = 0;
+  responses.command = async () => {
+    subscriptions++;
+    return JSON.stringify(snapshot('', 1));
+  };
+  try {
+    await store.loadList();
+    saved = 0;
+    assert.equal(calls.historyPrefetches.length, 0);
+    context.mock.timers.tick(499);
+    await tick();
+    assert.equal(calls.historyPrefetches.length, 0);
+    context.mock.timers.tick(1);
+    await tick();
+    assert.deepEqual(
+      calls.historyPrefetches.map((call) => call.id),
+      ['first'],
+    );
+    const first = prefetched('first', 'prefetched before opening');
+    first.pendingRequests = [
+      { id: 'approval', threadId: 'first', kind: 'command', title: 'run?', detail: '' },
+    ];
+    first.metadata = { permissions: { updatedAt: 1, approvalPolicy: 'never' } };
+    pending.resolve(first);
+    await store.historyPrefetchTask;
+    assert.deepEqual(
+      calls.historyPrefetches.map((call) => call.id),
+      ['first', 'second', 'third'],
+    );
+    assert.equal(subscriptions, 0, 'list prefetch must never subscribe or request control');
+    assert.equal(store.snapshot, undefined, 'prefetch does not select a conversation');
+    assert.equal(store.selected, '');
+    assert.equal(saved, 3);
+    assert.deepEqual(calls.notifications, []);
+    const cached = store.snapshotCache.get(prefetchScope(), 'first')!;
+    assert.equal(cached.items[0].text, 'prefetched before opening');
+    assert.equal(cached.readOnly, true);
+    assert.deepEqual(cached.pendingRequests, []);
+    assert.equal(cached.metadata, undefined);
+    assert.equal(cached.eventCursor, undefined);
+    assert.equal(cached.nextCursor, null);
+    const incoming = deferred<string>();
+    let subscribedHistory: HistorySyncCursor | undefined;
+    responses.command = async (_method, params) => {
+      subscribedHistory = (JSON.parse(params) as { history?: HistorySyncCursor }).history;
+      return incoming.promise;
+    };
+    const opening = store.chooseThread('first');
+    await tick();
+    assert.equal(
+      (store.snapshot as ThreadSnapshot | undefined)?.items[0].text,
+      'prefetched before opening',
+    );
+    assert.equal(store.previewOnly, true);
+    assert.equal(store.ready, false);
+    assert.deepEqual(subscribedHistory, cached.history);
+    const authoritative = { ...first, cache: undefined, pendingRequests: [], readOnly: false };
+    incoming.resolve(JSON.stringify(authoritative));
+    await opening;
+    assert.equal(store.ready, true);
+  } finally {
+    pending.resolve(prefetched('first', 'done'));
+    store.dispose();
+  }
+});
+
+test('Harmony workspace-root prefetch uses hidden-filtered membership and loaded legacy workspace pages without fetching directories', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  const now = Date.now();
+  responses.workspaces = async () => ({
+    data: [
+      {
+        cwd: '/new',
+        threadCount: 2,
+        activeCount: 0,
+        updatedAt: now,
+        visibilityThreads: [
+          { ...prefetched('hidden', '').thread, updatedAt: now },
+          { ...prefetched('member', '').thread, updatedAt: now - 1000 },
+        ],
+      },
+      { cwd: '/legacy', threadCount: 1, activeCount: 0, updatedAt: now - 2000 },
+    ],
+  });
+  store.threadVisibility = [{ id: 'hidden', mode: 'hidden' }];
+  store.workspacePages = [
+    {
+      ...store.workspacePage('/legacy'),
+      cwd: '/legacy',
+      threads: [{ ...prefetched('legacy', '').thread, updatedAt: now - 2000 }],
+    },
+  ];
+  try {
+    await store.loadList();
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.deepEqual(
+      calls.historyPrefetches.map((call) => call.id),
+      ['member', 'legacy'],
+    );
+    assert.equal(calls.threadReads.length, 0);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony prioritizes opening a conversation and rejects late prefetch after navigation, background or hiding', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const action of ['open', 'background', 'hide', 'target'] as const) {
+    const { store, responses, calls, activate } = mockedStore();
+    activate();
+    store.activeServerId = 'server';
+    store.activeTargetId = 'local';
+    store.mode = 'all';
+    store.threads = [prefetched('first', '').thread, prefetched('second', '').thread];
+    const pending = deferred<ThreadSnapshot>();
+    responses.historyPrefetch = () => pending.promise;
+    try {
+      store.scheduleHistoryPrefetch();
+      context.mock.timers.tick(500);
+      await tick();
+      const task = store.historyPrefetchTask;
+      assert.equal(calls.historyPrefetches.length, 1);
+      if (action === 'open') {
+        await store.chooseThread('other');
+        assert.equal(store.snapshot?.thread.id, 'other', 'selected reads never await prefetch');
+      } else if (action === 'background') store.background();
+      else if (action === 'hide') store.hideThread('first');
+      else store.activeTargetId = 'different';
+      pending.resolve(prefetched('first', 'late'));
+      await task;
+      assert.equal(store.snapshotCache.get(prefetchScope(), 'first'), undefined, action);
+      assert.equal(calls.historyPrefetches.length, 1, `${action} cancels remaining candidates`);
+    } finally {
+      pending.resolve(prefetched('first', 'done'));
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony prefetched content survives saving a retained old chat and newer cache writes win an in-flight read', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  store.mode = 'all';
+  store.threads = [prefetched('first', '').thread];
+  store.snapshot = { ...prefetched('first', 'old retained'), cache: undefined, readOnly: false };
+  store.selected = 'first';
+  store.rememberSnapshot();
+  responses.historyPrefetch = async () => prefetched('first', 'new prefetch');
+  try {
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.equal(store.snapshot?.items[0].text, 'old retained');
+    await store.chooseThread('other');
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'new prefetch');
+    const pending = deferred<string>();
+    responses.command = async () => pending.promise;
+    const opening = store.chooseThread('first');
+    await tick();
+    assert.equal(store.snapshot?.items[0].text, 'new prefetch');
+    pending.resolve(
+      JSON.stringify({
+        ...prefetched('first', 'authoritative'),
+        cache: undefined,
+        readOnly: false,
+      }),
+    );
+    await opening;
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'authoritative');
+    store.screen = 'threads';
+    store.historyPrefetchLedger.clear();
+    const read = deferred<ThreadSnapshot>();
+    responses.historyPrefetch = () => read.promise;
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await tick();
+    store.snapshotCache.put(prefetchScope(), prefetched('first', 'newer live cache'));
+    read.resolve(prefetched('first', 'older in-flight'));
+    await store.historyPrefetchTask;
+    assert.equal(
+      store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text,
+      'newer live cache',
+    );
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony prefetch reconstructs incremental history and retries an invalid delta once without a hint', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  store.mode = 'all';
+  const base = prefetched('first', 'old');
+  const fresh = prefetched('first', 'new');
+  store.threads = [fresh.thread];
+  store.snapshotCache.put(prefetchScope(), base);
+  let reads = 0;
+  responses.historyPrefetch = async (_id, hint) => {
+    reads++;
+    if (reads === 1) {
+      assert.deepEqual(hint, base.history);
+      return {
+        ...fresh,
+        delta: { baseRevision: 'wrong', order: fresh.items.map((item) => item.id) },
+      };
+    }
+    assert.equal(hint, undefined);
+    return fresh;
+  };
+  try {
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.equal(reads, 2);
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'new');
+    store.historyPrefetchLedger.clear();
+    responses.historyPrefetch = async (_id, hint) => ({
+      ...fresh,
+      items: [],
+      delta: { baseRevision: hint!.revision, order: fresh.items.map((item) => item.id) },
+    });
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.equal(calls.historyPrefetches.length, 3);
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'new');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony in-flight prefetch cannot fence out newer live text before its delayed cache save', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const flushFirst of [false, true]) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    store.activeServerId = 'server';
+    store.activeTargetId = 'local';
+    store.mode = 'all';
+    const base = { ...prefetched('first', 'old'), cache: undefined, readOnly: false };
+    store.snapshot = base;
+    store.selected = 'first';
+    store.threads = [base.thread];
+    store.rememberSnapshot();
+    const pending = deferred<ThreadSnapshot>();
+    responses.historyPrefetch = () => pending.promise;
+    try {
+      store.scheduleHistoryPrefetch();
+      context.mock.timers.tick(500);
+      await tick();
+      store.receive({
+        type: 'event',
+        epoch: 'epoch',
+        seq: 5,
+        event: {
+          type: 'item.delta',
+          threadId: 'first',
+          itemId: base.items[0].id,
+          turnId: 'turn',
+          delta: ' live update',
+        },
+      });
+      if (flushFirst) context.mock.timers.tick(32);
+      assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'old');
+      pending.resolve(prefetched('first', 'stale prefetch'));
+      await store.historyPrefetchTask;
+      assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'old');
+      if (!flushFirst) context.mock.timers.tick(32);
+      context.mock.timers.tick(5000);
+      assert.equal(
+        store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text,
+        'old live update',
+        'the successful live update must still be allowed to persist',
+      );
+    } finally {
+      pending.resolve(prefetched('first', 'done'));
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony prefetch accepts backend resync and catalog preview events without discarding newly read history', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  store.mode = 'all';
+  const base = { ...prefetched('first', 'old'), cache: undefined, readOnly: false };
+  store.snapshot = base;
+  store.selected = 'first';
+  store.threads = [base.thread];
+  store.rememberSnapshot();
+  const pending = deferred<ThreadSnapshot>();
+  responses.historyPrefetch = () => pending.promise;
+  try {
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await tick();
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 5,
+      event: { type: 'resync', threadId: 'first' },
+    });
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 6,
+      event: { type: 'thread.changed', thread: { ...base.thread, preview: 'latest user input' } },
+    });
+    pending.resolve(prefetched('first', 'fresh backend history'));
+    await store.historyPrefetchTask;
+    assert.equal(
+      store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text,
+      'fresh backend history',
+    );
+    context.mock.timers.tick(5000);
+    assert.equal(
+      store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text,
+      'fresh backend history',
+    );
+  } finally {
+    pending.resolve(prefetched('first', 'done'));
+    store.dispose();
+  }
+});
+
+test('Harmony list prefetch waits for a selected conversation read already in flight when returning to the list', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  store.mode = 'all';
+  const pending = deferred<string>();
+  responses.command = () => pending.promise;
+  const opening = store.chooseThread('first');
+  try {
+    store.screen = 'threads';
+    store.threads = [prefetched('first', '').thread];
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await tick();
+    assert.equal(calls.historyPrefetches.length, 0);
+    pending.resolve(
+      JSON.stringify({
+        ...prefetched('first', 'selected read'),
+        cache: undefined,
+        readOnly: false,
+      }),
+    );
+    await opening;
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.equal(calls.historyPrefetches.length, 1);
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'first')?.items[0].text, 'prefetched');
+  } finally {
+    pending.resolve(JSON.stringify(snapshot('done', 4)));
+    await opening;
+    store.dispose();
+  }
+});
+
+test('Harmony optional prefetch failures stay quiet and unsupported gateways stop retrying', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const status of [404, 503]) {
+    const { store, responses, calls, activate, gatewayError } = mockedStore();
+    activate();
+    store.activeServerId = 'server';
+    store.activeTargetId = 'local';
+    store.mode = 'all';
+    store.threads = [prefetched('first', '').thread];
+    store.error = 'existing error';
+    store.notice = 'send result pending';
+    store.outcomeUnknown = true;
+    responses.historyPrefetch = async () => {
+      throw gatewayError(status);
+    };
+    let reads = 0;
+    responses.snapshot = async () => {
+      reads++;
+      return snapshot('unexpected', 1);
+    };
+    responses.command = async () => {
+      reads++;
+      return JSON.stringify(snapshot('unexpected', 1));
+    };
+    try {
+      store.scheduleHistoryPrefetch();
+      context.mock.timers.tick(500);
+      await store.historyPrefetchTask;
+      store.scheduleHistoryPrefetch();
+      context.mock.timers.tick(500);
+      await store.historyPrefetchTask;
+      assert.equal(
+        calls.historyPrefetches.length,
+        1,
+        'unsupported endpoints and same-revision failures do not loop',
+      );
+      if (status === 404) {
+        store.historyPrefetchLedger.clear();
+        store.scheduleHistoryPrefetch();
+        context.mock.timers.tick(500);
+        await store.historyPrefetchTask;
+        assert.equal(calls.historyPrefetches.length, 1);
+      }
+      assert.equal(reads, 0);
+      assert.equal(store.error, 'existing error');
+      assert.equal(store.notice, 'send result pending');
+      assert.equal(store.outcomeUnknown, true);
+      assert.deepEqual(calls.notifications, []);
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony oversized prefetched histories stop periodic full downloads until their activity changes', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const { store, responses, calls, activate } = mockedStore();
+  activate();
+  store.activeServerId = 'server';
+  store.activeTargetId = 'local';
+  store.mode = 'all';
+  const huge = prefetched('huge', 'x'.repeat(2 * 1024 * 1024));
+  store.threads = [huge.thread];
+  responses.historyPrefetch = async () => huge;
+  try {
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.equal(calls.historyPrefetches.length, 1);
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'huge'), undefined);
+    context.mock.timers.tick(30000);
+    await store.historyPrefetchTask;
+    assert.equal(calls.historyPrefetches.length, 1);
+    store.threads = [{ ...huge.thread, updatedAt: huge.thread.updatedAt + 1 }];
+    responses.historyPrefetch = async () => prefetched('huge', 'small enough');
+    store.scheduleHistoryPrefetch();
+    context.mock.timers.tick(500);
+    await store.historyPrefetchTask;
+    assert.equal(calls.historyPrefetches.length, 2);
+    assert.equal(store.snapshotCache.get(prefetchScope(), 'huge')?.items[0].text, 'small enough');
+  } finally {
+    store.dispose();
   }
 });

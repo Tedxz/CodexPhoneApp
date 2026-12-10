@@ -84,6 +84,7 @@ ACP `usage_update` 的 `used` 和 `size` 用于会话上下文读数，`session/
 | `GET /api/v1/threads?cursor=...&search=...&cwd=...` | `{ data: ThreadSummary[], nextCursor }`                                                    |
 | `GET /api/v1/workspaces`                            | `{ data: WorkspaceSummary[] }`，全部会话分页按工作路径聚合                                 |
 | `GET /api/v1/threads/:id?cursor=...`                | `ThreadSnapshot`：会话、消息、历史游标、待处理请求、设置、`eventCursor: { epoch, seq }`    |
+| `POST /api/v1/threads/:id/history`                  | `{ history?: HistorySyncCursor }` → 最近最多 80 项的只读增量历史缓存                       |
 | `GET /api/v1/models`                                | `{ data: ModelOption[] }`                                                                  |
 | `GET /api/v1/rate-limits`                           | 本机目标的 `RateLimitsSnapshot`                                                            |
 | `GET /api/v1/diagnostics`                           | 本机目标的 `DiagnosticReport`，需要设备登录                                                |
@@ -97,6 +98,10 @@ ACP `usage_update` 的 `used` 和 `size` 用于会话上下文读数，`session/
 会话列表中的 `cwd` 为可选的完整工作路径精确筛选，可与标题搜索 `search` 和分页游标一起使用。省略表示全部路径，`cwd=` 表示没有记录路径的会话；切换筛选条件时从首页重新查询，不复用旧游标。`workspaces` 返回 `{ cwd, threadCount, activeCount, updatedAt }`，时间为毫秒时间戳，按最近更新时间倒序排列；汇总所有未归档、符合当前会话来源筛选的历史分页，同一会话去重计数。该接口需要配对，并且不限制在配置的新建项目列表中。
 
 `GET /api/v1/targets/:targetId/workspaces?indexed=1` 和 `GET /api/v1/targets/:targetId/threads?indexed=1` 提供目录预览，也适用于本机兼容路径。已知查询优先返回持久目录，后端重连期间也可读取；仍需当前授权，目标和筛选条件隔离。没有副本时，Codex 使用原生索引查询，AGY 使用同一目录缓存。普通目录请求短期复用结果，过期重新校验；`force=1` 可显式绕过网关及 AGY 目录缓存。预览可能不完整或过时，不能据此确认会话删除。客户端先显示本地或索引预览，随后用完整目录校正，迟到预览不得覆盖新结果。该参数不改变新建会话时的工作区核验。
+
+`POST /api/v1/targets/:targetId/threads/:id/history` 用于列表页后台预加载，本机兼容路径同上表。请求体最多 128 KiB，仅接受可选的 `history` 消息指纹，不接受查询参数、`forceRefresh` 或 `retryWrite`。接口只读取历史，不订阅或请求写权限；返回 `readOnly: true`、`cache.savedAt`、最近最多 80 项及 `history`，可附带用于补齐前文的 `contextUser`。不返回待批准请求、权限元数据、实时事件游标或分页权限，`pendingRequests` 为空且 `nextCursor` 为 `null`。有效基线可得到与订阅相同格式的 `delta`；无效提示降级为完整末页，客户端重建校验失败最多再无提示读取一次。AGY 预取等待当次已节流的来源校验，内容变化才重读，正在执行或等待审批的会话仍遵循原有保护。
+
+客户端仅在前台列表空闲时依次预取最近 3 个未隐藏会话。后台结果只写显示缓存，必须隔离目标、授权和导航代次，并避免覆盖读取期间的新实时内容；预取成功后，保留的旧聊天视图也不能反向覆盖新缓存。预加载失败不替换页面错误，不重放用户操作，失败后至少退避 30 秒；端点不支持时停用该连接的预加载。
 
 `ConversationItem.createdAt` 为可选的 Unix 毫秒时间戳。Codex 历史消息从 item 分页条目的 `startedAtMs` 读取，实时消息从 `item/started` 读取；后续增量、完成事件和缺少时间的刷新不会清除已知时间。仅有完成时间、旧版轮次历史未记录逐条时间或时间值无效时，字段省略；客户端不应使用自己的接收时间或会话、轮次时间代替消息时间。时间按客户端本地时区展示。
 

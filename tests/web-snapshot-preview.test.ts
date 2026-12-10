@@ -99,3 +99,33 @@ test('preview generations do not leak into confirmed snapshots and newer live de
   assert.equal(confirmed.items[0].text, 'latest delta');
   assert.equal(snapshotPreview(confirmed).items[0].text, 'latest delta');
 });
+
+test('a prefetched replica survives saving an older retained chat view until a new authoritative sync', () => {
+  const cache = new SnapshotPreviewCache();
+  const oldView = snapshot('one', 1, 'old visible messages');
+  cache.put(oldView);
+  cache.putPrefetched(snapshot('one', 2, 'background update'), 'one');
+  cache.put(oldView);
+  cache.put(snapshot('two', 1, 'other conversation'));
+  assert.equal(cache.get('one')?.items[0].text, 'background update');
+  assert.equal(cache.isPrefetched('one'), true);
+  cache.acceptAuthoritative('one');
+  cache.put(snapshot('one', 3, 'confirmed current messages'));
+  assert.equal(cache.get('one')?.items[0].text, 'confirmed current messages');
+  assert.equal(cache.isPrefetched('one'), false);
+});
+
+test('prefetch protection outlives the in-memory LRU and oversized reads preserve an existing replica', () => {
+  const cache = new SnapshotPreviewCache(1, 5000);
+  cache.putPrefetched(snapshot('one', 2, 'new durable messages'), 'one');
+  cache.put(snapshot('two'));
+  assert.equal(cache.get('one'), null, 'the in-memory tier evicted the entry');
+  assert.equal(cache.isPrefetched('one'), true, 'the durable tier still needs protection');
+  assert.equal(cache.put(snapshot('one', 1, 'old retained view')), false);
+  cache.putPrefetched(snapshot('one', 3, 'fresh preview'), 'one');
+  assert.equal(cache.putPrefetched(snapshot('one', 4, 'x'.repeat(6000)), 'one'), false);
+  assert.equal(cache.get('one')?.items[0].text, 'fresh preview');
+  assert.equal(cache.isPrefetched('one'), true);
+  cache.clear();
+  assert.equal(cache.isPrefetched('one'), false);
+});
