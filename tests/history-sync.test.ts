@@ -67,6 +67,56 @@ test('history item hashes ignore object key order but include mutable content an
   ])
     assert.notEqual(historyItemHash(a), historyItemHash(changed));
 });
+test('reused item hashes still detect in-place and nested edits in parsed history replicas', () => {
+  const original: ConversationItem = {
+    ...item('memo-mutable'),
+    questions: [{ id: 'q', question: 'Which?', options: [{ label: 'A', description: 'first' }] }],
+    images: ['/api/v1/uploads/first.png'],
+  };
+  const base = snapshot([original]);
+  const replica = JSON.parse(JSON.stringify(base)) as ThreadSnapshot;
+  assert.ok(validHistoryBase(replica));
+  const originalHash = historyItemHash(original);
+  const edits: ((value: ConversationItem) => void)[] = [
+    (value) => {
+      value.text += ' edited';
+    },
+    (value) => {
+      value.questions![0].options![0].description = 'edited';
+    },
+    (value) => {
+      value.images![0] = '/api/v1/uploads/edited.png';
+    },
+    (value) => {
+      value.answeredQuestionIds = ['q'];
+    },
+    (value) => {
+      value.status = 'completed';
+    },
+  ];
+  for (const edit of edits) {
+    const changed = JSON.parse(JSON.stringify(base)) as ThreadSnapshot;
+    assert.equal(historyItemHash(changed.items[0]), originalHash);
+    edit(changed.items[0]);
+    assert.notEqual(historyItemHash(changed.items[0]), originalHash);
+    assert.equal(validHistoryBase(changed), false);
+    assert.ok(validHistoryBase(replica));
+  }
+});
+test('item hash reuse remains correct after capacity churn and for oversized messages', () => {
+  const original = item('memo-evicted', 'original');
+  const expected = historyItemHash(original);
+  for (let index = 0; index < 300; index++) {
+    historyItemHash(item(`memo-pressure-${index}`, 'x'.repeat(16 * 1024)));
+  }
+  assert.equal(historyItemHash({ ...original }), expected);
+  const huge = item(original.id, 'x'.repeat(1024 * 1024 + 1));
+  assert.equal(
+    historyItemHash(huge),
+    createHash('sha256').update(JSON.stringify(huge)).digest('hex'),
+  );
+  assert.equal(historyItemHash({ ...original }), expected);
+});
 test('delta reconstructs edits, appends, deletes and reordering using a verified base', () => {
   const base = snapshot([item('1'), item('2'), item('3')]);
   const target = snapshot([item('3'), item('2', 'edited'), item('4')]);

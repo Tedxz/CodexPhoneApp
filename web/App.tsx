@@ -791,8 +791,13 @@ function TargetWorkspace({
       const revision = authRevision.current;
       const selection = selectionRevision.current;
       const connection = client.current;
-      if (!id || !connection || (!retryWrite && restoringThread.current?.threadId === id))
+      if (!id || (!retryWrite && restoringThread.current?.threadId === id))
         return Promise.resolve(undefined);
+      if (!connection) {
+        setSyncing(false);
+        setSyncFailed(true);
+        return Promise.reject(new Error('实时连接尚未建立，请稍后重新同步。'));
+      }
       if (retryWrite || forceRefresh) snapshotReadGeneration.current++;
       const generation = snapshotReadGeneration.current;
       return snapshotReads.current.run(
@@ -1218,6 +1223,8 @@ function TargetWorkspace({
             snapshotReadGeneration.current++;
             snapshotReads.current.clear();
             setSyncFailed(!!selected.current);
+            setSyncing(false);
+            setLoading(false);
           }
         },
         unauthorized: () => {
@@ -1463,14 +1470,25 @@ function TargetWorkspace({
     try {
       const store = durableCache.current;
       if (!cached && store) {
-        await store.ready;
-        if (selection !== selectionRevision.current || revision !== authRevision.current) return;
-        const restored = store.snapshot(id);
-        if (restored && previewOnlyRef.current) {
-          if (!canonicalHistory.current.has(id)) canonicalHistory.current.set(id, restored);
-          commitSnapshot(restored, true);
-          setLoading(false);
-        }
+        // Disk restoration is best effort and must never delay the live subscription.
+        void store.ready
+          .then(() => {
+            if (
+              selection !== selectionRevision.current ||
+              revision !== authRevision.current ||
+              store !== durableCache.current ||
+              !previewOnlyRef.current ||
+              snapshotRef.current
+            )
+              return;
+            const restored = store.snapshot(id);
+            if (restored) {
+              if (!canonicalHistory.current.has(id)) canonicalHistory.current.set(id, restored);
+              commitSnapshot(restored, true);
+              setLoading(false);
+            }
+          })
+          .catch(() => {});
       }
       await syncSnapshot();
     } catch (e) {
@@ -2475,6 +2493,16 @@ function TargetWorkspace({
                 : '选择会话后开始同步消息。',
           }}
           outcomeUnknown={outcomeUnknown || creationOutcomeUnknown}
+          syncing={syncing}
+          hasSnapshot={!!snapshot}
+          retry={
+            selected.current
+              ? () => {
+                  setError('');
+                  void syncSnapshot().catch(setFailure);
+                }
+              : undefined
+          }
           exportingDiagnostics={exportingDiagnostics}
           confirmOutcome={() => {
             if (selected.current) {
@@ -2499,10 +2527,24 @@ function TargetWorkspace({
             </button>
           </div>
         )}
-        {loading && !snapshot ? (
+        {(loading || syncing) && !snapshot ? (
+          <div className="empty-state" role="status">
+            <div className="spinner" aria-hidden="true" />
+            <p>正在读取消息…</p>
+          </div>
+        ) : !snapshot && selected.current ? (
           <div className="empty-state">
-            <div className="spinner" />
-            <p>正在同步会话…</p>
+            <p>暂时没有取得会话消息</p>
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => {
+                setError('');
+                void syncSnapshot().catch(setFailure);
+              }}
+            >
+              重新同步
+            </button>
           </div>
         ) : !snapshot ? (
           <div className="empty-state">

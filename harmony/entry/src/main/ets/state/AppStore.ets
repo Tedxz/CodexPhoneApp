@@ -1909,7 +1909,8 @@ export class AppStore {
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
     this.selected = id;
     this.notificationBaselines.set(id, []);
-    this.snapshot = this.snapshotCache.get(this.snapshotScope(), id);
+    const cacheScope = this.snapshotScope();
+    this.snapshot = undefined;
     this.previewOnly = true;
     this.draftLoading = true;
     this.permissionOptions = undefined;
@@ -1922,14 +1923,23 @@ export class AppStore {
     this.lastSyncedAt = 0;
     this.syncError = '';
     this.retryingWrite = false;
-    this.loading = !this.snapshot;
+    this.loading = true;
     this.screen = 'chat';
     this.error = '';
     this.notice = this.commandNotices.get(this.draftKey(id)) || '';
     this.outcomeUnknown = !!this.notice;
     this.draft = '';
-    this.settings = this.snapshot?.settings || {};
+    this.settings = {};
     this.attachments = this.attachmentDrafts.get(this.draftKey(id)) || [];
+    // Paint the selected chat and its progress indicator before parsing and
+    // validating a large persisted history on the UI thread.
+    if (this.snapshotCache.hasLargeEntry(cacheScope, id)) {
+      await new Promise<void>((resolve) => { setTimeout(() => resolve(), 0); });
+      if (this.selected !== id || selection !== this.selectionVersion || revision !== this.authVersion) return;
+    }
+    this.snapshot = this.snapshotCache.get(cacheScope, id);
+    this.loading = !this.snapshot;
+    this.settings = this.snapshot?.settings || {};
     if (this.snapshot) {
       this.clearVisibleThreadNotifications();
       this.onTimelineChanged();
@@ -2075,7 +2085,18 @@ export class AppStore {
   }
   private async readSnapshot(cursor?: string, retryWrite: boolean = false, forceRefresh: boolean = false): Promise<void> {
     const id = this.selected;
-    if (!id || !this.client) return;
+    if (!id) return;
+    if (!this.client || !this.api) {
+      const message = this.api ? '实时连接尚未就绪，请恢复连接后重试同步。' : '请先连接服务器，再同步会话。';
+      if (!cursor) {
+        this.discardNotificationBaseline(id);
+        this.syncing = false;
+        this.loading = false;
+        this.syncFailed = true;
+        this.syncError = message;
+      }
+      throw new LiveReadError(message);
+    }
     if (!cursor && this.retryingWrite && !retryWrite) return;
     const revision = this.authVersion;
     const selection = this.selectionVersion;

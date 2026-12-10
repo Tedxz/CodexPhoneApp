@@ -245,3 +245,49 @@ test('preview failures are observable but do not mask successful subscription or
     }
   }
 });
+
+test('a stalled HTTP fallback times out without issuing another read or accepting its late result', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const history = deferred<string>();
+  let reads = 0;
+  const task = readLatestSnapshot(
+    async () => {
+      throw new LiveReadError('disconnected');
+    },
+    () => {
+      reads++;
+      return history.promise;
+    },
+    () => true,
+  );
+  const rejected = assert.rejects(task, /读取历史消息超时/);
+  await setImmediate();
+  t.mock.timers.tick(15_000);
+  await rejected;
+  history.resolve('late history');
+  await setImmediate();
+  assert.equal(reads, 1);
+});
+
+test('a preview timeout cannot hide a later successful live subscription', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const live = deferred<string>();
+  const history = deferred<string>();
+  const failures: unknown[] = [];
+  const task = readLatestSnapshot(
+    () => live.promise,
+    () => history.promise,
+    () => true,
+    false,
+    { show: () => assert.fail('stalled preview must not show'), failed: (e) => failures.push(e) },
+  );
+  t.mock.timers.tick(400);
+  await setImmediate();
+  t.mock.timers.tick(15_000);
+  await setImmediate();
+  assert.equal(failures.length, 1);
+  live.resolve('confirmed');
+  assert.deepEqual(await task, { snapshot: 'confirmed', historyOnly: false });
+  history.resolve('late preview');
+  await setImmediate();
+});

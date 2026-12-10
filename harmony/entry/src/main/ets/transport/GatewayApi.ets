@@ -96,7 +96,7 @@ export class GatewayApi {
 
   async snapshot(id: string, cursor?: string, preview: boolean = false): Promise<ThreadSnapshot> {
     const path = `/threads/${encodeURIComponent(id)}${cursor ? `?cursor=${encodeURIComponent(cursor)}` : preview ? '?preview=1' : ''}`;
-    return this.parse(await this.targetJson(path)) as ThreadSnapshot;
+    return this.parse(await this.targetJson(path, preview && !cursor ? 15000 : 60000)) as ThreadSnapshot;
   }
 
   async diagnostics(): Promise<string> {

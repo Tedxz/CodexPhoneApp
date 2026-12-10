@@ -2717,6 +2717,11 @@ input.search::placeholder {
 .sync-status-toggle .connection-dot {
   flex-shrink: 0;
 }
+.sync-elapsed {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: #5b6c60;
+}
 .disclosure-chevron {
   margin-left: auto;
   flex-shrink: 0;

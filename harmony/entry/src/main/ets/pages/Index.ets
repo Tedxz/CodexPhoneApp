@@ -1587,8 +1587,11 @@ struct Index {
     this.pageHeader(this.store.snapshot?.thread.title || '正在打开会话…', this.store.snapshot?.thread.cwd || '')
     SyncStatusBar({ scope: this.store.chatScope, phase: this.store.syncView.phase,
       label: this.store.syncView.label, detail: this.store.syncView.detail,
+      syncing: this.store.syncing, hasSnapshot: this.store.snapshot !== undefined,
+      retryable: this.store.syncFailed || this.store.historyOnly,
       confirming: this.store.outcomeUnknown || this.store.creationOutcomeUnknown, diagnosticBusy: this.diagnosticBusy,
-      onDiagnostics: () => { void this.copyDiagnostics(); }, onConfirm: () => this.store.confirmOutcome() })
+      onDiagnostics: () => { void this.copyDiagnostics(); }, onConfirm: () => this.store.confirmOutcome(),
+      onRetry: () => { void this.store.refresh(); } })
     if (this.store.writerReadOnly && !this.store.historyOnly && !this.store.previewOnly) {
       Column({ space: 4 }) {
         Row({ space: 8 }) {
@@ -1604,10 +1607,16 @@ struct Index {
       }.width('100%').padding({ left: 20, right: 20, top: 4, bottom: 10 }).backgroundColor(PALE_GREEN)
     }
     Stack({ alignContent: Alignment.BottomEnd }) {
-      if (this.store.loading && !this.store.snapshot) {
+      if (this.store.syncing && !this.store.snapshot) {
         Column({ space: 12 }) {
           LoadingProgress().width(36).height(36).color(GREEN)
           Text('正在同步会话…').fontSize(14).fontColor(MUTED)
+        }.height('100%').width('100%').justifyContent(FlexAlign.Center)
+      } else if (!this.store.snapshot) {
+        Column({ space: 12 }) {
+          Text(this.store.syncFailed ? '暂未取得会话消息' : '等待连接恢复')
+            .fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK)
+          Text('恢复同步后将显示此会话的消息。').fontSize(13).fontColor(MUTED)
         }.height('100%').width('100%').justifyContent(FlexAlign.Center)
       } else {
         List({ space: 14, scroller: this.timeline }) {

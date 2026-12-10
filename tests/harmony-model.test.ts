@@ -531,6 +531,7 @@ interface NativeApi {
   permissionOptions(threadId: string): Promise<PermissionOptions>;
   threads(search?: string, cwd?: string, cursor?: string, indexed?: boolean): Promise<object>;
   workspaces(indexed?: boolean): Promise<object>;
+  snapshot(id: string, cursor?: string, preview?: boolean): Promise<ThreadSnapshot>;
   upload(bytes: ArrayBuffer, mime: string): Promise<object>;
   image(path: string): Promise<ArrayBuffer>;
 }
@@ -10940,6 +10941,140 @@ test('Harmony late async receipt uses already received delivery even when its fo
       assert.equal(store.syncFailed, true);
     } finally {
       reply.resolve('{}');
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony paints the selected chat before reading a large cached history and ignores a navigation during that yield', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const navigate of [false, true]) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    store.activeTargetId = 'local';
+    const large = snapshot('saved output '.repeat(10000), 2);
+    store.snapshotCache.put(
+      JSON.stringify(['', 'local', 'https://example.com', sha256(`codex_phone=${token}`)]),
+      large,
+    );
+    store.selected = 'previous';
+    store.screen = 'chat';
+    store.snapshot = {
+      ...snapshot('previous thread text', 1),
+      thread: { ...large.thread, id: 'previous' },
+    };
+    const pending = deferred<string>();
+    const requested: string[] = [];
+    responses.command = async (_method, params) => {
+      const id = (JSON.parse(params) as { threadId: string }).threadId;
+      requested.push(id);
+      return id === 'thread'
+        ? pending.promise
+        : JSON.stringify({ ...snapshot('other reply', 5), thread: { ...large.thread, id } });
+    };
+    const opening = store.chooseThread('thread');
+    try {
+      assert.equal(store.screen, 'chat');
+      assert.equal(store.selected, 'thread');
+      assert.equal(
+        store.snapshot,
+        undefined,
+        'a previous thread cannot flash under the selected thread',
+      );
+      assert.equal(store.syncing, true);
+      assert.equal(store.loading, true);
+      assert.deepEqual(requested, [], 'the UI receives a turn before parsing the large cache');
+      if (navigate) await store.chooseThread('other');
+      context.mock.timers.tick(0);
+      await tick();
+      if (navigate) {
+        await opening;
+        assert.equal(store.selected, 'other');
+        assert.equal((store.snapshot as ThreadSnapshot | undefined)?.items[0].text, 'other reply');
+        assert.deepEqual(
+          requested,
+          ['other'],
+          'the obsolete selection cannot subscribe after its yield',
+        );
+      } else {
+        assert.equal(
+          (store.snapshot as ThreadSnapshot | undefined)?.items[0].text,
+          large.items[0].text,
+        );
+        assert.equal(store.previewOnly, true);
+        assert.equal(
+          store.syncing,
+          true,
+          'showing cached messages must keep the update indicator running',
+        );
+        assert.equal(store.ready, false);
+        pending.resolve(JSON.stringify(snapshot('fresh reply', 5)));
+        await opening;
+        assert.equal((store.snapshot as ThreadSnapshot | undefined)?.items[0].text, 'fresh reply');
+        assert.equal(store.syncing, false);
+        assert.equal(store.ready, true);
+      }
+    } finally {
+      pending.resolve(JSON.stringify(snapshot('fresh reply', 5)));
+      context.mock.timers.tick(0);
+      await opening;
+      store.dispose();
+    }
+  }
+  context.mock.timers.reset();
+});
+
+test('Harmony bounds cached-preview reads without shortening authoritative history or pagination', async () => {
+  const mocked = mockedGateway();
+  const api = new mocked.GatewayApi('https://example.com', `codex_phone=${token}`, 'remote', false);
+  mocked.setResponse({ result: JSON.stringify(snapshot('history', 1)) });
+  await api.snapshot('thread', undefined, true);
+  await api.snapshot('thread');
+  await api.snapshot('thread', 'page', true);
+  assert.deepEqual(
+    mocked.requests.map((request) => request.options.readTimeout),
+    [15000, 60000, 60000],
+  );
+  assert.match(mocked.requests[0].url, /thread\?preview=1$/);
+  assert.match(mocked.requests[1].url, /\/thread$/);
+  assert.match(mocked.requests[2].url, /thread\?cursor=page$/);
+});
+
+test('Harmony an absent live client or API ends conversation synchronization with a recoverable failure', async () => {
+  for (const missing of ['client', 'api'] as const) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    store.activeTargetId = 'local';
+    store.snapshotCache.put(
+      JSON.stringify(['', 'local', 'https://example.com', sha256(`codex_phone=${token}`)]),
+      snapshot('saved message', 1),
+    );
+    const api = store.api;
+    const client = store.client;
+    store[missing] = undefined;
+    let commands = 0;
+    responses.command = async () => {
+      commands++;
+      return JSON.stringify(snapshot('recovered message', 2));
+    };
+    try {
+      await store.chooseThread('thread');
+      assert.equal(store.syncing, false, missing);
+      assert.equal(store.loading, false, missing);
+      assert.equal(store.syncFailed, true, missing);
+      assert.equal(store.ready, false, missing);
+      assert.equal(commands, 0, missing);
+      assert.match(store.error, /连接/, missing);
+      if (missing === 'client') assert.equal(store.snapshot?.items[0].text, 'saved message');
+      store.api = api;
+      store.client = client;
+      await store.refresh();
+      assert.equal(store.syncing, false);
+      assert.equal(store.syncFailed, false);
+      assert.equal(store.snapshot?.items[0].text, 'recovered message');
+      assert.equal(store.ready, true);
+      assert.equal(commands, 1, 'retry performs one ordinary subscription');
+    } finally {
       store.dispose();
     }
   }

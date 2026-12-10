@@ -38,7 +38,19 @@ export async function readLatestSnapshot<T>(
   };
   let finished = false;
   let historyRead: Promise<T> | undefined;
-  const readHistory = () => (historyRead ??= Promise.resolve().then(history));
+  let historyTimeout: ReturnType<typeof setTimeout> | undefined;
+  const readHistory = () =>
+    (historyRead ??= new Promise<T>((resolve, reject) => {
+      // A stalled HTTP preview must not leave the fallback (and spinner) pending forever.
+      historyTimeout = setTimeout(
+        () => reject(new LiveReadError('读取历史消息超时，请重新同步。')),
+        15_000,
+      );
+      void Promise.resolve()
+        .then(history)
+        .then(resolve, reject)
+        .finally(() => clearTimeout(historyTimeout));
+    }));
   const timer =
     preview && !retryWrite
       ? setTimeout(() => {
@@ -75,5 +87,6 @@ export async function readLatestSnapshot<T>(
   } finally {
     finished = true;
     clearTimeout(timer);
+    clearTimeout(historyTimeout);
   }
 }

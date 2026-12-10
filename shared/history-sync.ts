@@ -111,6 +111,43 @@ interface HistoryQuestionOption {
   description?: string;
 }
 
+interface ItemHashEntry {
+  encoded: string;
+  digest: string;
+  bytes: number;
+}
+const itemHashes: Map<string, ItemHashEntry> = new Map<string, ItemHashEntry>();
+let itemHashBytes: number = 0;
+const MAX_ITEM_HASH_ENTRIES: number = 256;
+const MAX_ITEM_HASH_BYTES: number = 4 * 1024 * 1024;
+
+/** Reuse work across parsed replicas, never trust object identity or an old cursor. */
+function hashItemContent(id: string, encoded: string): string {
+  const cached = itemHashes.get(id);
+  if (cached?.encoded === encoded) {
+    itemHashes.delete(id);
+    itemHashes.set(id, cached);
+    return cached.digest;
+  }
+  if (cached) {
+    itemHashes.delete(id);
+    itemHashBytes -= cached.bytes;
+  }
+  const digest = sha256(encoded);
+  const bytes = (id.length + encoded.length + digest.length) * 2;
+  if (bytes > MAX_ITEM_HASH_BYTES / 2) return digest;
+  while (itemHashes.size >= MAX_ITEM_HASH_ENTRIES || itemHashBytes + bytes > MAX_ITEM_HASH_BYTES) {
+    const oldest = Array.from(itemHashes.keys())[0];
+    const entry = itemHashes.get(oldest);
+    if (!entry) break;
+    itemHashes.delete(oldest);
+    itemHashBytes -= entry.bytes;
+  }
+  itemHashes.set(id, { encoded: encoded, digest: digest, bytes: bytes });
+  itemHashBytes += bytes;
+  return digest;
+}
+
 export function historyItemHash(item: ConversationItem): string {
   const normalized: ConversationItem = {
     id: item.id,
@@ -133,7 +170,7 @@ export function historyItemHash(item: ConversationItem): string {
     })),
     answeredQuestionIds: item.answeredQuestionIds,
   };
-  return sha256(JSON.stringify(normalized));
+  return hashItemContent(item.id, JSON.stringify(normalized));
 }
 
 export function historyRevision(items: HistoryItemVersion[]): string {

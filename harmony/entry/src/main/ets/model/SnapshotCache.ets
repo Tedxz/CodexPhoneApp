@@ -79,6 +79,10 @@ export class SnapshotCache {
     return preview;
   }
 
+  hasLargeEntry(scope: string, threadId: string): boolean {
+    return (this.entries.get(JSON.stringify([scope, threadId]))?.bytes || 0) > 128 * 1024;
+  }
+
   dump(): string { return JSON.stringify(Array.from(this.entries.values())); }
 
   restore(encoded: string): void {

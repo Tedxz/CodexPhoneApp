@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import type { SyncView } from '../shared/sync';
 
 export function syncNeedsAttention(phase: string): boolean {
@@ -11,14 +11,35 @@ export function CompactSyncStatus({
   exportingDiagnostics,
   confirmOutcome,
   exportDiagnostics,
+  syncing = view.phase === 'syncing',
+  hasSnapshot = false,
+  retry,
 }: {
   view: SyncView;
   outcomeUnknown: boolean;
   exportingDiagnostics: boolean;
   confirmOutcome(): void;
   exportDiagnostics(): void;
+  syncing?: boolean;
+  hasSnapshot?: boolean;
+  retry?(): void;
 }) {
   const detailsId = useId();
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    setElapsed(0);
+    if (!syncing) return;
+    const started = Date.now();
+    const timer = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [syncing]);
+  const label = syncing
+    ? outcomeUnknown
+      ? '正在同步 · 操作待确认'
+      : hasSnapshot
+        ? '正在更新消息'
+        : '正在读取消息'
+    : view.label;
   const [preference, setPreference] = useState<{ phase: string; expanded: boolean } | null>(null);
   const expanded =
     preference?.phase === view.phase ? preference.expanded : syncNeedsAttention(view.phase);
@@ -30,15 +51,25 @@ export function CompactSyncStatus({
         <button
           type="button"
           className="sync-status-toggle"
-          aria-label={`${view.label}，${expanded ? '收起连接详情' : '展开连接详情'}`}
+          aria-label={`${label}，${expanded ? '收起连接详情' : '展开连接详情'}`}
           aria-expanded={expanded}
           aria-controls={detailsId}
           onClick={() => setPreference({ phase: view.phase, expanded: !expanded })}
         >
-          <span
-            className={`connection-dot ${view.phase === 'live' ? 'online' : syncNeedsAttention(view.phase) ? 'offline' : ''}`}
-          />
-          <span role="status">{view.label}</span>
+          {syncing ? (
+            <span className="spinner" aria-hidden="true" />
+          ) : (
+            <span
+              className={`connection-dot ${view.phase === 'live' ? 'online' : syncNeedsAttention(view.phase) ? 'offline' : ''}`}
+              aria-hidden="true"
+            />
+          )}
+          <span role="status">{label}</span>
+          {syncing && elapsed >= 5 && (
+            <span className="sync-elapsed" aria-hidden="true">
+              {elapsed} 秒
+            </span>
+          )}
           <span className="disclosure-chevron" aria-hidden="true">
             ⌄
           </span>
@@ -48,9 +79,15 @@ export function CompactSyncStatus({
             我已核对
           </button>
         )}
+        {!syncing && retry && ['error', 'history', 'offline'].includes(view.phase) && (
+          <button type="button" className="secondary sync-confirm-button" onClick={retry}>
+            重新同步
+          </button>
+        )}
       </div>
       <div id={detailsId} className="sync-status-details" hidden={!expanded}>
         <p>{view.detail}</p>
+        {syncing && hasSnapshot && <p>已显示上次载入的消息，正在检查最新内容。</p>}
         <div className="sync-status-actions">
           <button
             type="button"
