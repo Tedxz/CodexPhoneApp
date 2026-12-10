@@ -59,6 +59,8 @@ struct TimelineItem {
   build() {
     Column({ space: 10 }) {
       MessageCard({ item: this.model.item, imageSource: (path: string): string => this.store.imageUrl(path),
+        onPreviewImage: (path: string): void => { void this.store.setPreviewImage(path); },
+        onRequestImage: (path: string): void => { void this.store.requestImage(path); },
         expanded: this.model.expanded, onToggle: this.onToggleTool })
       if (this.model.item.questions?.length) {
         TimelineQuestionSection({ item: this.model.item, store: this.store })

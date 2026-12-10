@@ -19,10 +19,13 @@ interface Block {
   depth: number;
   runs: Run[];
   rows: { cells: { runs: Run[] }[] }[];
+  columnWidths: number[];
+  tableWidth: number;
 }
 interface MarkdownModule {
   parseMarkdown(value: string): Block[];
   markdownBlockKey(entry: Block): string;
+  markdownTableLayout(rows: Block['rows']): { columnWidths: number[]; totalWidth: number };
   markdownTableColumnWidths(rows: Block['rows']): number[];
   markdownTableTotalWidth(widths: number[]): number;
   markdownInline(value: string): Run[];
@@ -33,6 +36,7 @@ interface MarkdownModule {
 const {
   parseMarkdown,
   markdownBlockKey,
+  markdownTableLayout,
   markdownTableColumnWidths,
   markdownTableTotalWidth,
   markdownInline,
@@ -220,4 +224,99 @@ test('Harmony Markdown streaming block keys update on every content/marker mutat
     baseColors.color.map((c) => c.name).sort(),
     darkColors.color.map((c) => c.name).sort(),
   );
+});
+
+test('Harmony 200x12 Markdown table precomputes identical column/total widths once per content version and invalidates on stream updates', async () => {
+  const { readFileSync } = await import('node:fs');
+  const colCount = 12;
+  const bodyRows = 199; // 1 header + 199 body rows = 200 rows total
+  const headerCells = Array.from({ length: colCount }, (_, col) => `C${col + 1}`);
+  const alignCells = Array.from({ length: colCount }, (_, col) =>
+    col % 2 === 0 ? ':---' : '---:',
+  );
+  const lines: string[] = [`| ${headerCells.join(' | ')} |`, `| ${alignCells.join(' | ')} |`];
+  for (let r = 0; r < bodyRows; r++) {
+    const rowCells = Array.from({ length: colCount }, (_, col) => {
+      if (col === 0) return `${r + 1}`; // hits 84 min bound
+      if (col === 1) return `中文指标说明第${r}行`; // CJK double-width characters
+      if (col === 2) return `/mnt/workspace/project/module_${r}/very/long/file/path/index.ets`; // hits 240 max bound
+      return `val_${r}_${col}_${'x'.repeat((col % 5) * 3)}`;
+    });
+    lines.push(`| ${rowCells.join(' | ')} |`);
+  }
+  const markdown = lines.join('\n');
+  const block = parseMarkdown(markdown)[0];
+  assert.equal(block.kind, 'table');
+  assert.equal(block.rows.length, 200);
+  assert.equal(block.rows[0].cells.length, 12);
+
+  // Precomputed widths must match the reference column/total width functions identically.
+  const expectedWidths = markdownTableColumnWidths(block.rows);
+  const expectedTotal = markdownTableTotalWidth(expectedWidths);
+  assert.equal(expectedWidths[0], 84);
+  assert.equal(expectedWidths[2], 240);
+  assert.deepEqual(block.columnWidths, expectedWidths);
+  assert.equal(block.tableWidth, expectedTotal);
+
+  // Instrument block.rows to verify rendering 200 rows x 12 cells + 200 row widths performs 0 extra full-table scans.
+  let rowReads = 0;
+  const instrumentedRows = new Proxy(block.rows, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && /^\d+$/.test(prop)) rowReads++;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const instrumentedBlock: Block = { ...block, rows: instrumentedRows };
+
+  // Mirror MarkdownBlockView's tableLayout() / columnWidthAt() / totalTableWidth() behavior across all 2600 lookups.
+  let cachedKey = '';
+  let cachedLayout = { columnWidths: [] as number[], totalWidth: 0 };
+  const tableLayout = (entry: Block) => {
+    if (entry.columnWidths.length > 0 && entry.tableWidth > 0) {
+      return { columnWidths: entry.columnWidths, totalWidth: entry.tableWidth };
+    }
+    const key = markdownBlockKey(entry);
+    if (cachedKey !== key) {
+      cachedKey = key;
+      cachedLayout = markdownTableLayout(entry.rows);
+    }
+    return cachedLayout;
+  };
+
+  for (let r = 0; r < 200; r++) {
+    const total = tableLayout(instrumentedBlock).totalWidth;
+    assert.equal(total, expectedTotal);
+    for (let c = 0; c < 12; c++) {
+      const w = tableLayout(instrumentedBlock).columnWidths[c] ?? 132;
+      assert.equal(w, expectedWidths[c]);
+    }
+  }
+  assert.equal(rowReads, 0, 'Precomputed table block must not rescan rows during cell rendering');
+
+  // Even when a caller omits precomputed fields, content-keyed fallback scans rows once (200 reads), never 2600x200.
+  const unprecomputed: Block = { ...instrumentedBlock, columnWidths: [], tableWidth: 0 };
+  for (let r = 0; r < 200; r++) {
+    assert.equal(tableLayout(unprecomputed).totalWidth, expectedTotal);
+    for (let c = 0; c < 12; c++) {
+      assert.equal(tableLayout(unprecomputed).columnWidths[c], expectedWidths[c]);
+    }
+  }
+  assert.equal(rowReads, 200, 'Fallback layout cache must scan the 200 rows at most once');
+
+  // Streaming growth on the same table block id ('0:table') must invalidate and update widths.
+  const streamStart = parseMarkdown('| 列A | 列B |\n| --- | --- |\n| 1 | 短')[0];
+  const streamGrown = parseMarkdown(
+    '| 列A | 列B |\n| --- | --- |\n| 1 | 流式新增的一段非常长的中文说明内容使列宽显著增长 |',
+  )[0];
+  assert.equal(streamStart.id, streamGrown.id);
+  assert.notEqual(markdownBlockKey(streamStart), markdownBlockKey(streamGrown));
+  assert.ok(streamGrown.columnWidths[1] > streamStart.columnWidths[1]);
+  assert.ok(streamGrown.tableWidth > streamStart.tableWidth);
+
+  const componentSource = readFileSync(
+    'harmony/entry/src/main/ets/components/MarkdownText.ets',
+    'utf8',
+  );
+  assert.doesNotMatch(componentSource, /markdownTableColumnWidths\(this\.entry\.rows\)/);
+  assert.match(componentSource, /markdownTableLayout\(this\.entry\.rows\)/);
 });

@@ -224,3 +224,224 @@ test('dual gateways sharing dataDir preserve each other HistoryStore, CatalogCac
     ['msg-a', 'msg-b'],
   );
 });
+
+test('concurrent HistoryStore.get() during live item.updated, item.delta, or cold disk load preserves newer updates and valid history hashes', async (t) => {
+  // 1. Concurrent get() + item.updated while awaiting disk stat() must not overwrite the newer entry.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'history-read-race-updated-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const store = new HistoryStore(dir);
+    try {
+      await store.put('scope', {
+        thread: {
+          id: 'thread',
+          title: 'test',
+          cwd: '/test',
+          preview: '',
+          status: 'active',
+          updatedAt: 1,
+        },
+        items: [
+          {
+            id: 'item',
+            turnId: 'turn',
+            type: 'agentMessage',
+            role: 'assistant',
+            text: 'base',
+          },
+        ],
+        pendingRequests: [],
+        nextCursor: null,
+      });
+      await store.flush();
+
+      const reading = store.get('scope', 'thread');
+      const updating = store.event('scope', {
+        type: 'item.updated',
+        threadId: 'thread',
+        item: {
+          id: 'new-message',
+          turnId: 'turn',
+          type: 'agentMessage',
+          role: 'assistant',
+          text: 'new response',
+        },
+      });
+      const [first] = await Promise.all([reading, updating]);
+      assert.ok(first);
+      assert.equal(validHistoryBase(first), true);
+      await store.flush();
+
+      const next = await store.get('scope', 'thread');
+      assert.ok(next);
+      assert.deepEqual(
+        next.items.map((item) => item.id),
+        ['item', 'new-message'],
+      );
+      assert.equal(validHistoryBase(next), true);
+    } finally {
+      await store.close();
+    }
+
+    const reopened = new HistoryStore(dir);
+    try {
+      const persisted = await reopened.get('scope', 'thread');
+      assert.ok(persisted);
+      assert.deepEqual(
+        persisted.items.map((item) => item.id),
+        ['item', 'new-message'],
+      );
+      assert.equal(validHistoryBase(persisted), true);
+    } finally {
+      await reopened.close();
+    }
+  }
+
+  // 2. Concurrent get() + item.delta must return consistent text and history hash.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'history-read-race-delta-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const store = new HistoryStore(dir);
+    try {
+      await store.put('scope', {
+        thread: {
+          id: 'thread',
+          title: 'test',
+          cwd: '/test',
+          preview: '',
+          status: 'active',
+          updatedAt: 1,
+        },
+        items: [
+          {
+            id: 'item',
+            turnId: 'turn',
+            type: 'agentMessage',
+            role: 'assistant',
+            text: 'base',
+          },
+        ],
+        pendingRequests: [],
+        nextCursor: null,
+      });
+      await store.flush();
+
+      const reading = store.get('scope', 'thread');
+      const streaming = store.event('scope', {
+        type: 'item.delta',
+        threadId: 'thread',
+        turnId: 'turn',
+        itemId: 'item',
+        delta: '+live',
+      });
+      const [first] = await Promise.all([reading, streaming]);
+      assert.ok(first);
+      assert.equal(first.items[0]?.text, 'base+live');
+      assert.equal(validHistoryBase(first), true);
+      await store.flush();
+    } finally {
+      await store.close();
+    }
+
+    const reopened = new HistoryStore(dir);
+    try {
+      const persisted = await reopened.get('scope', 'thread');
+      assert.ok(persisted);
+      assert.equal(persisted.items[0]?.text, 'base+live');
+      assert.equal(validHistoryBase(persisted), true);
+    } finally {
+      await reopened.close();
+    }
+  }
+
+  // 3. Cold loadFromDisk() racing with a local put() + item.updated must not clobber the local update.
+  {
+    const dir = await mkdtemp(join(tmpdir(), 'history-read-race-cold-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const writer = new HistoryStore(dir);
+    await writer.put('scope', {
+      thread: {
+        id: 'thread',
+        title: 'old-disk',
+        cwd: '/test',
+        preview: '',
+        status: 'idle',
+        updatedAt: 1,
+      },
+      items: [
+        {
+          id: 'disk-item',
+          turnId: 'turn-1',
+          type: 'agentMessage',
+          role: 'assistant',
+          text: 'stale disk text',
+        },
+      ],
+      pendingRequests: [],
+      nextCursor: null,
+    });
+    await writer.close();
+
+    const coldStore = new HistoryStore(dir);
+    try {
+      const coldRead = coldStore.get('scope', 'thread');
+      const localPut = coldStore.put('scope', {
+        thread: {
+          id: 'thread',
+          title: 'fresh-local',
+          cwd: '/test',
+          preview: '',
+          status: 'active',
+          updatedAt: 2,
+        },
+        items: [
+          {
+            id: 'disk-item',
+            turnId: 'turn-1',
+            type: 'agentMessage',
+            role: 'assistant',
+            text: 'updated local text',
+          },
+        ],
+        pendingRequests: [],
+        nextCursor: null,
+      });
+      const localEvent = coldStore.event('scope', {
+        type: 'item.updated',
+        threadId: 'thread',
+        item: {
+          id: 'follow-up',
+          turnId: 'turn-2',
+          type: 'agentMessage',
+          role: 'assistant',
+          text: 'live follow-up',
+        },
+      });
+      const [first] = await Promise.all([coldRead, localPut, localEvent]);
+      assert.ok(first);
+      assert.equal(validHistoryBase(first), true);
+      assert.equal(first.thread.title, 'fresh-local');
+      assert.deepEqual(
+        first.items.map((item) => item.id),
+        ['disk-item', 'follow-up'],
+      );
+      await coldStore.flush();
+    } finally {
+      await coldStore.close();
+    }
+
+    const reopened = new HistoryStore(dir);
+    try {
+      const persisted = await reopened.get('scope', 'thread');
+      assert.ok(persisted);
+      assert.equal(persisted.thread.title, 'fresh-local');
+      assert.deepEqual(
+        persisted.items.map((item) => item.id),
+        ['disk-item', 'follow-up'],
+      );
+      assert.equal(validHistoryBase(persisted), true);
+    } finally {
+      await reopened.close();
+    }
+  }
+});

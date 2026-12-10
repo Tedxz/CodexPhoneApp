@@ -793,16 +793,27 @@ input.search::placeholder {
 .thread-name-dialog input {
   width: 100%;
   min-height: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #ffffff;
+  color: var(--ink);
+}
+.thread-name-dialog input[aria-invalid='true'] {
+  border-color: var(--status-danger);
 }
 .thread-name-dialog p {
   margin: 12px 0;
-  color: var(--muted);
+  color: #58665a;
   font-size: 12px;
   line-height: 1.6;
   overflow-wrap: anywhere;
   white-space: normal;
   overflow: visible;
   text-overflow: clip;
+}
+.thread-name-dialog p[role='alert'] {
+  color: var(--status-danger);
 }
 .thread-name-actions {
   display: flex;
@@ -2725,12 +2736,23 @@ input.search::placeholder {
   .context-prompt,
   .prompt-dialog,
   .workspace-dialog,
-  .rename-dialog,
+  .thread-name-dialog,
   .quota-panel,
   .async-inbox-panel {
     background: var(--surface);
     color: var(--ink);
     border-color: var(--line);
+  }
+  .thread-name-dialog::backdrop,
+  .workspace-dialog::backdrop,
+  .prompt-dialog::backdrop {
+    background: rgba(7, 10, 8, 0.72);
+  }
+  .thread-name-dialog p {
+    color: #a5b5aa;
+  }
+  .thread-name-dialog p[role='alert'] {
+    color: var(--status-danger);
   }
   .message.user .message-body {
     background: #223028;
@@ -2742,6 +2764,7 @@ input.search::placeholder {
   .header-title h1,
   .header-title p,
   .composer textarea,
+  .thread-name-dialog input,
   .modal input,
   .modal select,
   .modal textarea,
@@ -2752,6 +2775,7 @@ input.search::placeholder {
     color: var(--ink);
   }
   .composer textarea,
+  .thread-name-dialog input,
   .modal input,
   .modal select,
   .modal textarea,
@@ -2761,6 +2785,9 @@ input.search::placeholder {
   .question textarea {
     background: #141a17;
     border-color: var(--line);
+  }
+  .thread-name-dialog input[aria-invalid='true'] {
+    border-color: var(--status-danger);
   }
   .markdown :not(pre) > code {
     background: #232e27;

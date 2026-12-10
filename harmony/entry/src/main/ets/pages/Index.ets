@@ -64,6 +64,7 @@ struct Index {
   private timelineTimer: number = -1;
   private readingTimer: number = -1;
   private firstVisibleMessage: number = 0;
+  private lastVisibleMessage: number = 0;
   private timelineGeneration: number = 0;
   @State pinnedUser: ConversationItem | undefined = undefined;
   @State userOriginalOpen: boolean = false;
@@ -468,9 +469,41 @@ struct Index {
     }, 16);
   }
 
+  private syncVisibleImages(): void {
+    const snapshot = this.store.snapshot;
+    if (this.store.screen !== 'chat' || this.store.loading || !snapshot) {
+      void this.store.setVisibleImages([]);
+      return;
+    }
+    const rows = this.timelineRows();
+    const paths: string[] = [];
+    if (rows.length > 0) {
+      const historyOffset = snapshot.nextCursor ? 1 : 0;
+      const rawStart = Math.max(0, this.firstVisibleMessage - historyOffset);
+      const rawEnd = Math.max(rawStart, this.lastVisibleMessage - historyOffset);
+      const startRow = Math.max(0, Math.min(rows.length - 1, rawStart) - 1);
+      const endRow = Math.min(rows.length - 1, rawEnd + 1);
+      for (let i = startRow; i <= endRow; i++) {
+        const row = rows[i];
+        if (row.kind === 'activity' && !this.activityExpanded(row.id)) continue;
+        for (const item of row.items) {
+          for (const path of item.images || []) paths.push(path);
+        }
+      }
+    }
+    if (this.pinnedUser?.images) {
+      for (const path of this.pinnedUser.images) paths.push(path);
+    }
+    if (this.userOriginalOpen && this.userOriginalItem.images) {
+      for (const path of this.userOriginalItem.images) paths.push(path);
+    }
+    void this.store.setVisibleImages(paths);
+  }
+
   private updateReadingContext(): void {
     if (this.store.screen !== 'chat' || this.store.loading || !this.store.snapshot) {
       this.pinnedUser = undefined;
+      void this.store.setVisibleImages([]);
       return;
     }
     try {
@@ -487,6 +520,7 @@ struct Index {
       // A new thread can replace the list before its first layout pass.
       this.pinnedUser = undefined;
     }
+    this.syncVisibleImages();
   }
 
   private viewPinnedUser(): void {
@@ -503,6 +537,7 @@ struct Index {
     } else {
       this.userOriginalItem = user;
       this.userOriginalOpen = true;
+      this.scheduleReadingContext();
     }
   }
 
@@ -590,8 +625,30 @@ struct Index {
   @Builder
   userOriginal() {
     Scroll() {
-      MessageCard({ item: this.userOriginalItem, imageSource: (path: string): string => this.store.imageUrl(path) })
+      MessageCard({ item: this.userOriginalItem, imageSource: (path: string): string => this.store.imageUrl(path),
+        onPreviewImage: (path: string): void => { void this.store.setPreviewImage(path); },
+        onRequestImage: (path: string): void => { void this.store.requestImage(path); } })
     }.width('100%').height('100%').padding(16)
+  }
+
+  @Builder
+  private imagePreviewSheet() {
+    Column({ space: 12 }) {
+      if (this.store.previewImageUri) {
+        Image(this.store.previewImageUri)
+          .width('100%')
+          .layoutWeight(1)
+          .objectFit(ImageFit.Contain)
+          .borderRadius(12)
+      } else {
+        LoadingProgress().width(32).height(32).color(GREEN)
+        Text('正在加载预览图片…').fontSize(13).fontColor(MUTED)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .padding(16)
+    .justifyContent(FlexAlign.Center)
   }
 
   @Builder
@@ -1696,8 +1753,9 @@ struct Index {
           }
           this.scheduleReadingContext();
         })
-        .onScrollIndex((start: number) => {
+        .onScrollIndex((start: number, end: number) => {
           this.firstVisibleMessage = start;
+          this.lastVisibleMessage = Math.max(start, end);
           this.scheduleReadingContext();
         })
         .onScrollStop(() => {
@@ -1722,6 +1780,7 @@ struct Index {
           this.timelineGeneration++;
           this.pinnedUser = undefined;
           this.firstVisibleMessage = 0;
+          this.lastVisibleMessage = 0;
           clearTimeout(this.timelineTimer);
           this.timelineTimer = setTimeout(() => {
             this.timelineTimer = -1;
@@ -1755,6 +1814,7 @@ struct Index {
           this.composerFocused = false;
           clearTimeout(this.questionJumpTimer);
           clearTimeout(this.readingTimer);
+          void this.store.setVisibleImages([]);
         })
         if (this.pinnedUser) {
           Column() { this.pinnedUserBar() }
@@ -2033,5 +2093,9 @@ struct Index {
     .width('100%')
     .height('100%')
     .background(PAGE_BACKGROUND)
+    .bindSheet(!!this.store.previewImagePath, this.imagePreviewSheet(), {
+      height: '85%', title: { title: '图片预览' }, systemMaterial: this.sheetMaterial,
+      onDisappear: () => { void this.store.setPreviewImage(''); }
+    })
   }
 }

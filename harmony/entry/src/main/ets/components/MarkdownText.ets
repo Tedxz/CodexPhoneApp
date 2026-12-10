@@ -6,8 +6,8 @@ import {
   MarkdownCell,
   MarkdownRow,
   MarkdownRun,
-  markdownTableColumnWidths,
-  markdownTableTotalWidth,
+  MarkdownTableLayout,
+  markdownTableLayout,
   parseMarkdown,
   safeMarkdownUrl,
 } from '../model/LightMarkdown';
@@ -15,21 +15,33 @@ import { BORDER, CARD_BACKGROUND, CODE_BACKGROUND, GREEN, HAIRLINE, INK, MUTED, 
 
 @Component
 struct MarkdownBlockView {
-  @Prop entry: MarkdownBlock = { id: '', kind: 'paragraph', text: '', level: 0, marker: '', depth: 0, runs: [], rows: [] };
+  @Prop entry: MarkdownBlock = {
+    id: '', kind: 'paragraph', text: '', level: 0, marker: '', depth: 0,
+    runs: [], rows: [], columnWidths: [], tableWidth: 0
+  };
   onOpenLink: (value: string) => void = () => {};
   onCopyCode: (value: string) => void = () => {};
+  private cachedLayoutKey: string = '';
+  private cachedLayout: MarkdownTableLayout = { columnWidths: [], totalWidth: 0 };
 
-  private columnWidths(): number[] {
-    return markdownTableColumnWidths(this.entry.rows);
+  private fallbackTableLayout(): MarkdownTableLayout {
+    const key = markdownBlockKey(this.entry);
+    if (this.cachedLayoutKey !== key) {
+      this.cachedLayout = markdownTableLayout(this.entry.rows);
+      this.cachedLayoutKey = key;
+    }
+    return this.cachedLayout;
   }
 
   private columnWidthAt(index: number): number {
-    const widths = this.columnWidths();
+    const widths = this.entry.columnWidths.length > 0 && this.entry.tableWidth > 0 ?
+      this.entry.columnWidths : this.fallbackTableLayout().columnWidths;
     return index < widths.length ? widths[index] : 120;
   }
 
   private totalTableWidth(): number {
-    return markdownTableTotalWidth(this.columnWidths());
+    return this.entry.columnWidths.length > 0 && this.entry.tableWidth > 0 ?
+      this.entry.tableWidth : this.fallbackTableLayout().totalWidth;
   }
 
   @Builder

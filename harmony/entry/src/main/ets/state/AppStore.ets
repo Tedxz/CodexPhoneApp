@@ -141,6 +141,16 @@ export class WorkspaceThreads {
   constructor(cwd: string) { this.cwd = cwd; }
 }
 
+interface QueuedImageTask {
+  api: GatewayApi;
+  context: common.UIAbilityContext;
+  revision: number;
+  path: string;
+  key: string;
+  pendingKey: string;
+  resolve: () => void;
+}
+
 @Observed
 export class AppStore {
   servers: ServerEntry[] = [];
@@ -229,6 +239,7 @@ export class AppStore {
   newProjectsError: string = '';
   private newProjectsVersion: number = 0;
   imageVersion: number = 0;
+  previewImagePath: string = '';
   onTimelineChanged: () => void = () => {};
   private pendingDeltas: EventEnvelope[] = [];
   private deltaTimer: number = -1;
@@ -294,8 +305,16 @@ export class AppStore {
   private asyncAnswers: AsyncAnswerSubmission[] = [];
   private requestSubmissions: RequestSubmission[] = [];
   private readonly asyncAnswerNotice: string = '上次回答的结果尚未确认，请同步并核对会话后再决定是否重试。';
+  private readonly maxCachedImages: number = 64;
+  private readonly maxImageConcurrency: number = 3;
   private imageCache: Map<string, string> = new Map();
   private imagePending: Set<string> = new Set();
+  private imageTasks: Map<string, Promise<void>> = new Map();
+  private imageQueue: QueuedImageTask[] = [];
+  private imageActiveWorkers: number = 0;
+  private visibleImageKeys: Set<string> = new Set();
+  private prefetchedImageKeys: Set<string> = new Set();
+  private previewImageKey: string = '';
   private foreground: () => void = () => this.onForeground();
   private background: () => void = () => {
     this.flushPendingDeltas();
@@ -2032,6 +2051,7 @@ export class AppStore {
     const saving = this.flushDraft();
     this.rememberSnapshot();
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
+    if (this.selected !== id) this.resetThreadImageViewport();
     this.selected = id;
     this.notificationBaselines.set(id, []);
     const cacheScope = this.snapshotScope();
@@ -2068,6 +2088,7 @@ export class AppStore {
     if (this.snapshot) {
       this.clearVisibleThreadNotifications();
       this.onTimelineChanged();
+      void this.cacheImages();
       diagnosticLog.record({ at: Date.now(), layer: 'sync', action: 'preview', outcome: 'success', operation: 'snapshot', durationMs: 0 });
     }
     try {
@@ -2199,7 +2220,14 @@ export class AppStore {
       eventCursor: previewCursor, metadata: preview.metadata, history: preview.history, readOnly: incoming.readOnly,
       pendingRequests: incoming.readOnly ? [] : preview.pendingRequests };
   }
-  backToThreads(): void { this.flushPendingDeltas(); this.rememberSnapshot(); this.screen = 'threads'; void this.refresh(); }
+  backToThreads(): void {
+    this.flushPendingDeltas();
+    this.rememberSnapshot();
+    this.resetThreadImageViewport();
+    this.trimImageCache();
+    this.screen = 'threads';
+    void this.refresh();
+  }
   private syncSnapshot(cursor?: string, retryWrite: boolean = false, forceRefresh: boolean = false): Promise<void> {
     if (retryWrite || forceRefresh) this.syncGeneration++;
     if (cursor || retryWrite || forceRefresh) return this.readSnapshot(cursor, retryWrite, forceRefresh);
@@ -2522,6 +2550,7 @@ export class AppStore {
       await this.flushDraft();
       if (revision !== this.authVersion) return;
       if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
+      this.resetThreadImageViewport();
       this.selected = incoming.thread.id;
       this.snapshot = this.tracker.reconcile(undefined, incoming);
       this.seedNotifications(incoming);
@@ -2844,8 +2873,78 @@ export class AppStore {
   removeAttachment(id: string): void {
     if (!this.readOnly) this.attachments = this.attachments.filter((item: Attachment) => item.id !== id);
   }
+  get previewImageUri(): string {
+    return this.previewImagePath ? this.imageUrl(this.previewImagePath) : '';
+  }
   imageUrl(path: string): string { return this.imageCache.get(this.draftKey(path)) || ''; }
   imageHeaders(): Record<string, string> { return {}; }
+  private resetThreadImageViewport(): void {
+    this.visibleImageKeys.clear();
+    this.prefetchedImageKeys.clear();
+    this.previewImageKey = '';
+    this.previewImagePath = '';
+  }
+  private touchCachedImage(key: string): void {
+    const uri = this.imageCache.get(key);
+    if (!uri) return;
+    this.imageCache.delete(key);
+    this.imageCache.set(key, uri);
+  }
+  private isProtectedImageKey(key: string): boolean {
+    return (!!this.previewImageKey && key === this.previewImageKey) || this.visibleImageKeys.has(key);
+  }
+  async setVisibleImages(paths: string[]): Promise<void> {
+    const nextVisible = new Set<string>();
+    const maxVisibleProtected = Math.max(0, this.maxCachedImages - (this.previewImageKey ? 1 : 0));
+    const missing: string[] = [];
+    let changed = false;
+    for (const path of paths) {
+      if (!safeImagePath(path)) continue;
+      const key = this.draftKey(path);
+      if (nextVisible.has(key)) continue;
+      if (nextVisible.size < maxVisibleProtected) {
+        nextVisible.add(key);
+        if (!this.visibleImageKeys.has(key)) changed = true;
+      }
+      if (this.imageCache.has(key)) {
+        this.touchCachedImage(key);
+      } else {
+        missing.push(path);
+      }
+    }
+    if (!changed && nextVisible.size !== this.visibleImageKeys.size) changed = true;
+    this.visibleImageKeys = nextVisible;
+    if (changed) this.trimImageCache();
+    if (missing.length > 0) {
+      await this.enqueueImages(missing, true);
+    }
+  }
+  async setPreviewImage(path: string): Promise<void> {
+    if (!path || !safeImagePath(path)) {
+      const hadPreview = !!this.previewImageKey || !!this.previewImagePath;
+      this.previewImagePath = '';
+      this.previewImageKey = '';
+      if (hadPreview) this.trimImageCache();
+      return;
+    }
+    const key = this.draftKey(path);
+    this.previewImagePath = path;
+    this.previewImageKey = key;
+    if (this.imageCache.has(key)) {
+      this.touchCachedImage(key);
+      return;
+    }
+    await this.enqueueImages([path], true);
+  }
+  async requestImage(path: string): Promise<void> {
+    if (!safeImagePath(path)) return;
+    const key = this.draftKey(path);
+    if (this.imageCache.has(key)) {
+      this.touchCachedImage(key);
+      return;
+    }
+    await this.enqueueImages([path], true);
+  }
   private async cleanupOrphanedImageCache(cacheDir: string): Promise<void> {
     try {
       const names = await fileIo.listFile(cacheDir);
@@ -2862,16 +2961,133 @@ export class AppStore {
       }
     } catch { /* Startup temp cache cleanup is best-effort. */ }
   }
-  private trimImageCache(maxEntries: number = 64): void {
-    while (this.imageCache.size > maxEntries) {
-      const keys = Array.from(this.imageCache.keys());
-      if (keys.length === 0) break;
-      const firstKey = keys[0];
-      const uri = this.imageCache.get(firstKey);
-      this.imageCache.delete(firstKey);
-      if (uri && uri.startsWith('file://')) {
-        void fileIo.unlink(uri.slice('file://'.length)).catch(() => {});
+  private evictCachedImage(key: string): void {
+    const uri = this.imageCache.get(key);
+    this.imageCache.delete(key);
+    if (uri && uri.startsWith('file://')) {
+      void fileIo.unlink(uri.slice('file://'.length)).catch(() => {});
+    }
+  }
+  private trimImageCache(maxEntries: number = this.maxCachedImages): void {
+    if (this.imageCache.size <= maxEntries) return;
+    const keys = Array.from(this.imageCache.keys());
+    for (const candidate of keys) {
+      if (this.imageCache.size <= maxEntries) break;
+      if (this.isProtectedImageKey(candidate)) continue;
+      this.evictCachedImage(candidate);
+    }
+    if (this.imageCache.size > maxEntries) {
+      const remaining = Array.from(this.imageCache.keys());
+      for (const candidate of remaining) {
+        if (this.imageCache.size <= maxEntries) break;
+        if (this.previewImageKey && candidate === this.previewImageKey) continue;
+        this.evictCachedImage(candidate);
       }
+    }
+  }
+  private async enqueueImages(paths: string[], priority: boolean): Promise<void> {
+    const api = this.api;
+    const context = this.context;
+    if (!api || !context) return;
+    const revision = this.authVersion;
+    const waits: Promise<void>[] = [];
+    const inserted: QueuedImageTask[] = [];
+    const seen = new Set<string>();
+    for (const path of paths) {
+      if (!safeImagePath(path)) continue;
+      const key = this.draftKey(path);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (this.imageCache.has(key)) {
+        if (priority) this.touchCachedImage(key);
+        continue;
+      }
+      const pendingKey = `${revision}|${key}`;
+      const existing = this.imageTasks.get(pendingKey);
+      if (existing) {
+        if (priority) {
+          const queuedIndex = this.imageQueue.findIndex((entry: QueuedImageTask) => entry.pendingKey === pendingKey);
+          if (queuedIndex > 0) {
+            const promoted = this.imageQueue.splice(queuedIndex, 1)[0];
+            this.imageQueue.unshift(promoted);
+          }
+        }
+        waits.push(existing);
+        continue;
+      }
+      let finish: () => void = () => {};
+      const promise = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      this.imagePending.add(pendingKey);
+      this.imageTasks.set(pendingKey, promise);
+      inserted.push({
+        api: api,
+        context: context,
+        revision: revision,
+        path: path,
+        key: key,
+        pendingKey: pendingKey,
+        resolve: finish
+      });
+      waits.push(promise);
+    }
+    if (inserted.length > 0) {
+      if (priority) {
+        this.imageQueue = inserted.concat(this.imageQueue);
+      } else {
+        for (const task of inserted) this.imageQueue.push(task);
+      }
+      this.pumpImageQueue();
+    }
+    if (waits.length > 0) {
+      await Promise.all(waits);
+    }
+  }
+  private pumpImageQueue(): void {
+    while (this.imageActiveWorkers < this.maxImageConcurrency && this.imageQueue.length > 0) {
+      const next = this.imageQueue.shift();
+      if (!next) break;
+      this.imageActiveWorkers++;
+      void this.runImageTask(next);
+    }
+  }
+  private async runImageTask(task: QueuedImageTask): Promise<void> {
+    try {
+      if (task.revision !== this.authVersion || this.api !== task.api || this.draftKey(task.path) !== task.key) return;
+      if (this.imageCache.has(task.key)) return;
+      const bytes = await task.api.image(task.path);
+      if (task.revision !== this.authVersion || this.api !== task.api || this.draftKey(task.path) !== task.key) return;
+      const filePath = `${task.context.cacheDir}/codex-image-${util.generateRandomUUID(true)}`;
+      let file: fileIo.File | undefined = undefined;
+      try {
+        file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
+        await fileIo.write(file.fd, bytes);
+      } finally {
+        if (file) {
+          try { await fileIo.close(file); } catch {}
+        }
+      }
+      if (task.revision !== this.authVersion || this.api !== task.api || this.draftKey(task.path) !== task.key) {
+        void fileIo.unlink(filePath).catch(() => {});
+        return;
+      }
+      const nextUri = `file://${filePath}`;
+      const previousUri = this.imageCache.get(task.key);
+      if (previousUri && previousUri !== nextUri && previousUri.startsWith('file://')) {
+        void fileIo.unlink(previousUri.slice('file://'.length)).catch(() => {});
+      }
+      this.imageCache.delete(task.key);
+      this.imageCache.set(task.key, nextUri);
+      this.trimImageCache();
+      this.imageVersion++;
+    } catch { /* The message remains readable if an image cannot be retrieved. */ }
+    finally {
+      this.imagePending.delete(task.pendingKey);
+      this.imageTasks.delete(task.pendingKey);
+      this.imageActiveWorkers = Math.max(0, this.imageActiveWorkers - 1);
+      task.resolve();
+      this.pumpImageQueue();
     }
   }
   private async cacheImages(): Promise<void> {
@@ -2881,54 +3097,69 @@ export class AppStore {
     const revision = this.authVersion;
     const items = this.snapshot?.items || [];
     const contextUser = this.snapshot?.contextUser;
-    const queue: string[] = [];
+    const orderedPaths: string[] = [];
+    const orderedKeys: string[] = [];
     const seen = new Set<string>();
     for (const item of contextUser ? [contextUser].concat(items) : items) {
       for (const path of item.images || []) {
+        if (!safeImagePath(path)) continue;
         const key = this.draftKey(path);
-        const pendingKey = `${revision}|${key}`;
-        if (!safeImagePath(path) || seen.has(key) || this.imageCache.has(key) || this.imagePending.has(pendingKey)) continue;
+        if (seen.has(key)) continue;
         seen.add(key);
-        this.imagePending.add(pendingKey);
-        queue.push(path);
+        orderedPaths.push(path);
+        orderedKeys.push(key);
       }
     }
-    if (queue.length === 0) return;
-    let cursor = 0;
-    const workers: Promise<void>[] = [];
-    const concurrency = Math.min(3, queue.length);
-    for (let w = 0; w < concurrency; w++) {
-      workers.push((async () => {
-        while (cursor < queue.length) {
-          const path = queue[cursor++];
-          const key = this.draftKey(path);
-          const pendingKey = `${revision}|${key}`;
-          try {
-            const bytes = await api.image(path);
-            if (revision !== this.authVersion) return;
-            const filePath = `${context.cacheDir}/codex-image-${util.generateRandomUUID(true)}`;
-            let file: fileIo.File | undefined = undefined;
-            try {
-              file = await fileIo.open(filePath, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY | fileIo.OpenMode.TRUNC);
-              await fileIo.write(file.fd, bytes);
-            } finally {
-              if (file) {
-                try { await fileIo.close(file); } catch {}
-              }
-            }
-            if (revision !== this.authVersion) {
-              void fileIo.unlink(filePath).catch(() => {});
-              return;
-            }
-            this.imageCache.set(key, `file://${filePath}`);
-            this.trimImageCache();
-            this.imageVersion++;
-          } catch { /* The message remains readable if an image cannot be retrieved. */ }
-          finally { this.imagePending.delete(pendingKey); }
-        }
-      })());
+    const priorityPaths: string[] = [];
+    const selectedKeys = new Set<string>();
+    if (this.previewImagePath && safeImagePath(this.previewImagePath)) {
+      const previewKey = this.draftKey(this.previewImagePath);
+      if (!this.imageCache.has(previewKey)) priorityPaths.push(this.previewImagePath);
+      selectedKeys.add(previewKey);
     }
-    await Promise.all(workers);
+    for (let i = 0; i < orderedPaths.length; i++) {
+      const key = orderedKeys[i];
+      if (this.visibleImageKeys.has(key)) {
+        if (!this.imageCache.has(key)) priorityPaths.push(orderedPaths[i]);
+        selectedKeys.add(key);
+      }
+    }
+    let residentCount = selectedKeys.size;
+    for (let i = 0; i < orderedKeys.length; i++) {
+      const key = orderedKeys[i];
+      if (selectedKeys.has(key)) continue;
+      const pendingKey = `${revision}|${key}`;
+      if (this.imageCache.has(key) || this.imagePending.has(pendingKey)) {
+        residentCount++;
+      }
+    }
+    let budget = Math.max(0, this.maxCachedImages - residentCount);
+    const tailStart = Math.max(0, orderedPaths.length - this.maxCachedImages);
+    const backgroundReversed: string[] = [];
+    const protectedCap = Math.max(0, this.maxCachedImages - selectedKeys.size);
+    let freshTailAdded = 0;
+    for (let i = orderedPaths.length - 1; i >= tailStart; i--) {
+      const path = orderedPaths[i];
+      const key = orderedKeys[i];
+      const pendingKey = `${revision}|${key}`;
+      const isFresh = !this.prefetchedImageKeys.has(key);
+      if (selectedKeys.has(key) || this.imageCache.has(key) || this.imagePending.has(pendingKey)) continue;
+      if (budget > 0) {
+        backgroundReversed.push(path);
+        budget--;
+      } else if (isFresh && i >= orderedPaths.length - protectedCap && freshTailAdded < protectedCap) {
+        backgroundReversed.push(path);
+        freshTailAdded++;
+      }
+    }
+    for (const key of orderedKeys) {
+      this.prefetchedImageKeys.add(key);
+    }
+    const backgroundPaths = backgroundReversed.reverse();
+    const tasks: Promise<void>[] = [];
+    if (priorityPaths.length > 0) tasks.push(this.enqueueImages(priorityPaths, true));
+    if (backgroundPaths.length > 0) tasks.push(this.enqueueImages(backgroundPaths, false));
+    if (tasks.length > 0) await Promise.all(tasks);
   }
 
   async loadDevices(): Promise<void> {
@@ -3103,11 +3334,19 @@ export class AppStore {
     clearTimeout(this.workspaceTimer);
     clearTimeout(this.draftTimer);
     this.workspaceTimer = -1;
+    const canceledQueue = this.imageQueue.splice(0, this.imageQueue.length);
+    for (const queuedTask of canceledQueue) {
+      this.imagePending.delete(queuedTask.pendingKey);
+      this.imageTasks.delete(queuedTask.pendingKey);
+      queuedTask.resolve();
+    }
+    this.resetThreadImageViewport();
     for (const uri of this.imageCache.values()) {
       void fileIo.unlink(uri.slice('file://'.length)).catch(() => {});
     }
     this.imageCache.clear();
     this.imagePending.clear();
+    this.imageTasks.clear();
     this.imageVersion++;
     await draftSaved;
   }

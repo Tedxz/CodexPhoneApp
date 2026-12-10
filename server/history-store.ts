@@ -31,6 +31,7 @@ export class HistoryStore {
   private queue: Promise<void> = Promise.resolve();
   private dirty = new Set<string>();
   private dirtyItemIds = new Map<string, Set<string>>();
+  private keyVersions = new Map<string, number>();
   private timer?: NodeJS.Timeout;
   private closed = false;
   private readonly directory: string;
@@ -134,20 +135,32 @@ export class HistoryStore {
       if (!this.entries.has(file.slice(0, -5)))
         await rm(join(this.directory, file), { force: true }).catch(() => {});
   }
-  private async loadFromDisk(key: string): Promise<Entry | undefined> {
+  private bumpKeyVersion(key: string): number {
+    const next = (this.keyVersions.get(key) ?? 0) + 1;
+    this.keyVersions.set(key, next);
+    return next;
+  }
+  private async loadFromDisk(
+    key: string,
+    expectedVersion: number,
+    minSavedAt = -Infinity,
+  ): Promise<Entry | undefined> {
     const path = join(this.directory, `${key}.json`);
     try {
       const info = await stat(path);
       if (!info.isFile() || info.size > this.limits.entryBytes) return undefined;
       const json = await readFile(path, 'utf8');
+      if (this.closed || (this.keyVersions.get(key) ?? 0) !== expectedVersion) return undefined;
       const value: unknown = JSON.parse(json);
       if (!this.valid(value, key)) return undefined;
+      if (value.savedAt < minSavedAt) return undefined;
       const entry: Entry = {
         ...value,
         snapshot: this.display(value.snapshot, value.savedAt),
       };
       const bytes = Buffer.byteLength(JSON.stringify(entry));
       if (bytes > this.limits.entryBytes) return undefined;
+      if (this.closed || (this.keyVersions.get(key) ?? 0) !== expectedVersion) return undefined;
       this.entries.delete(key);
       this.entries.set(key, entry);
       this.totalBytes += bytes - (this.sizes.get(key) ?? 0);
@@ -161,24 +174,33 @@ export class HistoryStore {
   async get(scope: string, threadId: string): Promise<ThreadSnapshot | undefined> {
     await this.ready;
     const key = keyFor(scope, threadId);
-    let entry = this.materialize(key);
-    if (!entry) {
-      entry = await this.loadFromDisk(key);
-      if (!entry) return;
+    const versionBefore = this.keyVersions.get(key) ?? 0;
+    const initial = this.materialize(key);
+    if (!initial) {
+      await this.loadFromDisk(key, versionBefore);
     } else if (!this.dirty.has(key)) {
+      const initialSavedAt = initial.savedAt;
       try {
         const info = await stat(join(this.directory, `${key}.json`));
-        if (info.isFile() && info.mtimeMs > entry.savedAt + 1) {
-          const reloaded = await this.loadFromDisk(key);
-          if (reloaded && reloaded.savedAt >= entry.savedAt) entry = reloaded;
+        if (
+          (this.keyVersions.get(key) ?? 0) === versionBefore &&
+          !this.dirty.has(key) &&
+          info.isFile() &&
+          info.mtimeMs > initialSavedAt + 1
+        ) {
+          await this.loadFromDisk(key, versionBefore, initialSavedAt);
         }
       } catch {
         /* Keep in-memory entry if disk file was concurrently rotated. */
       }
     }
+    // Always re-read and materialize the authoritative in-memory entry after async disk I/O
+    // so concurrent put / item.updated / item.delta / eviction is never overwritten or desynced.
+    const latest = this.materialize(key);
+    if (!latest) return undefined;
     this.entries.delete(key);
-    this.entries.set(key, entry);
-    return this.display(entry.snapshot, entry.savedAt);
+    this.entries.set(key, latest);
+    return this.display(latest.snapshot, latest.savedAt);
   }
   async put(scope: string, snapshot: ThreadSnapshot): Promise<void> {
     await this.ready;
@@ -210,6 +232,7 @@ export class HistoryStore {
     };
     const bytes = Buffer.byteLength(JSON.stringify(entry));
     if (bytes > this.limits.entryBytes) {
+      this.bumpKeyVersion(key);
       this.entries.delete(key);
       this.totalBytes -= this.sizes.get(key) ?? 0;
       this.sizes.delete(key);
@@ -225,6 +248,7 @@ export class HistoryStore {
   private enforceBounds(): void {
     while (this.entries.size > this.limits.entries || this.totalBytes > this.limits.bytes) {
       const oldest = this.entries.keys().next().value!;
+      this.bumpKeyVersion(oldest);
       this.totalBytes -= this.sizes.get(oldest) ?? 0;
       this.sizes.delete(oldest);
       this.entries.delete(oldest);
@@ -243,6 +267,7 @@ export class HistoryStore {
       return;
     const key = keyFor(scope, snapshot.thread.id),
       savedAt = Date.now();
+    this.bumpKeyVersion(key);
     this.dirtyItemIds.delete(key);
     const entry: Entry = {
       key,
@@ -292,6 +317,7 @@ export class HistoryStore {
         text: entry.snapshot.items[index].text + event.delta,
       };
       const savedAt = Date.now();
+      this.bumpKeyVersion(key);
       entry.savedAt = savedAt;
       entry.snapshot = { ...entry.snapshot, items, cache: { savedAt } };
       this.entries.delete(key);

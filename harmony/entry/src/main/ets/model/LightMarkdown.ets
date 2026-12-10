@@ -9,6 +9,10 @@ export interface MarkdownRun {
 }
 export interface MarkdownCell { runs: MarkdownRun[] }
 export interface MarkdownRow { cells: MarkdownCell[] }
+export interface MarkdownTableLayout {
+  columnWidths: number[];
+  totalWidth: number;
+}
 export interface MarkdownBlock {
   id: string;
   kind: string;
@@ -18,29 +22,35 @@ export interface MarkdownBlock {
   depth: number;
   runs: MarkdownRun[];
   rows: MarkdownRow[];
+  columnWidths: number[];
+  tableWidth: number;
 }
 export function markdownBlockKey(entry: MarkdownBlock): string {
   return `${entry.id}:${entry.kind}:${entry.level}:${entry.depth}:${entry.marker}:${entry.text}`;
 }
 export function markdownTableColumnWidths(rows: MarkdownRow[]): number[] {
   if (rows.length === 0) return [];
-  const count = rows[0].cells.length;
-  const widths: number[] = [];
-  for (let col = 0; col < count; col++) {
-    let maxUnits = 0;
-    for (let r = 0; r < rows.length; r++) {
-      const cell = rows[r].cells[col];
-      if (!cell) continue;
+  const firstRow = rows[0];
+  const count = firstRow.cells.length;
+  const maxUnits: number[] = [];
+  for (let col = 0; col < count; col++) maxUnits.push(0);
+  for (let r = 0; r < rows.length; r++) {
+    const cells = (r === 0 ? firstRow : rows[r]).cells;
+    for (let col = 0; col < count && col < cells.length; col++) {
+      const runs = cells[col].runs;
       let units = 0;
-      for (let i = 0; i < cell.runs.length; i++) {
-        const text = cell.runs[i].text;
+      for (let i = 0; i < runs.length; i++) {
+        const text = runs[i].text;
         for (let k = 0; k < text.length; k++) {
           units += text.charCodeAt(k) > 255 ? 2 : 1;
         }
       }
-      if (units > maxUnits) maxUnits = units;
+      if (units > maxUnits[col]) maxUnits[col] = units;
     }
-    widths.push(Math.max(84, Math.min(240, maxUnits * 8 + 28)));
+  }
+  const widths: number[] = [];
+  for (let col = 0; col < count; col++) {
+    widths.push(Math.max(84, Math.min(240, maxUnits[col] * 8 + 28)));
   }
   return widths;
 }
@@ -48,6 +58,10 @@ export function markdownTableTotalWidth(widths: number[]): number {
   let sum = 0;
   for (let i = 0; i < widths.length; i++) sum += widths[i];
   return sum;
+}
+export function markdownTableLayout(rows: MarkdownRow[]): MarkdownTableLayout {
+  const columnWidths = markdownTableColumnWidths(rows);
+  return { columnWidths, totalWidth: markdownTableTotalWidth(columnWidths) };
 }
 const INLINE_LIMIT: number = 16000;
 const TOKEN_LIMIT: number = 300;
@@ -164,7 +178,8 @@ export function markdownInline(value: string): MarkdownRun[] {
 function block(id: number, kind: string, text: string, level: number = 0,
   marker: string = '', depth: number = 0): MarkdownBlock {
   return { id: id.toString(), kind, text, level, marker, depth,
-    runs: kind === 'code' || kind === 'rule' ? [] : markdownInline(text), rows: [] };
+    runs: kind === 'code' || kind === 'rule' ? [] : markdownInline(text), rows: [],
+    columnWidths: [], tableWidth: 0 };
 }
 function tableCells(value: string): string[] {
   let line = value.trim();
@@ -241,6 +256,9 @@ export function parseMarkdown(value: string): MarkdownBlock[] {
           index++;
         }
         entry.text = lines.slice(start, index).join('\n');
+        const layout = markdownTableLayout(entry.rows);
+        entry.columnWidths = layout.columnWidths;
+        entry.tableWidth = layout.totalWidth;
         result.push(entry); continue;
       }
     }

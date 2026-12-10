@@ -26,9 +26,9 @@ import {
 export struct MessageCard {
   @Prop item: ConversationItem = { id: '', turnId: '', type: '', text: '' };
   @Prop expanded: boolean = false;
-  @State private previewOpen: boolean = false;
-  @State private previewUri: string = '';
-  imageSource: (path: string) => string = (path: string): string => '';
+  imageSource: (path: string) => string = (_path: string): string => '';
+  onPreviewImage: (path: string) => void = (_path: string): void => {};
+  onRequestImage: (path: string) => void = (_path: string): void => {};
   onToggle: (id: string) => void = () => {};
 
   private async copyText(value: string, label: string): Promise<void> {
@@ -57,23 +57,6 @@ export struct MessageCard {
     if (line.startsWith('+') && !line.startsWith('+++')) return DIFF_ADDED_BG;
     if (line.startsWith('-') && !line.startsWith('---')) return DIFF_REMOVED_BG;
     return Color.Transparent;
-  }
-
-  @Builder
-  private imagePreviewSheet() {
-    Column({ space: 12 }) {
-      if (this.previewUri) {
-        Image(this.previewUri)
-          .width('100%')
-          .layoutWeight(1)
-          .objectFit(ImageFit.Contain)
-          .borderRadius(12)
-      }
-    }
-    .width('100%')
-    .height('100%')
-    .padding(16)
-    .justifyContent(FlexAlign.Center)
   }
 
   build() {
@@ -111,16 +94,21 @@ export struct MessageCard {
               .borderRadius(12)
               .accessibilityText(`附图 ${index + 1}，点击放大预览`)
               .onClick(() => {
-                this.previewUri = this.imageSource(path);
-                this.previewOpen = !!this.previewUri;
+                this.onPreviewImage(path);
               })
           } else {
-            Text(`图片附件 ${index + 1}（正在加载或暂不可用）`)
+            Text(`图片附件 ${index + 1}（正在加载或点击重试）`)
               .fontSize(13)
               .fontColor(MUTED)
               .padding(10)
               .backgroundColor(PALE_GREEN)
               .borderRadius(8)
+              .onVisibleAreaChange([0.01], (isVisible: boolean, _currentRatio: number) => {
+                if (isVisible) this.onRequestImage(path);
+              })
+              .onClick(() => {
+                this.onRequestImage(path);
+              })
           }
         }, (path: string, index: number) => `${index}:${path}`)
       }
@@ -130,14 +118,6 @@ export struct MessageCard {
         top: this.item.role === 'user' ? 16 : 12, bottom: this.item.role === 'user' ? 16 : 12 })
       .backgroundColor(this.item.role === 'user' ? PALE_GREEN : Color.Transparent)
       .borderRadius(18)
-      .bindSheet(this.previewOpen, this.imagePreviewSheet(), {
-        height: '85%',
-        title: { title: '图片预览' },
-        onDisappear: () => {
-          this.previewOpen = false;
-          this.previewUri = '';
-        }
-      })
     } else {
       Column({ space: 10 }) {
         Row({ space: 10 }) {
