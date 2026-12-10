@@ -256,27 +256,33 @@ func safeAbsolute(path string) bool {
 }
 
 func (h *host) attach(conn net.Conn, r attachRequest) (*channel, *bridge, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.closed || h.draining {
-		return nil, nil, perr("HOST_DRAINING", "Node Host is preparing an update")
-	}
 	if r.Provider != "agy" || !channelPattern.MatchString(r.Channel) || !safeAbsolute(r.Executable) || !safeAbsolute(r.Cwd) {
 		return nil, nil, perr("INVALID_ARGUMENT", "Invalid ACP channel configuration")
 	}
 	r.Executable = filepath.Clean(r.Executable)
 	r.Cwd = filepath.Clean(r.Cwd)
+
+	h.mu.Lock()
+	if h.closed || h.draining {
+		h.mu.Unlock()
+		return nil, nil, perr("HOST_DRAINING", "Node Host is preparing an update")
+	}
 	if r.Epoch != "" && r.Epoch != h.epoch {
+		h.mu.Unlock()
 		return nil, nil, perr("HOST_EPOCH_CHANGED", "Node Host restarted; synchronize before sending again")
 	}
 	ch := h.channels[r.Channel]
 	if ch == nil {
 		if r.Epoch != "" || r.After != 0 {
+			h.mu.Unlock()
 			return nil, nil, perr("CHANNEL_UNKNOWN", "ACP channel is no longer available")
 		}
 		if len(h.channels) >= h.limits.channels {
+			h.mu.Unlock()
 			return nil, nil, perr("HOST_CAPACITY", "Node Host channel limit reached")
 		}
+		// Release the host lock while spawning the ACP process so slow exec does not stall active channels.
+		h.mu.Unlock()
 		cmd := exec.Command(r.Executable, "acp", "--stdio")
 		cmd.Dir = r.Cwd
 		configureChild(cmd)
@@ -296,31 +302,55 @@ func (h *host) attach(conn net.Conn, r attachRequest) (*channel, *bridge, error)
 			stdout.Close()
 			return nil, nil, perr("AGY_START_FAILED", "Cannot start the configured ACP executable")
 		}
-		ch = &channel{id: r.Channel, executable: r.Executable, cwd: r.Cwd, cmd: cmd, stdin: stdin, processDone: make(chan struct{}), clientRequests: make(map[string]bool), agentRequests: make(map[string]bool), promptSessions: make(map[string]string)}
-		h.channels[ch.id] = ch
+		started := &channel{id: r.Channel, executable: r.Executable, cwd: r.Cwd, cmd: cmd, stdin: stdin, processDone: make(chan struct{}), clientRequests: make(map[string]bool), agentRequests: make(map[string]bool), promptSessions: make(map[string]string)}
 		go func() {
-			h.readAgent(ch, stdout)
+			h.readAgent(started, stdout)
 			_ = cmd.Wait()
-			close(ch.processDone)
-			h.end(ch, perr("AGY_EXITED", "The Host-owned ACP process has ended"))
+			close(started.processDone)
+			h.end(started, perr("AGY_EXITED", "The Host-owned ACP process has ended"))
 		}()
+		h.mu.Lock()
+		if h.closed || h.draining {
+			h.mu.Unlock()
+			started.stop()
+			return nil, nil, perr("HOST_DRAINING", "Node Host is preparing an update")
+		}
+		if h.channels[r.Channel] != nil {
+			h.mu.Unlock()
+			started.stop()
+			return nil, nil, perr("CHANNEL_BUSY", "Existing channels require their original Host epoch")
+		}
+		if len(h.channels) >= h.limits.channels {
+			h.mu.Unlock()
+			started.stop()
+			return nil, nil, perr("HOST_CAPACITY", "Node Host channel limit reached")
+		}
+		h.channels[started.id] = started
+		ch = started
 	} else {
 		if r.Epoch == "" {
+			h.mu.Unlock()
 			return nil, nil, perr("CHANNEL_BUSY", "Existing channels require their original Host epoch")
 		}
 		if ch.executable != r.Executable || ch.cwd != r.Cwd {
+			h.mu.Unlock()
 			return nil, nil, perr("CHANNEL_CONFIG_MISMATCH", "ACP channel configuration changed")
 		}
 		if ch.ended != nil {
-			return nil, nil, ch.ended
+			ended := ch.ended
+			h.mu.Unlock()
+			return nil, nil, ended
 		}
 		if ch.bridge != nil {
+			h.mu.Unlock()
 			return nil, nil, perr("CHANNEL_BUSY", "ACP channel already has an attached client")
 		}
 		if r.After > ch.seq || len(ch.events) > 0 && r.After+1 < ch.events[0].seq || len(ch.events) == 0 && r.After < ch.seq {
+			h.mu.Unlock()
 			return nil, nil, perr("EVENT_GAP", "ACP replay is incomplete; synchronize before sending again")
 		}
 	}
+	defer h.mu.Unlock()
 	b := &bridge{conn: conn, after: r.After, notify: make(chan struct{}, 1), done: make(chan struct{})}
 	ch.bridge = b
 	ch.detachedAt = time.Time{}
@@ -386,29 +416,31 @@ type rpc struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
 }
 
 func parseRPC(data []byte) (rpc, string, error) {
 	var value rpc
-	if len(data) == 0 || data[0] != '{' || !json.Valid(data) || json.Unmarshal(data, &value) != nil {
+	if len(data) == 0 || data[0] != '{' || json.Unmarshal(data, &value) != nil {
 		return value, "", perr("PROTOCOL_ERROR", "Expected an ACP object")
 	}
-	id := string(bytes.TrimSpace(value.ID))
-	if id == "null" {
-		id = ""
+	rawID := string(bytes.TrimSpace(value.ID))
+	if rawID == "" || rawID == "null" {
+		return value, "", nil
 	}
-	if id != "" {
-		var decoded any
-		if json.Unmarshal(value.ID, &decoded) != nil {
-			return value, "", perr("PROTOCOL_ERROR", "Invalid ACP request ID")
-		}
-		switch decoded.(type) {
-		case string, float64:
-		default:
-			return value, "", perr("PROTOCOL_ERROR", "Invalid ACP request ID")
-		}
+	var decoded any
+	if json.Unmarshal(value.ID, &decoded) != nil {
+		return value, "", perr("PROTOCOL_ERROR", "Invalid ACP request ID")
 	}
-	return value, id, nil
+	switch v := decoded.(type) {
+	case string:
+		return value, strconv.Quote(v), nil
+	case float64:
+		return value, strconv.FormatFloat(v, 'g', -1, 64), nil
+	default:
+		return value, "", perr("PROTOCOL_ERROR", "Invalid ACP request ID")
+	}
 }
 
 func (h *host) forward(ch *channel, b *bridge, data []byte) error {
@@ -455,6 +487,10 @@ func (h *host) forward(ch *channel, b *bridge, data []byte) error {
 			}
 			ch.clientRequests[id] = true
 		} else {
+			if len(bytes.TrimSpace(value.Result)) == 0 && len(bytes.TrimSpace(value.Error)) == 0 {
+				h.mu.Unlock()
+				return perr("PROTOCOL_ERROR", "ACP response requires result or error")
+			}
 			if !ch.agentRequests[id] {
 				h.mu.Unlock()
 				return perr("PROTOCOL_ERROR", "ACP response is no longer pending")
@@ -536,16 +572,28 @@ func (h *host) output(ch *channel, data []byte) error {
 		h.evictLocked(ch)
 	}
 	for h.cacheBytes > h.limits.totalBytes {
-		var oldest *channel
+		var safeOldest, anyOldest *channel
 		for _, candidate := range h.channels {
-			if len(candidate.events) > 0 && (oldest == nil || candidate.events[0].order < oldest.events[0].order) {
-				oldest = candidate
+			if len(candidate.events) == 0 {
+				continue
+			}
+			if anyOldest == nil || candidate.events[0].order < anyOldest.events[0].order {
+				anyOldest = candidate
+			}
+			if candidate.bridge == nil || candidate.events[0].seq <= candidate.bridge.after {
+				if safeOldest == nil || candidate.events[0].order < safeOldest.events[0].order {
+					safeOldest = candidate
+				}
 			}
 		}
-		if oldest == nil {
+		victim := safeOldest
+		if victim == nil {
+			victim = anyOldest
+		}
+		if victim == nil {
 			break
 		}
-		h.evictLocked(oldest)
+		h.evictLocked(victim)
 	}
 	if ch.bridge != nil {
 		select {
@@ -560,6 +608,13 @@ func (h *host) evictLocked(ch *channel) {
 	size := len(ch.events[0].data)
 	ch.events[0] = event{}
 	ch.events = ch.events[1:]
+	if len(ch.events) == 0 {
+		ch.events = nil
+	} else if cap(ch.events) > 64 && len(ch.events)*2 < cap(ch.events) {
+		compacted := make([]event, len(ch.events))
+		copy(compacted, ch.events)
+		ch.events = compacted
+	}
 	ch.bytes -= size
 	h.cacheBytes -= size
 }
@@ -621,7 +676,9 @@ func (h *host) reap(now time.Time) {
 	h.mu.Lock()
 	var stop []*channel
 	for id, ch := range h.channels {
-		if ch.bridge == nil && len(ch.clientRequests) == 0 && len(ch.agentRequests) == 0 && ch.pendingWrites == 0 && !ch.detachedAt.IsZero() && now.Sub(ch.detachedAt) >= h.limits.idleTTL {
+		endedOffline := ch.bridge == nil && ch.ended != nil && ch.pendingWrites == 0
+		idleExpired := ch.bridge == nil && len(ch.clientRequests) == 0 && len(ch.agentRequests) == 0 && ch.pendingWrites == 0 && !ch.detachedAt.IsZero() && now.Sub(ch.detachedAt) >= h.limits.idleTTL
+		if endedOffline || idleExpired {
 			delete(h.channels, id)
 			h.cacheBytes -= ch.bytes
 			ch.events = nil

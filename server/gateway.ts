@@ -1,8 +1,8 @@
 import { createServer as httpServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
-import { readFileSync, existsSync, statSync, realpathSync, watch } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { resolve, extname, sep } from 'node:path';
+import { readFileSync, watch } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Config } from './config.js';
@@ -16,6 +16,15 @@ import { HistoryStore } from './history-store.js';
 import { CatalogCache } from './catalog-cache.js';
 import { historyPreview, historyReply } from './history-reply.js';
 import { creationProjects, manualWorkspacePath } from './creation-projects.js';
+import {
+  HttpError,
+  decodePathParam,
+  object,
+  readBody as body,
+  serveStaticAsset,
+  settings,
+  text,
+} from './gateway/http-utils.js';
 import { diagnosticOperation, utf8Bytes } from '../shared/diagnostics.js';
 import type {
   ConversationItem,
@@ -23,50 +32,10 @@ import type {
   Device,
   GatewayEvent,
   RequestAnswer,
-  SessionSettings,
   ThreadSnapshot,
   TargetSummary,
 } from '../shared/protocol.js';
 
-class HttpError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-    public code = 'BAD_REQUEST',
-  ) {
-    super(message);
-  }
-}
-function text(value: unknown, name: string, max = 200): string {
-  if (typeof value !== 'string' || !value || value.length > max)
-    throw new HttpError(400, `${name} 无效`);
-  return value;
-}
-function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value))
-    throw new HttpError(400, '无效的请求对象');
-  return value as Record<string, unknown>;
-}
-function settings(value: Record<string, unknown>): SessionSettings {
-  if (value.mode !== undefined && !['default', 'plan'].includes(String(value.mode)))
-    throw new HttpError(400, '无效的会话模式');
-  return {
-    ...(value.model !== undefined ? { model: text(value.model, '模型') } : {}),
-    ...(value.effort !== undefined ? { effort: text(value.effort, '推理强度', 30) } : {}),
-    ...(value.mode !== undefined ? { mode: value.mode as SessionSettings['mode'] } : {}),
-  };
-}
-async function body(req: IncomingMessage, max: number): Promise<Buffer> {
-  if (Number(req.headers['content-length'] || 0) > max) throw new HttpError(413, '请求内容过大');
-  let size = 0;
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) {
-    size += chunk.length;
-    if (size > max) throw new HttpError(413, '请求内容过大');
-    chunks.push(Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
 export function createGateway(
   config: Config,
   backend: BackendAdapter | Pick<TargetManager, 'all' | 'get' | 'close'>,
@@ -287,6 +256,7 @@ export function createGateway(
       "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     );
     try {
+      if (closing) throw new HttpError(503, '网关正在关闭，请稍后重试', 'GATEWAY_CLOSING');
       validateOrigin(req);
       const url = new URL(req.url || '/', config.publicUrl);
       let path = url.pathname;
@@ -400,7 +370,7 @@ export function createGateway(
         ) {
           const cached = await historyStore.get(
             cacheScopes.get(target.id)!,
-            decodeURIComponent(previewMatch[1]),
+            decodePathParam(previewMatch[1], '会话 ID'),
           );
           if (cached) return json(res, 200, legacy ? legacySnapshot(cached) : cached);
         }
@@ -484,7 +454,7 @@ export function createGateway(
           return json(res, 200, historyReply(preview, input.history));
         }
         if (threadMatch && method === 'GET') {
-          const id = decodeURIComponent(threadMatch[1]);
+          const id = decodePathParam(threadMatch[1], '会话 ID');
           const cursor = url.searchParams.get('cursor') || undefined;
           const snapshot =
             !cursor && url.searchParams.get('force') === '1' && codex.refreshSnapshot
@@ -503,7 +473,7 @@ export function createGateway(
           return json(
             res,
             200,
-            await codex.permissionOptions(decodeURIComponent(permissionOptionsMatch[1])),
+            await codex.permissionOptions(decodePathParam(permissionOptionsMatch[1], '会话 ID')),
           );
         if (path === '/api/v1/rate-limits' && method === 'GET')
           return json(res, 200, await codex.rateLimits());
@@ -520,8 +490,15 @@ export function createGateway(
         if (imageMatch && method === 'GET') {
           const image = uploads.get(imageMatch[1]);
           if (!image) throw new HttpError(404, '图片不存在');
+          let content: Buffer;
+          try {
+            content = await readFile(image.path);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+              throw new HttpError(404, '图片不存在');
+            throw error;
+          }
           res.setHeader('Content-Type', image.mime);
-          const content = readFileSync(image.path);
           responseBytes = content.length;
           res.end(content);
           return;
@@ -529,32 +506,7 @@ export function createGateway(
         throw new HttpError(404, '接口不存在', 'NOT_FOUND');
       }
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, '不支持此方法');
-      const root = resolve('dist');
-      const file = resolve(root, '.' + decodeURIComponent(path));
-      if (file !== root && !file.startsWith(root + sep)) throw new HttpError(404, '页面不存在');
-      const target =
-        existsSync(file) && statSync(file).isFile()
-          ? file
-          : path.includes('.')
-            ? null
-            : resolve(root, 'index.html');
-      if (!target || !existsSync(target))
-        throw new HttpError(404, '网页尚未构建，请运行 npm run build');
-      if (!realpathSync(target).startsWith(realpathSync(root) + sep))
-        throw new HttpError(404, '页面不存在');
-      const mime: Record<string, string> = {
-        '.html': 'text/html; charset=utf-8',
-        '.js': 'text/javascript; charset=utf-8',
-        '.css': 'text/css; charset=utf-8',
-        '.svg': 'image/svg+xml',
-        '.png': 'image/png',
-        '.ico': 'image/x-icon',
-        '.webmanifest': 'application/manifest+json',
-      };
-      res.setHeader('Content-Type', mime[extname(target)] || 'application/octet-stream');
-      const content = method === 'HEAD' ? undefined : readFileSync(target);
-      responseBytes = content?.length ?? 0;
-      res.end(content);
+      responseBytes = await serveStaticAsset(path, method, res);
     } catch (error) {
       if (res.headersSent) {
         res.end();
@@ -608,13 +560,14 @@ export function createGateway(
     let upgradeDevice: Device | undefined;
     let upgradeTarget: TargetRuntime | undefined;
     try {
+      if (closing) throw new HttpError(503, '网关正在关闭');
       validateOrigin(req, true);
       const device = deviceFor(req);
       upgradeDevice = device;
       const targetMatch = /^\/api\/v1\/targets\/([^/]+)\/ws$/.exec(req.url || '');
       const legacy = req.url === '/api/v1/ws';
       if (!legacy && !targetMatch) throw new HttpError(404, 'Not found');
-      const target = targetFor(legacy ? 'local' : decodeURIComponent(targetMatch![1]));
+      const target = targetFor(legacy ? 'local' : decodePathParam(targetMatch![1], '目标机器', 64));
       upgradeTarget = target;
       const token = sessionToken(req.headers.cookie)!;
       if (clients.size >= 12) throw new HttpError(429, '连接数过多');
@@ -1003,10 +956,10 @@ export function createGateway(
       for (const { target, onEvent } of listeners) target.codex.off('event', onEvent);
       for (const ws of clients.keys()) ws.terminate();
       diagnostics.clear();
-      wss.close();
+      await new Promise<void>((resolve) => wss.close(() => resolve()));
+      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
       await targets.close();
       await Promise.all([historyStore.close(), catalogs.flush()]);
-      if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
 }

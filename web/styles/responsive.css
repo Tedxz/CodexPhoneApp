@@ -1,0 +1,388 @@
+@media (min-width: 1600px) {
+  .sidebar {
+    width: 326px;
+    flex-basis: 326px;
+    padding-right: 22px;
+    padding-left: 22px;
+  }
+}
+@media (max-width: 1050px) and (min-width: 701px) {
+  .sidebar {
+    width: 255px;
+    flex-basis: 255px;
+    padding-left: 11px;
+    padding-right: 11px;
+  }
+  .conversation-header {
+    padding-left: 24px;
+    padding-right: 24px;
+  }
+  .timeline-region {
+    --timeline-inline: 24px;
+  }
+  .composer {
+    margin-left: 20px;
+    margin-right: 20px;
+  }
+  .settings-row {
+    gap: 5px;
+  }
+  .settings-row select {
+    max-width: 115px;
+  }
+  .connection-pill {
+    font-size: 10px;
+    padding: 6px 9px;
+  }
+}
+@media (max-width: 700px) {
+  .app-shell {
+    min-height: 0;
+  }
+  .sidebar {
+    width: 100%;
+    flex: 1 1 100%;
+    padding: calc(25px + env(safe-area-inset-top)) 20px calc(18px + env(safe-area-inset-bottom));
+  }
+  .sidebar-head {
+    padding: 0 4px;
+  }
+  .brand {
+    font-size: 23px;
+    gap: 13px;
+  }
+  .brand-mark {
+    width: 43px;
+    height: 43px;
+    border-radius: 13px;
+  }
+  .brand small {
+    font-size: 10px;
+  }
+  .new-thread {
+    min-height: 47px;
+    margin-top: 27px;
+    font-size: 14px;
+    border-radius: 11px;
+  }
+  .search {
+    margin-left: 4px;
+    margin-right: 4px;
+    padding: 13px;
+  }
+  .search input,
+  input.search {
+    font-size: 16px;
+  }
+  input.search {
+    width: calc(100% - 8px);
+  }
+  .thread-card {
+    border-radius: 12px;
+    margin-bottom: 5px;
+  }
+  .thread-title {
+    font-size: 14px;
+    margin-bottom: 0;
+  }
+  .thread-preview {
+    font-size: 12px;
+  }
+  .thread-time {
+    font-size: 10px;
+  }
+  .sidebar-foot {
+    padding-top: 12px;
+  }
+  .main-panel {
+    display: none;
+  }
+  .app-shell.chat-open .sidebar {
+    display: none;
+  }
+  .app-shell.chat-open .main-panel {
+    display: flex;
+  }
+  .mobile-only,
+  .back-button {
+    display: inline-flex;
+  }
+  .desktop-only {
+    display: none !important;
+  }
+  .conversation-header {
+    min-height: calc(73px + env(safe-area-inset-top));
+    padding: calc(12px + env(safe-area-inset-top)) 13px 12px 8px;
+    gap: 6px;
+  }
+  .header-title h1 {
+    font-size: 14px;
+    margin-bottom: 5px;
+  }
+  .header-title > strong {
+    font-size: 13px;
+    margin-bottom: 5px;
+  }
+  .conversation-name {
+    margin-bottom: 5px;
+  }
+  .conversation-name > strong {
+    font-size: 13px;
+  }
+  .header-title > span {
+    font-size: 9px;
+  }
+  .header-title p,
+  .header-title small {
+    font-size: 10px;
+  }
+  .header-actions {
+    gap: 3px;
+  }
+  .header-actions .connection-pill {
+    font-size: 9px;
+    padding: 5px 7px;
+    gap: 5px;
+  }
+  .header-actions .icon-button {
+    min-width: 33px;
+    padding: 5px;
+  }
+  .icon-button {
+    min-height: 38px;
+  }
+  .back-button {
+    color: #6f805e;
+    flex-shrink: 0;
+  }
+  .error-banner,
+  .notice,
+  .connecting {
+    margin: 10px 13px 0;
+    padding: 10px 12px;
+    font-size: 11px;
+    border-radius: 8px;
+  }
+  .timeline-region {
+    --timeline-inline: 18px;
+  }
+  .timeline {
+    padding: 23px var(--timeline-inline) 13px;
+  }
+  .read-only-banner {
+    margin: 10px 13px 0;
+    padding: 10px 12px;
+    gap: 8px;
+    font-size: 11px;
+  }
+  .message {
+    font-size: 14px;
+    margin-bottom: 25px;
+  }
+  .message.user {
+    margin-left: 7%;
+  }
+  .message.user .message-body {
+    padding: 12px 14px;
+  }
+  .message.assistant {
+    padding-right: 0;
+  }
+  .message-meta {
+    font-size: 10px;
+  }
+  .markdown pre {
+    margin-left: -3px;
+    margin-right: -3px;
+    padding: 13px;
+    font-size: 11px;
+  }
+  .markdown h1 {
+    font-size: 22px;
+  }
+  .markdown h2 {
+    font-size: 18px;
+  }
+  .markdown h3 {
+    font-size: 16px;
+  }
+  .composer {
+    margin: 0 10px calc(10px + env(safe-area-inset-bottom));
+    padding: 9px 10px 9px;
+    border-radius: 13px;
+  }
+  .composer textarea {
+    font-size: 16px;
+    min-height: 68px;
+    max-height: 130px;
+    padding: 5px 4px;
+    resize: none;
+  }
+  .composer-tools {
+    margin-top: 4px;
+    gap: 5px;
+  }
+  .composer-model-button {
+    padding: 6px 7px;
+    gap: 5px;
+    font-size: 10px;
+  }
+  .composer-caption {
+    font-size: 8px;
+    margin-top: 5px;
+  }
+  .composer-tools > span {
+    display: none;
+  }
+  .settings-row {
+    gap: 5px;
+  }
+  .settings-row label {
+    font-size: 9px;
+  }
+  .settings-row select {
+    max-width: 120px;
+    font-size: 10px;
+    min-height: 29px;
+    padding: 4px 6px;
+  }
+  .input-actions {
+    gap: 2px;
+  }
+  .input-actions .danger {
+    min-height: 34px;
+    padding: 7px 9px;
+    font-size: 10px;
+  }
+  .pending-card {
+    padding: 16px;
+    border-radius: 10px;
+  }
+  .question input:not([type='radio']):not([type='checkbox']),
+  .question textarea {
+    font-size: 16px;
+  }
+  .empty-state {
+    padding: 30px 25px;
+  }
+  .empty-state h1 {
+    font-size: 27px;
+  }
+  .empty-state p {
+    font-size: 13px;
+  }
+  .hero-mark {
+    width: 68px;
+    height: 68px;
+    border-radius: 22px;
+  }
+  .modal-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .modal {
+    max-height: calc(100dvh - 35px - env(safe-area-inset-top));
+    border-radius: 20px 20px 0 0;
+    max-width: none;
+    padding: 23px 23px calc(26px + env(safe-area-inset-bottom));
+  }
+  .modal-head {
+    margin-bottom: 20px;
+  }
+  .modal-head h2 {
+    font-size: 20px;
+  }
+  .form-field input,
+  .form-field select,
+  .form-field textarea {
+    font-size: 16px;
+  }
+  .modal-actions {
+    margin-top: 25px;
+  }
+  .modal-actions > button {
+    flex: 1;
+    min-height: 44px;
+  }
+  .pair-shell {
+    display: flex;
+    flex-direction: column;
+  }
+  .pair-intro {
+    padding: calc(35px + env(safe-area-inset-top)) 30px 35px;
+    min-height: 300px;
+  }
+  .pair-logo {
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    margin-bottom: 30px;
+  }
+  .pair-intro .eyebrow {
+    font-size: 9px;
+    margin-bottom: 14px;
+  }
+  .pair-intro .brand {
+    margin-bottom: 30px;
+    font-size: 19px;
+  }
+  .pair-intro .brand-mark {
+    width: 36px;
+    height: 36px;
+    border-radius: 11px;
+    font-size: 20px;
+  }
+  .pair-intro h1 {
+    font-size: 31px;
+    line-height: 1.45;
+    margin-bottom: 13px;
+  }
+  .pair-intro .subtitle,
+  .pair-intro > p {
+    font-size: 12px;
+    max-width: 280px;
+    margin-bottom: 0;
+  }
+  .pair-badge {
+    margin-top: 17px;
+    font-size: 9px;
+    padding: 6px 10px;
+  }
+  .pair-card {
+    max-width: 450px;
+    padding: 32px 30px calc(30px + env(safe-area-inset-bottom));
+  }
+  .pair-card h2 {
+    font-size: 23px;
+  }
+  .pair-card .subtitle {
+    margin-bottom: 25px;
+    font-size: 12px;
+  }
+  .pair-card .pair-logo {
+    display: none;
+  }
+  .pair-card .form-field {
+    margin-bottom: 18px;
+  }
+  .pair-footer {
+    font-size: 10px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+@media (max-width: 700px) {
+  .sync-status {
+    padding: 0 14px;
+  }
+  .async-question-dock {
+    padding: 0 18px;
+  }
+}

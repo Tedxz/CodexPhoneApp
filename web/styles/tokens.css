@@ -1,0 +1,27 @@
+:root {
+  font-family:
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', sans-serif;
+  color: var(--ink);
+  background: var(--bg-canvas);
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+
+  /* Core semantic palette tokens */
+  --ink: #26362e;
+  --muted: #7a847a;
+  --accent: #357b60;
+  --accent-strong: #2c6851;
+  --accent-soft: #eef5f0;
+  --line: #e5e9df;
+  --line-subtle: #e0e6d8;
+  --surface: #fffefa;
+  --bg-canvas: #f6f7f2;
+  --bg-sidebar: #f0f3ea;
+  --status-danger: #9f332c;
+  --status-danger-bg: #fff2f0;
+  --status-warn: #8a5a14;
+  --status-warn-bg: #fff9e8;
+  --content-max-width: 850px;
+}

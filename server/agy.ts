@@ -4,6 +4,11 @@ import { readFile, stat } from 'node:fs/promises';
 import type { BackendAdapter, HistoryReadOptions } from './backend.js';
 import { StdioAcpTransport, type AcpTransport } from './acp.js';
 import { CodexError } from './errors.js';
+import {
+  AGY_EFFORT_CONFIG_IDS,
+  parseAgyFormQuestions,
+  validateAgyFormAnswers,
+} from './agy/schema-form.js';
 import { associateAgyQuota } from './agy-quota.js';
 import { isAgyPreviewSessionId } from './agy-previews.js';
 import { userMessagePreview } from './thread-preview.js';
@@ -568,7 +573,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private setPreview(session: Session, text: string): void {
     const preview = userMessagePreview(/^(?:\s*\[图片\])+\s*$/.test(text) ? '[图片]' : text);
     session.previewRevision++;
-    session.previewReadAt = Date.now();
+    session.previewReadAt = this.now();
     this.previewQueue.delete(session.thread.id);
     if (preview === session.thread.preview) return;
     session.thread.preview = preview;
@@ -593,12 +598,12 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.loading ||
         session.mutating ||
         session.promptCount ||
-        Date.now() - session.previewReadAt < 30_000 ||
+        this.now() - session.previewReadAt < 30_000 ||
         this.previewQueue.has(session.thread.id)
       )
         continue;
       if (this.previewQueue.size >= 200) break;
-      session.previewReadAt = Date.now();
+      session.previewReadAt = this.now();
       this.previewQueue.set(session.thread.id, { session, revision: session.previewRevision });
     }
     if (!this.previewQueue.size || this.previewRead) return;
@@ -1044,11 +1049,12 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     // committed changes; active prompts/approvals retain their existing guard.
     if (options?.waitForHistoryCheck && !cursor) await session.historyCheck;
     // A completed background check may start replay between the resolved cache
-    // read above and this continuation. Never expose the replay's partial map.
+    // read above and this continuation, or LRU room-making may evict it.
     if (this.loads.has(threadId)) await this.loads.get(threadId);
+    const active = session.loaded ? session : await this.load(threadId);
     // Existing clients refresh the usage sheet through a conversation reload.
     if (!cursor && this.options.loadRateLimits) void this.rateLimits().catch(() => {});
-    return this.view(session, cursor);
+    return this.view(active, cursor);
   }
   async subscribe(threadId: string, _retryWrite = false): Promise<ThreadSnapshot> {
     const session = await this.load(threadId);
@@ -1073,7 +1079,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     const session = this.session(id, {
       cwd: input.cwd,
       title: '新 Antigravity 会话',
-      updatedAt: Date.now(),
+      updatedAt: this.now(),
     });
     session.thread.isSubagent = false;
     session.thread.status = 'idle';
@@ -1109,14 +1115,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.settings.model = option.currentValue;
         session.thread.model = option.currentValue;
       }
-      if (
-        option.id === 'thought_level' ||
-        option.id === 'thinking_level' ||
-        option.id === 'thinkingLevel' ||
-        option.id === 'effort' ||
-        option.id === 'reasoning_effort'
-      )
-        session.settings.effort = option.currentValue;
+      if (AGY_EFFORT_CONFIG_IDS.has(str(option.id))) session.settings.effort = option.currentValue;
       if (option.category === 'mode' || option.id === 'mode')
         session.currentMode = option.currentValue;
     }
@@ -1145,13 +1144,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           ? o.category === 'model' || o.id === 'model'
           : key === 'mode'
             ? o.category === 'mode' || o.id === 'mode'
-            : [
-                'thought_level',
-                'thinking_level',
-                'thinkingLevel',
-                'effort',
-                'reasoning_effort',
-              ].includes(str(o.id)),
+            : AGY_EFFORT_CONFIG_IDS.has(str(o.id)),
       );
       assertAuthorized?.();
       if (generation !== this.generation)
@@ -1185,11 +1178,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     for (const session of this.sessions.values()) {
       if (!session.loaded) continue;
       const model = session.config.find((o) => o.category === 'model' || o.id === 'model');
-      const effort = session.config.find((o) =>
-        ['thought_level', 'thinking_level', 'thinkingLevel', 'effort', 'reasoning_effort'].includes(
-          str(o.id),
-        ),
-      );
+      const effort = session.config.find((o) => AGY_EFFORT_CONFIG_IDS.has(str(o.id)));
       if (!model) continue;
       for (const option of this.choices(model)) {
         const id = str(option.value);
@@ -1215,7 +1204,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     const result = this.sessionModels();
     if (result.length) return result;
     if (!this.options.loadModels) return [];
-    if (this.modelCache && Date.now() - this.modelCache.at < 60_000)
+    if (this.modelCache && this.now() - this.modelCache.at < 60_000)
       return structuredClone(this.modelCache.value);
     if (this.modelRead) return this.modelRead;
     const generation = this.generation;
@@ -1224,7 +1213,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       .then((value) => {
         if (generation !== this.generation)
           throw new CodexError('DISCONNECTED', 'agy 连接已变化，模型列表待刷新');
-        this.modelCache = { at: Date.now(), value: structuredClone(value) };
+        this.modelCache = { at: this.now(), value: structuredClone(value) };
         return value;
       })
       .finally(() => {
@@ -1255,9 +1244,9 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     const cached = this.rateLimitCache;
     if (
       cached &&
-      Date.now() - cached.at < 30_000 &&
+      this.now() - cached.at < 30_000 &&
       !cached.data.buckets.some(
-        (b) => b.weekly?.resetsAt !== undefined && b.weekly.resetsAt <= Date.now(),
+        (b) => b.weekly?.resetsAt !== undefined && b.weekly.resetsAt <= this.now(),
       )
     ) {
       const snapshot = associateAgyQuota(cached.data, [...cached.models, ...this.sessionModels()]);
@@ -1281,7 +1270,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         }
         if (generation !== this.generation || !this._connection.connected)
           return unavailable('连接已变化，Antigravity 周额度待刷新');
-        this.rateLimitCache = { at: Date.now(), data: structuredClone(data), models };
+        this.rateLimitCache = { at: this.now(), data: structuredClone(data), models };
         const snapshot = associateAgyQuota(data, [...models, ...this.sessionModels()]);
         this.event({ type: 'rateLimits.updated', rateLimits: structuredClone(snapshot) });
         return snapshot;
@@ -1471,7 +1460,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         text:
           input.text +
           (input.imagePaths?.length ? `\n[附加 ${input.imagePaths.length} 张图片]` : ''),
-        createdAt: Date.now(),
+        createdAt: this.now(),
         delivery: 'sending',
         status: 'sending',
         ...(input.imagePaths?.length ? { images: [...input.imagePaths] } : {}),
@@ -1509,7 +1498,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         if (previous.text === input.text) previous.echoAllowed = receipt.echoAllowed = false;
       session.thread.activeTurnId = turnId;
       session.thread.status = 'active';
-      session.thread.updatedAt = Date.now();
+      session.thread.updatedAt = this.now();
       session.promptCount++;
       session.streamKey = undefined;
       session.streamType = undefined;
@@ -1533,7 +1522,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           );
           if (Object.keys(last).length) {
             session.metadata = {
-              tokenUsage: { ...session.metadata?.tokenUsage, updatedAt: Date.now(), turnId, last },
+              tokenUsage: { ...session.metadata?.tokenUsage, updatedAt: this.now(), turnId, last },
             };
             this.event(
               {
@@ -1574,7 +1563,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
             type: 'turnStatus',
             text: `${receipt.confirmed ? '本轮执行失败' : '发送请求失败'}：${errorMessage(error)}；请核对结果${receipt.confirmed ? '' : `\n\n${item.text}`}`,
             status: 'failed',
-            createdAt: Date.now(),
+            createdAt: this.now(),
           });
           if (!session.promptCount) this.finish(session, turnId, 'failed');
         },
@@ -1614,8 +1603,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   ): void {
     session.thread.status = status === 'failed' ? 'systemError' : 'idle';
     delete session.thread.activeTurnId;
-    session.thread.updatedAt = Date.now();
-    session.thread.lastActivityAt = Date.now();
+    session.thread.updatedAt = this.now();
+    session.thread.lastActivityAt = this.now();
     session.streamKey = undefined;
     session.streamType = undefined;
     this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
@@ -1687,7 +1676,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.metadata = {
           tokenUsage: {
             ...session.metadata?.tokenUsage,
-            updatedAt: Date.now(),
+            updatedAt: this.now(),
             ...(used !== undefined ? { contextUsedTokens: used } : {}),
             ...(size !== undefined ? { contextWindow: size } : {}),
             ...(used !== undefined && size !== undefined
@@ -1772,7 +1761,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           ? {}
           : { role: kind === 'user_message_chunk' ? ('user' as const) : ('assistant' as const) }),
         text: (prior?.text ?? '') + text,
-        ...(!session.loading ? { createdAt: prior?.createdAt ?? Date.now() } : {}),
+        ...(!session.loading ? { createdAt: prior?.createdAt ?? this.now() } : {}),
       };
       this.put(session, item);
       if (kind === 'user_message_chunk' && !session.loading) this.setPreview(session, item.text);
@@ -1820,7 +1809,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         type,
         text: detail || prior?.text || '工具调用',
         status: str(update.status, prior?.status ?? 'pending'),
-        ...(!session.loading ? { createdAt: prior?.createdAt ?? Date.now() } : {}),
+        ...(!session.loading ? { createdAt: prior?.createdAt ?? this.now() } : {}),
       });
     } else if (kind === 'plan') {
       session.streamKey = undefined;
@@ -1927,68 +1916,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     this.event({ type: 'request.pending', request: { ...request } }, session);
   }
   private formQuestions(params: Obj): InputQuestion[] | undefined {
-    if (params.mode !== 'form') return undefined;
-    const schema = obj(params.requestedSchema);
-    if (
-      schema.type !== 'object' ||
-      !schema.properties ||
-      typeof schema.properties !== 'object' ||
-      Array.isArray(schema.properties)
-    )
-      return undefined;
-    const properties = obj(schema.properties),
-      required = arr(schema.required);
-    if (
-      Object.keys(properties).length > 30 ||
-      required.some((k) => typeof k !== 'string' || !Object.hasOwn(properties, k))
-    )
-      return undefined;
-    const questions: InputQuestion[] = [];
-    for (const [id, raw] of Object.entries(properties)) {
-      const p = obj(raw);
-      const supported = new Set([
-        'type',
-        'title',
-        'description',
-        'default',
-        'enum',
-        'enumNames',
-        'minLength',
-        'maxLength',
-        'minimum',
-        'maximum',
-      ]);
-      if (
-        Object.keys(p).some((key) => !supported.has(key)) ||
-        !['string', 'boolean', 'number', 'integer'].includes(str(p.type)) ||
-        p.format === 'password' ||
-        p.writeOnly === true ||
-        p.pattern !== undefined ||
-        p.oneOf !== undefined ||
-        p.anyOf !== undefined
-      )
-        return undefined;
-      if (
-        p.enum !== undefined &&
-        (!Array.isArray(p.enum) || p.enum.length > 50 || p.enum.some((v) => typeof v !== 'string'))
-      )
-        return undefined;
-      const options =
-        p.type === 'boolean'
-          ? [{ label: 'true' }, { label: 'false' }]
-          : arr(p.enum).map((value, index) => ({
-              label: String(value),
-              ...(typeof arr(p.enumNames)[index] === 'string'
-                ? { description: String(arr(p.enumNames)[index]) }
-                : {}),
-            }));
-      questions.push({
-        id,
-        question: str(p.title, id) + (p.description ? `\n${str(p.description)}` : ''),
-        ...(options.length ? { options } : {}),
-      });
-    }
-    return questions;
+    return parseAgyFormQuestions(params);
   }
   async respond(requestId: string, answer: RequestAnswer): Promise<unknown> {
     const approval = this.approvals.get(requestId);
@@ -2016,47 +1944,10 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     else {
       if (approval.request.kind === 'unsupported')
         throw new CodexError('INVALID_ANSWER', '当前表单无法在手机端提交');
-      const schema = obj(approval.params.requestedSchema),
-        props = obj(schema.properties),
-        content: Obj = Object.create(null) as Obj;
-      if (Object.keys(answer.answers ?? {}).some((k) => !Object.hasOwn(props, k)))
-        throw new CodexError('INVALID_ANSWER', '回答包含未知问题');
-      for (const [id, raw] of Object.entries(props)) {
-        const p = obj(raw),
-          values = answer.answers?.[id];
-        if (!values?.length) {
-          if (arr(schema.required).includes(id))
-            throw new CodexError('INVALID_ANSWER', '请回答所有必填问题');
-          else continue;
-        }
-        if (values.length !== 1) throw new CodexError('INVALID_ANSWER', '每个问题只接受一个回答');
-        const v = values[0];
-        if (p.type === 'boolean') {
-          if (!['true', 'false'].includes(v))
-            throw new CodexError('INVALID_ANSWER', '布尔回答格式无效');
-          content[id] = v === 'true';
-        } else if (p.type === 'number' || p.type === 'integer') {
-          const number = Number(v);
-          if (
-            !v.trim() ||
-            !Number.isFinite(number) ||
-            (p.type === 'integer' && !Number.isInteger(number)) ||
-            (typeof p.minimum === 'number' && number < p.minimum) ||
-            (typeof p.maximum === 'number' && number > p.maximum)
-          )
-            throw new CodexError('INVALID_ANSWER', '数字回答超出允许范围');
-          content[id] = number;
-        } else {
-          if (
-            (Array.isArray(p.enum) && !p.enum.includes(v)) ||
-            (typeof p.minLength === 'number' && v.length < p.minLength) ||
-            (typeof p.maxLength === 'number' && v.length > p.maxLength)
-          )
-            throw new CodexError('INVALID_ANSWER', '回答不符合选项或长度要求');
-          content[id] = v;
-        }
-      }
-      result = { action: 'accept', content };
+      result = {
+        action: 'accept',
+        content: validateAgyFormAnswers(approval.params.requestedSchema, answer),
+      };
     }
     approval.request.responding = true;
     this.event(
@@ -2073,7 +1964,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         this.sessions.get(approval.request.threadId),
       );
       return { sent: true };
-    } catch {
+    } catch (error) {
+      if (error instanceof CodexError && error.code === 'OUTCOME_UNKNOWN') throw error;
       throw new CodexError('OUTCOME_UNKNOWN', '审批回复传输中断，结果待确认，不会自动重发');
     }
   }

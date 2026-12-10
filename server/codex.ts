@@ -6,7 +6,24 @@ import { normalizeRateLimits } from './rate-limits.js';
 import { guardianActionDetail, guardianDeniedEvent } from './guardian.js';
 import { isMcpConfirmation, mcpConfirmationDetail } from './mcp-elicitation.js';
 import { BackendError, CodexError, normalizeThreadName } from './errors.js';
-import { parseQuestionReply } from './validators.js';
+import {
+  array,
+  asyncQuestionReply,
+  asyncQuestions,
+  emptyCwdCursorPrefix,
+  isAcceptedUserItem,
+  itemTimestamp,
+  json,
+  knownEfforts,
+  readCursorPrefix,
+  record,
+  rpcKey,
+  source,
+  status,
+  str,
+  type ObjectValue,
+  type RpcId,
+} from './codex/protocol-helpers.js';
 export { BackendError, CodexError, normalizeThreadName };
 import {
   allowedPermissionProfiles,
@@ -35,8 +52,6 @@ import type {
 
 // Wire names/shapes are pinned to codex app-server 0.162.1 generated TypeScript.
 // Keep that protocol behind this adapter; the browser never receives raw RPC.
-type ObjectValue = Record<string, unknown>;
-type RpcId = string | number;
 export interface CodexSocket {
   on(event: string, listener: (...args: any[]) => void): unknown;
   send(data: string, callback?: (error?: Error) => void): unknown;
@@ -113,65 +128,6 @@ interface PreviewRead {
   promise: Promise<void>;
   done(): void;
 }
-const record = (v: unknown): ObjectValue =>
-  v && typeof v === 'object' && !Array.isArray(v) ? (v as ObjectValue) : {};
-const array = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
-const str = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
-const json = (v: unknown): string =>
-  typeof v === 'string' ? v : v == null ? '' : JSON.stringify(v, null, 2);
-const status = (v: unknown): ThreadSummary['status'] =>
-  ['idle', 'active', 'systemError'].includes(str(record(v).type))
-    ? (record(v).type as ThreadSummary['status'])
-    : 'notLoaded';
-const source = (v: unknown): string =>
-  typeof v === 'string' ? v : str(record(v).custom, record(v).subAgent ? 'subAgent' : 'unknown');
-const rpcKey = (id: RpcId): string => `${typeof id}:${id}`;
-const knownEfforts = new Set(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
-const readCursorPrefix = 'phone-read-v1:';
-const emptyCwdCursorPrefix = 'phone-empty-cwd-v1:';
-const itemTimestamp = (value: unknown): number | undefined =>
-  typeof value === 'number' &&
-  Number.isSafeInteger(value) &&
-  value >= 0 &&
-  value <= 8_640_000_000_000_000
-    ? value
-    : undefined;
-const isAcceptedUserItem = (raw: { type?: unknown; status?: unknown }): boolean =>
-  raw.type === 'userMessage' || (raw.type === 'steeringUserMessage' && raw.status === 'accepted');
-
-const asyncQuestions = (raw: ObjectValue): InputQuestion[] | undefined => {
-  if (raw.delivery !== 'async' || !str(raw.id)) return undefined;
-  const questions = array(raw.questions).flatMap((value, index): InputQuestion[] => {
-    const question = record(value);
-    if (!str(question.title).trim()) return [];
-    if (
-      question.options != null &&
-      (!Array.isArray(question.options) ||
-        question.options.some((option) => typeof option !== 'string' || !option.trim()))
-    )
-      return [];
-    const options = array(question.options).map((label) => ({ label: label as string }));
-    return [
-      {
-        // Desktop identifies a question by its original position, including
-        // invalid/unsupported siblings that this adapter cannot render.
-        id: JSON.stringify(['request_user_input_async', raw.id, index]),
-        question: question.title as string,
-        ...(options.length ? { options } : {}),
-      },
-    ];
-  });
-  return questions.length ? questions : undefined;
-};
-
-const asyncQuestionReply = (
-  text: string,
-): { text: string; answeredQuestionIds: string[] } | undefined => {
-  const parsed = parseQuestionReply(text);
-  return parsed
-    ? { text: parsed.readable, answeredQuestionIds: parsed.answeredQuestionIds }
-    : undefined;
-};
 
 /** Shared-backend client: never launches an app-server or reads rollout files. */
 export class CodexAdapter extends EventEmitter {
@@ -3046,6 +3002,8 @@ export class CodexAdapter extends EventEmitter {
         if (method !== 'thread/closed') {
           for (const removals of this.threadScanRemovals) removals.add(threadId);
           this.threads.delete(threadId);
+          this.watched.delete(threadId);
+          this.readOnly.delete(threadId);
           this.threadRevisions.delete(threadId);
           this.threadNameRevisions.delete(threadId);
           this.liveRuntime.delete(threadId);

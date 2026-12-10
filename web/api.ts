@@ -252,6 +252,21 @@ export class LiveClient {
     };
   }
 
+  /** Trigger immediate reconnection on foreground/network recovery without waiting for backoff. */
+  reconnectNow(): void {
+    if (this.stopped) return;
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    )
+      return;
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    this.ws = null;
+    this.attempts = 0;
+    this.connect();
+  }
+
   command<T>(method: RpcCommand['method'], params: Record<string, unknown>): Promise<T> {
     const ws = this.ws;
     const read = method === 'thread.subscribe' && params.retryWrite !== true;

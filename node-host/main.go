@@ -61,8 +61,12 @@ func run(args []string) error {
 		defer conn.Close()
 		go func() {
 			_, _ = io.Copy(conn, os.Stdin)
-			// Closing a bridge never signals the daemon or its ACP process.
-			_ = conn.Close()
+			// Half-close write side so remaining buffered frames from daemon can finish draining.
+			if unixConn, ok := conn.(*net.UnixConn); ok {
+				_ = unixConn.CloseWrite()
+			} else {
+				_ = conn.Close()
+			}
 		}()
 		_, err = io.Copy(os.Stdout, conn)
 		return err

@@ -630,3 +630,31 @@ func TestAbruptHostDeathDoesNotSignalIndependentProcess(t *testing.T) {
 		t.Fatal("bridge stayed open after Host death")
 	}
 }
+
+func TestParseRPCNormalizesEquivalentIDs(t *testing.T) {
+	_, idInt, err := parseRPC([]byte(`{"id":1,"method":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, idFloat, err := parseRPC([]byte(`{"id":1.0,"result":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idInt != idFloat {
+		t.Fatalf("expected equivalent numeric IDs to match: %q vs %q", idInt, idFloat)
+	}
+	_, idStr, err := parseRPC([]byte(`{"id":"a","method":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, idEscaped, err := parseRPC([]byte(`{"id":"\u0061","result":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idStr != idEscaped {
+		t.Fatalf("expected equivalent string IDs to match: %q vs %q", idStr, idEscaped)
+	}
+	if idInt == idStr {
+		t.Fatalf("numeric and string IDs must remain distinct: %q", idInt)
+	}
+}

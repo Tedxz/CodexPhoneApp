@@ -53,14 +53,16 @@ import {
   type QuestionDismissal,
 } from '../shared/async-questions';
 import { MessageComposer, type MessageComposerHandle } from './MessageComposer';
+import { NewThreadModal } from './NewThreadModal';
+import { PairingPage } from './PairingPage';
+import { SettingsModal } from './SettingsModal';
+import { useDialogFocusTrap } from './useDialogFocusTrap';
 import { readQuestionDismissals, storeQuestionDismissal } from './question-dismissals';
 import {
   creationLocation,
-  creationPathError,
   selectCreationProject,
   type CreationLocationMode,
 } from './creation-projects';
-import { CreationLocationPicker } from './CreationLocationPicker';
 import { AsyncQuestionCard } from './AsyncQuestionCard';
 import { AsyncQuestionInbox, pendingAsyncQuestions } from './AsyncQuestionInbox';
 import { CompactSyncStatus } from './CompactSyncStatus';
@@ -69,7 +71,6 @@ import { WeeklyQuota, mergeRateLimitRead } from './WeeklyQuota';
 import { PermissionModeChanges, permissionChangeConfirmed } from './permission-modes';
 import { ThreadNameEditor, type ThreadNameResult } from './ThreadNameEditor';
 import { BrowserSessionNotifications } from './session-notifications';
-import { NotificationSettings } from './NotificationSettings';
 import {
   ThreadNameChanges,
   ThreadNameTracker,
@@ -83,6 +84,7 @@ import {
   type AsyncAnswerSubmission,
 } from './async-questions';
 import {
+  applyDeltaBatch,
   applyEvent,
   describeError,
   readDraft,
@@ -99,7 +101,7 @@ import {
   targetPath,
   type TargetDirectory,
 } from './targets';
-import { Icon, Message, MessageTime, ModelControls, PromptDialog, RequestCard } from './components';
+import { Icon, Message, MessageTime, PromptDialog, RequestCard } from './components';
 import { ThreadBrowser } from './ThreadBrowser';
 import { ActivityTimeline } from './ActivityGroup';
 import {
@@ -1311,6 +1313,18 @@ function TargetWorkspace({
   useEffect(() => {
     if (!boot?.device.id) return;
     let workspaceRefresh: ReturnType<typeof setTimeout> | undefined;
+    let pendingDeltas: import('../shared/protocol').EventEnvelope[] = [];
+    let deltaFrame: number | null = null;
+    const flushDeltas = () => {
+      if (deltaFrame !== null) {
+        cancelAnimationFrame(deltaFrame);
+        deltaFrame = null;
+      }
+      if (!pendingDeltas.length) return;
+      const batch = pendingDeltas;
+      pendingDeltas = [];
+      commitSnapshot((current) => applyDeltaBatch(current, batch));
+    };
     snapshotReadGeneration.current++;
     snapshotReads.current.clear();
     tracker.current.reset();
@@ -1405,6 +1419,7 @@ function TargetWorkspace({
             }
           }
           if (event.type === 'resync') {
+            flushDeltas();
             const viewingChat =
               !!selected.current &&
               (mobileChatRef.current || window.matchMedia('(min-width: 701px)').matches);
@@ -1414,6 +1429,17 @@ function TargetWorkspace({
             void refresh().catch(setFailure);
             return;
           }
+          if (event.type === 'item.delta') {
+            pendingDeltas.push(envelope);
+            if (deltaFrame === null) {
+              deltaFrame = requestAnimationFrame(() => {
+                deltaFrame = null;
+                flushDeltas();
+              });
+            }
+            return;
+          }
+          flushDeltas();
           commitSnapshot((current) =>
             current?.eventCursor?.epoch === envelope.epoch &&
             envelope.seq <= current.eventCursor.seq
@@ -1427,15 +1453,26 @@ function TargetWorkspace({
     client.current = connection;
     connection.connect();
     const visible = () => {
-      if (document.visibilityState === 'visible') void refresh().catch(setFailure);
+      if (document.visibilityState === 'visible') {
+        connection.reconnectNow();
+        void refresh().catch(setFailure);
+      }
+    };
+    const online = () => {
+      connection.reconnectNow();
+      void refresh().catch(setFailure);
     };
     document.addEventListener('visibilitychange', visible);
+    window.addEventListener('online', online);
     return () => {
       active = false;
       clearTimeout(workspaceRefresh);
+      if (deltaFrame !== null) cancelAnimationFrame(deltaFrame);
+      pendingDeltas = [];
       connection.close();
       if (client.current === connection) client.current = null;
       document.removeEventListener('visibilitychange', visible);
+      window.removeEventListener('online', online);
     };
   }, [
     boot?.device.id,
@@ -1500,37 +1537,9 @@ function TargetWorkspace({
     return () => observer.disconnect();
   }, [snapshot?.thread.id, loading, mobileChat, updateContextPrompt]);
 
-  useEffect(() => {
-    if (!modal) return;
-    const previous = document.activeElement as HTMLElement | null;
-    const frame = requestAnimationFrame(() =>
-      document.querySelector<HTMLElement>('.modal input, .modal select, .modal button')?.focus(),
-    );
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !creating) setModal(null);
-      if (event.key !== 'Tab') return;
-      const controls = [
-        ...document.querySelectorAll<HTMLElement>(
-          '.modal button:not([disabled]), .modal input:not([disabled]), .modal select:not([disabled])',
-        ),
-      ];
-      const first = controls[0],
-        last = controls.at(-1);
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last?.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first?.focus();
-      }
-    };
-    document.addEventListener('keydown', keydown);
-    return () => {
-      cancelAnimationFrame(frame);
-      document.removeEventListener('keydown', keydown);
-      previous?.focus();
-    };
-  }, [modal, creating]);
+  const modalRef = useRef<HTMLElement>(null);
+  const closeModal = useCallback(() => setModal(null), []);
+  useDialogFocusTrap(modalRef, !!modal, closeModal, !creating);
 
   async function chooseThread(id: string) {
     historyPrefetch.current?.pause();
@@ -2393,78 +2402,17 @@ function TargetWorkspace({
     );
   if (!boot)
     return (
-      <main className="pair-shell">
-        <section className="pair-intro">
-          <div className="brand">
-            <span className="brand-mark">c/</span> Codex <span>随行</span>
-          </div>
-          <p className="eyebrow">YOUR WORK, WITH YOU</p>
-          <h1>
-            想法继续，
-            <br />
-            不必守在电脑前。
-          </h1>
-          <p className="subtitle">
-            在手机上接续你的 Codex 会话。
-            <br />
-            任务留在电脑，进展随时可见。
-          </p>
-          <div className="pair-badge">
-            <span className="connection-dot" /> 你的电脑 · 你的会话
-          </div>
-        </section>
-        <section className="pair-card">
-          <div className="pair-logo">
-            <Icon name="arrow" />
-          </div>
-          <h2>连接你的电脑</h2>
-          <p>扫描电脑生成的二维码，或输入一次性配对凭据。</p>
-          <form onSubmit={pair}>
-            <label className="form-field">
-              客户端名称
-              <input
-                value={deviceName}
-                onChange={(e) => setDeviceName(e.target.value)}
-                maxLength={80}
-                required
-                autoComplete="off"
-              />
-            </label>
-            <label className="form-field">
-              配对凭据
-              <input
-                type="password"
-                value={pairToken}
-                onChange={(e) => setPairToken(e.target.value)}
-                required
-                autoComplete="off"
-                spellCheck={false}
-                placeholder="粘贴电脑上显示的配对凭据"
-              />
-            </label>
-            {error && (
-              <p className="error-banner" role="alert">
-                {error}
-              </p>
-            )}
-            {notice && <p className="notice">{notice}</p>}
-            {identityNotice && (
-              <p className="notice" role="status">
-                {identityNotice}
-              </p>
-            )}
-            <button className="primary" disabled={pairing || !pairToken.trim()}>
-              {pairing ? '正在配对…' : '配对并进入'}
-              <Icon name="arrow" />
-            </button>
-          </form>
-          <div className="pair-footer">
-            在电脑项目目录运行 <code>npm run pair</code>
-            <br />
-            凭据 5 分钟内有效，仅可使用一次。
-          </div>
-        </section>
-      </main>
+      <PairingPage
+        deviceName={deviceName}
+        onDeviceNameChange={setDeviceName}
+        pairToken={pairToken}
+        onPairTokenChange={setPairToken}
+        pairing={pairing}
+        error={error}
+        notice={notice}
+        identityNotice={identityNotice}
+        onSubmit={pair}
+      />
     );
 
   return (
@@ -2934,7 +2882,13 @@ function TargetWorkspace({
             if (e.target === e.currentTarget && !creating) setModal(null);
           }}
         >
-          <section className="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+          <section
+            ref={modalRef}
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="modal-title"
+          >
             <div className="modal-head">
               <div>
                 <p className="eyebrow">{modal === 'new' ? 'START SOMETHING' : 'YOUR CONNECTION'}</p>
@@ -2950,132 +2904,49 @@ function TargetWorkspace({
               </button>
             </div>
             {modal === 'new' ? (
-              <form onSubmit={createThread}>
-                <CreationLocationPicker
-                  targetName={targetName}
-                  mode={newLocationMode}
-                  onMode={setNewLocationMode}
-                  path={newCwd}
-                  onPath={setNewCwd}
-                  projects={newProjects}
-                  projectId={newProject}
-                  onProject={setNewProject}
-                  loading={newProjectsLoading}
-                  busy={creating}
-                  warning={newProjectsWarning}
-                  error={newProjectsError}
-                  refresh={() => void refreshNewProjects()}
-                />
-                <ModelControls
-                  models={models}
-                  value={newSettings}
-                  onChange={setNewSettings}
-                  planAvailable={boot.capabilities.planMode}
-                  disabled={creating}
-                />
-                <p className="notice">在所选项目中开始新会话，权限沿用电脑设置。</p>
-                {creationOutcomeUnknown && (
-                  <div className="read-only-banner" role="status">
-                    <div>
-                      <strong>创建结果待确认</strong>
-                      <p>请先在会话列表中核对，避免重复创建。</p>
-                    </div>
-                    <button
-                      type="button"
-                      className="secondary"
-                      onClick={() => {
-                        setCreationOutcomeUnknown(false);
-                        setError('');
-                      }}
-                    >
-                      我已核对
-                    </button>
-                  </div>
-                )}
-                {error && <p className="error-banner">{error}</p>}
-                <div className="modal-actions">
-                  <button
-                    type="button"
-                    className="secondary"
-                    disabled={creating}
-                    onClick={() => setModal(null)}
-                  >
-                    取消
-                  </button>
-                  <button
-                    className="primary"
-                    disabled={
-                      creating ||
-                      (newLocationMode === 'existing' && newProjectsLoading) ||
-                      creationOutcomeUnknown ||
-                      !transportReady ||
-                      (newLocationMode === 'path'
-                        ? !!creationPathError(newCwd)
-                        : !newProjects.some((project) => project.id === newProject))
-                    }
-                  >
-                    {creating ? '正在创建…' : '创建会话'}
-                    <Icon name="arrow" />
-                  </button>
-                </div>
-              </form>
+              <NewThreadModal
+                targetName={targetName}
+                mode={newLocationMode}
+                onMode={setNewLocationMode}
+                path={newCwd}
+                onPath={setNewCwd}
+                projects={newProjects}
+                projectId={newProject}
+                onProject={setNewProject}
+                projectsLoading={newProjectsLoading}
+                projectsWarning={newProjectsWarning}
+                projectsError={newProjectsError}
+                onRefreshProjects={() => void refreshNewProjects()}
+                models={models}
+                settings={newSettings}
+                onSettingsChange={setNewSettings}
+                planAvailable={boot.capabilities.planMode}
+                creating={creating}
+                creationOutcomeUnknown={creationOutcomeUnknown}
+                onAcknowledgeUnknown={() => {
+                  setCreationOutcomeUnknown(false);
+                  setError('');
+                }}
+                transportReady={transportReady}
+                error={error}
+                onCancel={() => setModal(null)}
+                onSubmit={createThread}
+              />
             ) : (
-              <div className="settings-panel">
-                <div className="connection-pill">
-                  <span className={`connection-dot ${transportReady ? '' : 'offline'}`} />
-                  {boot.connection.message}
-                </div>
-                <p className="notice">
-                  {location.origin} · {targetName}
-                </p>
-                <NotificationSettings
-                  state={notifications.state()}
-                  enable={() => void notifications.enable()}
-                  disable={() => notifications.disable()}
-                />
-                <h3>已授权客户端</h3>
-                {identityNotice && (
-                  <p className="notice" role="status">
-                    {identityNotice}
-                  </p>
-                )}
-                {devices.map((device) => (
-                  <div className="device-row" key={device.id}>
-                    <div>
-                      <strong>
-                        {device.name}
-                        {device.current ? ' · 当前客户端' : ''}
-                      </strong>
-                      <small>
-                        {clientTypeLabel(device)}
-                        {(device.authorizationCount || 0) > 1
-                          ? ` · ${device.authorizationCount} 个入口授权`
-                          : ''}
-                      </small>
-                      <small>
-                        最近使用：{device.lastSeenAt ? timeLabel(device.lastSeenAt) : '暂无记录'}
-                      </small>
-                      <small>首次配对：{timeLabel(device.createdAt)}</small>
-                      <small>到期：{timeLabel(device.expiresAt)}</small>
-                    </div>
-                    <button className="secondary" onClick={() => void revoke(device)}>
-                      撤销
-                    </button>
-                  </div>
-                ))}
-                <p className="notice">
-                  同一 App 重复配对会更新原记录。浏览器受存储范围限制，局域网地址与 Funnel
-                  地址分别识别；App 与浏览器也分别显示。
-                  旧版授权无法仅凭名称自动合并，可撤销不再使用的记录。
-                </p>
-                <p className="notice">
-                  要添加客户端，请在电脑运行 <code>npm run pair</code>。
-                </p>
-                <p className="notice">撤销或退出会使该客户端的所有入口授权同时失效。</p>
-                <button className="secondary danger" onClick={() => void logout()}>
-                  退出当前客户端
-                </button>
-              </div>
+              <SettingsModal
+                transportReady={transportReady}
+                connectionMessage={boot.connection.message}
+                targetName={targetName}
+                notificationState={notifications.state()}
+                onEnableNotifications={() => void notifications.enable()}
+                onDisableNotifications={() => notifications.disable()}
+                identityNotice={identityNotice}
+                devices={devices}
+                clientTypeLabel={clientTypeLabel}
+                timeLabel={timeLabel}
+                onRevokeDevice={(device) => void revoke(device)}
+                onLogout={() => void logout()}
+              />
             )}
           </section>
         </div>

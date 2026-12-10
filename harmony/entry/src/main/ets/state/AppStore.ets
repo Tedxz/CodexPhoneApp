@@ -14,6 +14,8 @@ import { ConversationCacheStore } from '../transport/ConversationCacheStore';
 import { asyncAnswerText, questionsAnswered, unansweredQuestions, QuestionDismissal, parseQuestionDismissals,
   questionDismissalsKey, setQuestionDismissed, isQuestionDismissed } from '../model/AsyncQuestions';
 import { parseWorkspacePins, workspacePinsKey } from '../model/Workspaces';
+import { MessageDeliveries } from '../model/MessageDelivery';
+import { creationPathError } from '../model/CreationProjects';
 import { WorkspaceVisibilityTracker } from '../model/WorkspaceVisibility';
 import { ThreadVisibilityOverride, parseThreadVisibility, setThreadVisibility, threadHiddenReason, threadVisibilityKey, visibleThreads,
   workspaceHasVisibleThreads } from '../model/ThreadVisibility';
@@ -287,8 +289,7 @@ export class AppStore {
   private refreshListScope: string = '';
   private attachmentDrafts: Map<string, Attachment[]> = new Map();
   private commandNotices: Map<string, string> = new Map();
-  private deliveryUnknownItems: Map<string, string> = new Map();
-  private acknowledgedDeliveryItems: Set<string> = new Set();
+  private messageDeliveries: MessageDeliveries = new MessageDeliveries();
   private readonly deliveryUnknownNotice: string = '消息接收结果尚未确认，请先同步并核对会话，避免重复发送。';
   private asyncAnswers: AsyncAnswerSubmission[] = [];
   private requestSubmissions: RequestSubmission[] = [];
@@ -843,22 +844,13 @@ export class AppStore {
   }
   get deliveryOutcomePending(): boolean {
     if (!this.selected) return false;
-    const key = this.deliveryThreadKey(this.selected);
-    return Array.from(this.deliveryUnknownItems.values()).some((threadKey: string) => threadKey === key);
+    return this.messageDeliveries.hasUnknown(this.deliveryThreadKey(this.selected));
   }
   private reconcileDeliveryOutcomes(): void {
     const current = this.snapshot;
     if (!current || this.screen !== 'chat' || current.thread.id !== this.selected || this.previewOnly || this.historyOnly || current.cache) return;
     const threadKey = this.deliveryThreadKey(this.selected);
-    for (const item of current.items) {
-      if (item.role !== 'user') continue;
-      const key = JSON.stringify([threadKey, item.id]);
-      if (item.delivery === 'unknown' && !this.acknowledgedDeliveryItems.has(key)) {
-        this.deliveryUnknownItems.set(key, threadKey);
-      } else if (item.delivery === undefined || item.delivery === 'confirmed' || item.delivery === 'failed') {
-        this.deliveryUnknownItems.delete(key);
-      }
-    }
+    this.messageDeliveries.reconcile(threadKey, current.items);
     const commandKey = this.draftKey(this.selected);
     if (this.deliveryOutcomePending) {
       this.commandNotices.set(commandKey, this.deliveryUnknownNotice);
@@ -874,12 +866,7 @@ export class AppStore {
   }
   confirmOutcome(): void {
     if (this.selected) {
-      const deliveryKey = this.deliveryThreadKey(this.selected);
-      for (const key of Array.from(this.deliveryUnknownItems.keys())) {
-        if (this.deliveryUnknownItems.get(key) !== deliveryKey) continue;
-        this.deliveryUnknownItems.delete(key);
-        this.acknowledgedDeliveryItems.add(key);
-      }
+      this.messageDeliveries.confirmUnknown(this.deliveryThreadKey(this.selected));
       const key = this.draftKey(this.selected);
       this.commandNotices.delete(key);
       this.asyncAnswers = this.asyncAnswers.filter((entry: AsyncAnswerSubmission) => entry.threadKey !== key || entry.status !== 'unknown');
@@ -2472,12 +2459,7 @@ export class AppStore {
   }
 
   get newCwdError(): string {
-    const path = this.newCwd.trim();
-    if (!path) return '请输入当前目标机器上的绝对工作路径。';
-    if (path.length > 4096 || /[\u0000-\u001f\u007f]/.test(this.newCwd)) return '工作路径不能包含控制字符，且不得超过 4096 字。';
-    if (!path.startsWith('/') && !/^[a-zA-Z]:[\\/]/.test(path) && !/^\\\\[^\\/]+[\\/][^\\/]+/.test(path))
-      return '请输入绝对路径，例如 /path/to/workspace。';
-    return '';
+    return creationPathError(this.newCwd);
   }
 
   get newWorkspaceValid(): boolean {
@@ -2725,8 +2707,7 @@ export class AppStore {
       if (entry.threadKey !== key || !entry.receiptId) continue;
       const receipt = current.items.find((item: ConversationItem) => item.id === entry.receiptId && item.role === 'user');
       if (receipt?.delivery === 'unknown') {
-        const receiptKey = JSON.stringify([this.deliveryThreadKey(this.selected), receipt.id]);
-        if (this.acknowledgedDeliveryItems.has(receiptKey)) released.push(entry);
+        if (this.messageDeliveries.wasAcknowledged(this.deliveryThreadKey(this.selected), receipt.id)) released.push(entry);
         else entry.status = 'unknown';
       }
       if (receipt?.delivery === 'failed') { released.push(entry); failed = true; }
@@ -2968,8 +2949,7 @@ export class AppStore {
     const draftSaved = this.flushDraft();
     if (this.selected) this.attachmentDrafts.set(this.draftKey(this.selected), this.attachments);
     this.authVersion++;
-    this.deliveryUnknownItems.clear();
-    this.acknowledgedDeliveryItems.clear();
+    this.messageDeliveries.clear();
     this.listVersion++;
     this.selectionVersion++;
     this.client?.close();
