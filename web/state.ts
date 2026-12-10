@@ -70,6 +70,17 @@ export function applyEvent(
     };
   }
   if (!('threadId' in event) || event.threadId !== snapshot.thread.id) return snapshot;
+  if (event.type === 'turn.completed')
+    return event.turnId && event.turnId === snapshot.thread.activeTurnId
+      ? {
+          ...snapshot,
+          thread: {
+            ...snapshot.thread,
+            status: event.status === 'failed' ? 'systemError' : 'idle',
+            activeTurnId: undefined,
+          },
+        }
+      : snapshot;
   if (event.type === 'thread.metadata.updated') return { ...snapshot, metadata: event.metadata };
   if (event.type === 'item.updated')
     return { ...snapshot, items: mergeItems(snapshot.items, [event.item]) };

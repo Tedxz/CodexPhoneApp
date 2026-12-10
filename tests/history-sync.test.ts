@@ -172,3 +172,32 @@ test('full recovery with edits before the tail invalidates the retained older pr
   assert.equal(rebaseHistoryWindow(current, base, recovered), undefined);
   assert.equal(rebaseHistoryWindow(current, { ...base, nextCursor: null }, recovered), undefined);
 });
+
+test('delivery changes use the legacy status hash while rejecting a corrupted delivery alias', () => {
+  const submitted: ConversationItem = {
+    ...item('user'),
+    role: 'user',
+    type: 'userMessage',
+    status: 'submitted',
+    delivery: 'submitted',
+  };
+  const legacy = { ...submitted };
+  delete legacy.delivery;
+  assert.equal(historyItemHash(submitted), historyItemHash(legacy));
+  const base = snapshot([submitted]);
+  assert.ok(validHistoryBase(base));
+  const confirmed: ConversationItem = { ...submitted, status: 'confirmed', delivery: 'confirmed' };
+  assert.notEqual(historyItemHash(submitted), historyItemHash(confirmed));
+  assert.equal(
+    validHistoryBase({ ...base, items: [{ ...submitted, delivery: 'confirmed' }] }),
+    false,
+  );
+  const next = snapshot([confirmed]);
+  assert.equal(
+    applyHistoryDelta(base, {
+      ...next,
+      delta: { baseRevision: base.history!.revision, order: ['user'] },
+    })?.items[0].delivery,
+    'confirmed',
+  );
+});

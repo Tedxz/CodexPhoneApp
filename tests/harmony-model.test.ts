@@ -1734,6 +1734,7 @@ interface NativeAppStore {
   syncing: boolean;
   lastSyncedAt: number;
   outcomeUnknown: boolean;
+  deliveryOutcomePending: boolean;
   creationOutcomeUnknown: boolean;
   syncView: { phase: string; label: string; detail: string; canWrite: boolean };
   confirmOutcome(): void;
@@ -6488,7 +6489,7 @@ test('Harmony caps empty-rollout retries and distinguishes an acknowledged send 
         commands.filter((method) => method === 'thread.subscribe').length,
         readError === emptyRolloutError ? 3 : 1,
       );
-      assert.match(store.notice, /消息已发送.*同步.*不要重复发送/);
+      assert.match(store.notice, /消息已提交.*同步.*不要重复发送/);
       assert.equal(store.error, '');
       assert.equal(store.draft, '');
     } finally {
@@ -8288,7 +8289,7 @@ test('Harmony async answers keep acknowledged submissions blocked when synchroni
     await store.answerAsyncQuestions(item.id, asyncQuestionAnswers());
     assert.equal(store.asyncAnswerState(item), 'sent');
     assert.equal(store.outcomeUnknown, false);
-    assert.match(store.notice, /回答已发送/);
+    assert.match(store.notice, /回答已提交/);
     responses.command = async () =>
       JSON.stringify({ ...current, eventCursor: { epoch: 'epoch', seq: 2 } });
     await store.refresh();
@@ -10377,5 +10378,569 @@ test('Harmony corrupt delta recovery discards older pages even when the cursor h
     );
   } finally {
     store.dispose();
+  }
+});
+
+test('Harmony delivery states stay on the original user bubble through live updates and incremental history', () => {
+  const delivery = nativeModule<{ messageDeliveryLabel(item: ConversationItem): string }>(
+    'model/MessageDelivery',
+  );
+  const user: ConversationItem = {
+    id: 'submitted-user',
+    turnId: 'turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'Original input\nwith a second line',
+    delivery: 'sending',
+    status: 'sending',
+  };
+  const current = snapshot('Response before confirmation', 1);
+  current.items.unshift(user);
+  const expected: [ConversationItem['delivery'], string][] = [
+    ['sending', '正在提交'],
+    ['submitted', '已提交，等待后端确认'],
+    ['unknown', '结果待确认'],
+    ['failed', '发送失败'],
+    ['confirmed', ''],
+    [undefined, ''],
+  ];
+  for (const [status, label] of expected) {
+    const incoming = { ...user, delivery: status, status };
+    const updated = state.applyEvent(current, {
+      type: 'item.updated',
+      threadId: 'thread',
+      item: incoming,
+    })!;
+    assert.equal(updated.items[0].delivery, status);
+    assert.equal(updated.items[0].text, user.text);
+    assert.equal(delivery.messageDeliveryLabel(updated.items[0]), label);
+    assert.equal(nativeActivity.activityRows(updated.items)[0].kind, 'item');
+    assert.equal(
+      current.items[0].delivery,
+      'sending',
+      'live updates do not mutate an earlier snapshot',
+    );
+  }
+  const history = nativeModule<{
+    applyHistoryDelta(base: ThreadSnapshot, incoming: ThreadSnapshot): ThreadSnapshot | undefined;
+  }>('model/HistorySync');
+  current.history = historyCursor(current.items);
+  const confirmed = {
+    ...current,
+    items: [{ ...user, delivery: 'confirmed' as const, status: 'confirmed' }, current.items[1]],
+  };
+  confirmed.history = historyCursor(confirmed.items);
+  const expanded = history.applyHistoryDelta(current, {
+    ...confirmed,
+    items: [confirmed.items[0]],
+    delta: {
+      baseRevision: current.history.revision,
+      order: confirmed.items.map((item) => item.id),
+    },
+  })!;
+  assert.equal(expanded.items[0].delivery, 'confirmed');
+  assert.equal(expanded.items[0].text, user.text);
+  assert.equal(delivery.messageDeliveryLabel(expanded.items[0]), '');
+});
+
+test('Harmony legacy pending input remains visible outside folded activities', () => {
+  const pending: ConversationItem = {
+    id: 'legacy-pending',
+    turnId: 'turn',
+    type: 'turnStatus',
+    status: 'pending',
+    text: '消息待确认\n\nOriginal input',
+  };
+  const rows = nativeActivity.activityRows([pending, snapshot('answer', 1).items[0]]);
+  assert.equal(rows[0].kind, 'item');
+  assert.equal(rows[0].items[0].text, pending.text);
+});
+
+test('Harmony matching turn completion settles current state but never a different active turn', () => {
+  const current = snapshot('answer', 1);
+  current.thread.activeTurnId = 'current-turn';
+  current.items.unshift({
+    id: 'user',
+    turnId: 'current-turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'input',
+    delivery: 'submitted',
+  });
+  const event = {
+    type: 'turn.completed' as const,
+    threadId: 'thread',
+    turnId: 'current-turn',
+    status: 'completed' as const,
+  };
+  const complete = state.applyEvent(current, event)!;
+  assert.equal(complete.thread.status, 'idle');
+  assert.equal(complete.thread.activeTurnId, undefined);
+  assert.equal(
+    complete.items[0].delivery,
+    'submitted',
+    'a terminal turn is not proof of user delivery',
+  );
+  assert.equal(current.thread.activeTurnId, 'current-turn');
+  assert.equal(state.applyEvent(current, { ...event, turnId: 'older-turn' }), current);
+  assert.equal(state.applyEvent(current, { ...event, threadId: 'other-thread' }), current);
+  assert.equal(
+    state.applyEvent(current, { ...event, status: 'failed' })?.thread.status,
+    'systemError',
+  );
+  const tracker = new state.SnapshotTracker();
+  tracker.record({ type: 'event', epoch: 'epoch', seq: 2, event });
+  assert.equal(tracker.reconcile(undefined, current).thread.status, 'idle');
+});
+
+test('Harmony persists completion immediately even when idle thread metadata already arrived', () => {
+  const { store, activate } = mockedStore();
+  activate();
+  store.activeTargetId = 'local';
+  store.selected = 'thread';
+  store.screen = 'chat';
+  store.snapshot = snapshot('finished output', 1);
+  store.snapshot.thread.activeTurnId = 'turn';
+  const scope = JSON.stringify([
+    '',
+    'local',
+    'https://example.com',
+    sha256(`codex_phone=${token}`),
+  ]);
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 2,
+      event: {
+        type: 'thread.changed',
+        thread: { ...store.snapshot.thread, status: 'idle', activeTurnId: undefined },
+      },
+    });
+    assert.equal(
+      store.snapshotCache.get(scope, 'thread'),
+      undefined,
+      'ordinary saves are coalesced',
+    );
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 3,
+      event: {
+        type: 'turn.completed',
+        threadId: 'thread',
+        turnId: 'turn',
+        status: 'completed',
+      },
+    });
+    const saved = store.snapshotCache.get(scope, 'thread')!;
+    assert.equal(saved.items[0].text, 'finished output');
+    assert.equal(saved.thread.status, 'idle');
+    assert.equal(saved.thread.activeTurnId, undefined);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony submitted send resolves without an unknown outcome and preserves later editing', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.selected = 'thread';
+  store.screen = 'chat';
+  store.snapshot = snapshot('previous', 1);
+  store.draft = 'submitted input';
+  const acknowledgement = deferred<string>();
+  const user: ConversationItem = {
+    id: 'submitted',
+    turnId: 'turn',
+    type: 'userMessage',
+    role: 'user',
+    text: store.draft,
+    delivery: 'sending',
+    status: 'sending',
+  };
+  const latest = snapshot('response', 4);
+  latest.items = [{ ...user, delivery: 'submitted', status: 'submitted' }, latest.items[0]];
+  let sends = 0;
+  responses.command = async (method) => {
+    if (method === 'turn.send') {
+      sends++;
+      return acknowledgement.promise;
+    }
+    return JSON.stringify(latest);
+  };
+  try {
+    const sending = store.send();
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 2,
+      event: { type: 'item.updated', threadId: 'thread', item: user },
+    });
+    assert.equal(store.snapshot.items.find((item) => item.id === user.id)?.delivery, 'sending');
+    store.setDraft('new follow-up');
+    acknowledgement.resolve('{"turnId":"turn","delivery":"submitted"}');
+    await sending;
+    assert.equal(store.sending, false);
+    assert.equal(store.draft, 'new follow-up');
+    assert.equal(store.outcomeUnknown, false);
+    assert.equal(store.notice, '');
+    assert.equal(store.snapshot.items.find((item) => item.id === user.id)?.delivery, 'submitted');
+    assert.equal(sends, 1);
+  } finally {
+    acknowledgement.resolve('{}');
+    store.dispose();
+  }
+});
+
+test('Harmony unconfirmed delivery never settles an asynchronous question', () => {
+  const { store, activate } = mockedStore();
+  activate();
+  store.selected = 'thread';
+  store.screen = 'chat';
+  const current = asyncQuestionSnapshot();
+  const user: ConversationItem = {
+    id: 'unconfirmed-answer',
+    turnId: 'turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'answer',
+    answeredQuestionIds: asyncQuestionAnswers().map((answer) => answer.id),
+  };
+  try {
+    for (const delivery of ['sending', 'submitted', 'unknown', 'failed'] as const) {
+      store.snapshot = { ...current, items: [...current.items, { ...user, delivery }] };
+      assert.equal(store.pendingAsyncQuestions.length, 2, delivery);
+    }
+    store.snapshot = { ...current, items: [...current.items, { ...user, delivery: 'confirmed' }] };
+    assert.equal(store.pendingAsyncQuestions.length, 0);
+    store.snapshot = { ...current, items: [...current.items, user] };
+    assert.equal(store.pendingAsyncQuestions.length, 0, 'old gateways have no delivery field');
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony cached HTTP preview never overrides authoritative state despite a higher cursor', async (context) => {
+  context.mock.timers.enable({ apis: ['setTimeout'] });
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const pending = deferred<string>();
+  responses.command = () => pending.promise;
+  responses.snapshot = async () => ({
+    ...snapshot('stale cached response', 20),
+    cache: { savedAt: 1 },
+    readOnly: true,
+  });
+  const opening = store.chooseThread('thread');
+  try {
+    context.mock.timers.tick(400);
+    await tick();
+    assert.equal(store.snapshot?.items[0].text, 'stale cached response');
+    const authoritative = snapshot('current response', 10);
+    authoritative.thread.status = 'idle';
+    pending.resolve(JSON.stringify(authoritative));
+    await opening;
+    assert.equal(store.snapshot?.items[0].text, 'current response');
+    assert.equal(store.snapshot?.thread.status, 'idle');
+    assert.equal(store.snapshot?.cache, undefined);
+    assert.equal(store.ready, true);
+  } finally {
+    pending.resolve(JSON.stringify(snapshot('current response', 10)));
+    await opening;
+    store.dispose();
+    context.mock.timers.reset();
+  }
+});
+
+test('Harmony unknown delivery requires review once per current receipt and never replays a send', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.selected = 'thread';
+  store.screen = 'chat';
+  store.snapshot = snapshot('answer', 1);
+  store.draft = 'do not replay';
+  const unknown: ConversationItem = {
+    id: 'receipt',
+    turnId: 'turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'submitted input',
+    delivery: 'unknown',
+    status: 'unknown',
+  };
+  let commands = 0;
+  responses.command = async () => {
+    commands++;
+    return JSON.stringify({ ...snapshot('answer', 5), items: [unknown] });
+  };
+  try {
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 2,
+      event: { type: 'item.updated', threadId: 'other', item: unknown },
+    });
+    assert.equal(store.deliveryOutcomePending, false);
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 3,
+      event: { type: 'item.updated', threadId: 'thread', item: unknown },
+    });
+    assert.equal(store.outcomeUnknown, true);
+    assert.equal(store.deliveryOutcomePending, true);
+    await store.send();
+    assert.equal(commands, 0, 'another send requires explicit review');
+    assert.equal(store.draft, 'do not replay');
+    store.confirmOutcome();
+    assert.equal(store.deliveryOutcomePending, false);
+    await store.syncSnapshot();
+    assert.equal(store.outcomeUnknown, false);
+    assert.equal(
+      store.deliveryOutcomePending,
+      false,
+      'a repeated authoritative receipt does not ask again',
+    );
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 6,
+      event: { type: 'item.updated', threadId: 'thread', item: { ...unknown, id: 'new-receipt' } },
+    });
+    assert.equal(
+      store.deliveryOutcomePending,
+      true,
+      'a different unknown submission still requires review',
+    );
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 7,
+      event: {
+        type: 'item.updated',
+        threadId: 'thread',
+        item: { ...unknown, id: 'new-receipt', delivery: 'failed', status: 'failed' },
+      },
+    });
+    assert.equal(
+      store.deliveryOutcomePending,
+      false,
+      'a definite failure is no longer an uncertain delivery',
+    );
+    assert.equal(store.outcomeUnknown, false);
+  } finally {
+    store.dispose();
+  }
+});
+
+test('Harmony authoritative unknown receipt restores review after a missed event, but a cache cannot', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const incoming = snapshot('answer', 2);
+  incoming.items.unshift({
+    id: 'missed',
+    turnId: 'turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'input',
+    delivery: 'unknown',
+    status: 'unknown',
+  });
+  const scope = JSON.stringify([
+    '',
+    'local',
+    'https://example.com',
+    sha256(`codex_phone=${token}`),
+  ]);
+  store.activeTargetId = 'local';
+  store.snapshotCache.put(scope, incoming);
+  const read = deferred<string>();
+  responses.command = () => read.promise;
+  const opening = store.chooseThread('thread');
+  try {
+    assert.equal(store.previewOnly, true);
+    assert.equal(store.deliveryOutcomePending, false);
+    read.resolve(JSON.stringify(incoming));
+    await opening;
+    assert.equal(store.previewOnly, false);
+    assert.equal(store.deliveryOutcomePending, true);
+    assert.equal(store.outcomeUnknown, true);
+  } finally {
+    read.resolve(JSON.stringify(incoming));
+    await opening;
+    store.dispose();
+  }
+});
+
+test('Harmony submitted send releases its spinner while the subsequent read is pending and read failures stay reads', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  store.selected = 'thread';
+  store.screen = 'chat';
+  store.snapshot = snapshot('before', 1);
+  store.draft = 'input';
+  const read = deferred<string>();
+  responses.command = async (method) =>
+    method === 'turn.send' ? '{"status":"submitted","itemId":"receipt"}' : read.promise;
+  const sending = store.send();
+  try {
+    await tick();
+    assert.equal(store.sending, false);
+    assert.equal(store.syncing, true);
+    assert.equal(store.draft, '');
+    read.reject(new Error('history unavailable'));
+    await sending;
+    assert.equal(store.outcomeUnknown, false);
+    assert.equal(store.deliveryOutcomePending, false);
+    assert.match(store.notice, /消息已提交.*同步/);
+    assert.equal(store.syncFailed, true);
+  } finally {
+    read.resolve('{}');
+    await sending;
+    store.dispose();
+  }
+});
+
+test('Harmony async receipt transitions leave questions pending until confirmation and release failed or reviewed answers', async () => {
+  for (const terminal of ['confirmed', 'unknown', 'failed'] as const) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    const current = asyncQuestionSnapshot();
+    const receipt: ConversationItem = {
+      id: 'answer-receipt',
+      turnId: 'turn',
+      type: 'userMessage',
+      role: 'user',
+      text: 'answer',
+      delivery: 'submitted',
+      status: 'submitted',
+      answeredQuestionIds: asyncQuestionAnswers().map((answer) => answer.id),
+    };
+    responses.command = async (method) =>
+      method === 'turn.send'
+        ? JSON.stringify({ status: 'submitted', itemId: receipt.id })
+        : JSON.stringify(current);
+    try {
+      await store.chooseThread('thread');
+      current.items.push(receipt);
+      await store.answerAsyncQuestions('message', asyncQuestionAnswers());
+      assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), 'sent');
+      assert.equal(store.pendingAsyncQuestions.length, 2);
+      store.receive({
+        type: 'event',
+        epoch: 'epoch',
+        seq: 10,
+        event: {
+          type: 'item.updated',
+          threadId: 'thread',
+          item: { ...receipt, delivery: terminal, status: terminal },
+        },
+      });
+      if (terminal === 'confirmed') {
+        assert.equal(store.pendingAsyncQuestions.length, 0);
+        assert.equal(store.deliveryOutcomePending, false);
+      } else if (terminal === 'unknown') {
+        assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), 'unknown');
+        assert.equal(store.deliveryOutcomePending, true);
+        store.confirmOutcome();
+        assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), '');
+        assert.equal(store.deliveryOutcomePending, false);
+      } else {
+        assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), '');
+        assert.match(store.error, /回答发送失败/);
+        assert.equal(store.pendingAsyncQuestions.length, 2);
+      }
+    } finally {
+      store.dispose();
+    }
+  }
+});
+
+test('Harmony reviewing an unknown receipt before a late submitted reply does not reopen its question warning', async () => {
+  const { store, responses, activate } = mockedStore();
+  activate();
+  const current = asyncQuestionSnapshot();
+  const reply = deferred<string>();
+  responses.command = async (method) =>
+    method === 'turn.send' ? reply.promise : JSON.stringify(current);
+  const receipt: ConversationItem = {
+    id: 'late-receipt',
+    turnId: 'turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'answer',
+    delivery: 'unknown',
+    status: 'unknown',
+  };
+  try {
+    await store.chooseThread('thread');
+    const answering = store.answerAsyncQuestions('message', asyncQuestionAnswers());
+    current.items.push(receipt);
+    store.receive({
+      type: 'event',
+      epoch: 'epoch',
+      seq: 10,
+      event: { type: 'item.updated', threadId: 'thread', item: receipt },
+    });
+    assert.equal(store.deliveryOutcomePending, true);
+    store.confirmOutcome();
+    reply.resolve(JSON.stringify({ status: 'submitted', itemId: receipt.id }));
+    await answering;
+    assert.equal(store.deliveryOutcomePending, false);
+    assert.equal(store.outcomeUnknown, false);
+    assert.equal(store.asyncAnswerState(store.snapshot!.items[0]), '');
+    assert.equal(store.pendingAsyncQuestions.length, 2);
+  } finally {
+    reply.resolve('{}');
+    store.dispose();
+  }
+});
+
+test('Harmony late async receipt uses already received delivery even when its follow-up read fails', async () => {
+  for (const terminal of ['unknown', 'failed'] as const) {
+    const { store, responses, activate } = mockedStore();
+    activate();
+    const current = asyncQuestionSnapshot();
+    const reply = deferred<string>();
+    let reads = 0;
+    responses.command = async (method) => {
+      if (method === 'turn.send') return reply.promise;
+      if (++reads > 1) throw new Error('follow-up history failed');
+      return JSON.stringify(current);
+    };
+    try {
+      await store.chooseThread('thread');
+      const answering = store.answerAsyncQuestions('message', asyncQuestionAnswers());
+      store.receive({
+        type: 'event',
+        epoch: 'epoch',
+        seq: 10,
+        event: {
+          type: 'item.updated',
+          threadId: 'thread',
+          item: {
+            id: 'late-receipt',
+            turnId: 'turn',
+            type: 'userMessage',
+            role: 'user',
+            text: 'answer',
+            delivery: terminal,
+            status: terminal,
+          },
+        },
+      });
+      reply.resolve('{"status":"submitted","itemId":"late-receipt"}');
+      await answering;
+      assert.equal(
+        store.asyncAnswerState(store.snapshot!.items[0]),
+        terminal === 'unknown' ? 'unknown' : '',
+      );
+      assert.equal(store.deliveryOutcomePending, terminal === 'unknown');
+      assert.equal(store.syncFailed, true);
+    } finally {
+      reply.resolve('{}');
+      store.dispose();
+    }
   }
 });

@@ -22,7 +22,7 @@ struct TimelineItem {
         } else {
           if (this.store.asyncQuestionRequests(this.model.item).length > 0) {
             RequestCard({ request: this.store.asyncQuestionRequests(this.model.item)[0],
-              connected: this.store.ready && !this.store.readOnly && !this.store.asyncAnswerState(this.model.item) && !this.store.permissionChangeState,
+              connected: this.store.ready && !this.store.readOnly && !this.store.asyncAnswerState(this.model.item) && !this.store.permissionChangeState && !this.store.deliveryOutcomePending,
               busy: this.store.busy || this.store.sending || this.store.retryingWrite,
               dismissible: true, dismissalDisabled: !!this.store.asyncAnswerState(this.model.item),
               onDismissQuestion: (questionId: string) => this.store.setAsyncQuestionIgnored(this.model.item.id, questionId, true),
@@ -43,7 +43,7 @@ struct TimelineItem {
             }.width('100%').padding(12)
           }, (question: InputQuestion) => JSON.stringify(question))
           if (this.store.asyncAnswerState(this.model.item) === 'sent') {
-            Text('回答已发送，等待会话确认；请勿重复提交。')
+            Text('回答已提交，等待后端确认；请勿重复提交。')
               .fontSize(13).fontColor(GREEN).width('100%').padding(12)
           } else if (this.store.asyncAnswerState(this.model.item) === 'unknown') {
             Text('回答结果待确认。请先同步并核对会话，再点击上方“我已核对”。')

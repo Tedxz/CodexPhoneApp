@@ -10,6 +10,7 @@ function copyItem(item: ConversationItem, text: string, status: string | undefin
     text: text,
     createdAt: item.createdAt,
     status: status,
+    delivery: item.delivery,
     images: item.images,
     questions: item.questions,
     answeredQuestionIds: item.answeredQuestionIds
@@ -85,6 +86,14 @@ export function applyEvent(snapshot: ThreadSnapshot | undefined, event: GatewayE
     return result;
   }
   if (event.threadId !== snapshot.thread.id) return snapshot;
+  if (event.type === 'turn.completed' && event.turnId && snapshot.thread.activeTurnId === event.turnId) {
+    const thread = snapshot.thread;
+    result.thread = { id: thread.id, title: thread.title, preview: thread.preview, cwd: thread.cwd,
+      status: event.status === 'failed' ? 'systemError' : 'idle', updatedAt: thread.updatedAt,
+      lastActivityAt: thread.lastActivityAt, model: thread.model, source: thread.source,
+      isSubagent: thread.isSubagent, canAcceptDirectInput: thread.canAcceptDirectInput };
+    return result;
+  }
   if (event.type === 'thread.metadata.updated' && event.metadata) {
     result.metadata = event.metadata;
     return result;

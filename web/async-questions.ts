@@ -7,6 +7,7 @@ export interface AsyncAnswerSubmission {
   itemId: string;
   questionIds: string[];
   state: AsyncAnswerState;
+  messageId?: string;
 }
 
 /** Only authoritative answer metadata or an explicit unknown-outcome acknowledgement unlocks a card. */
@@ -50,21 +51,29 @@ export class AsyncAnswerSubmissions {
     return entry;
   }
 
-  finish(entry: AsyncAnswerSubmission, state?: 'sent' | 'unknown'): boolean {
+  finish(entry: AsyncAnswerSubmission, state?: 'sent' | 'unknown', messageId?: string): boolean {
     const key = JSON.stringify([entry.threadId, entry.itemId]);
     if (this.entries.get(key) !== entry) return false;
-    if (state) entry.state = state;
-    else this.entries.delete(key);
+    if (state) {
+      entry.state = state;
+      if (messageId) entry.messageId = messageId;
+    } else this.entries.delete(key);
     return true;
   }
 
   reconcile(threadId: string, items: ConversationItem[]): AsyncAnswerSubmission[] {
     const confirmed: AsyncAnswerSubmission[] = [];
-    for (const [key, entry] of this.entries)
-      if (entry.threadId === threadId && questionsAnswered(entry.questionIds, items)) {
+    for (const [key, entry] of this.entries) {
+      if (entry.threadId !== threadId) continue;
+      if (questionsAnswered(entry.questionIds, items)) {
         this.entries.delete(key);
         confirmed.push(entry);
+      } else if (entry.messageId) {
+        const message = items.find((item) => item.id === entry.messageId && item.role === 'user');
+        if (message?.delivery === 'unknown') entry.state = 'unknown';
+        else if (message?.delivery === 'failed') this.entries.delete(key);
       }
+    }
     return confirmed;
   }
 

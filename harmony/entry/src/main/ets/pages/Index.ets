@@ -1547,7 +1547,7 @@ struct Index {
             this.updateComposerAnchor();
           })
           .padding(0).height(44).width(44).backgroundColor(PRIMARY_BACKGROUND)
-          .enabled(!this.store.readOnly && this.store.ready && !this.store.busy && !this.store.sending && !this.store.uploading && !this.store.permissionChangeState &&
+          .enabled(!this.store.readOnly && this.store.ready && !this.store.busy && !this.store.sending && !this.store.uploading && !this.store.permissionChangeState && !this.store.deliveryOutcomePending &&
             this.store.snapshot?.thread.canAcceptDirectInput !== false &&
             (!!this.store.draft.trim() || this.store.attachments.length > 0))
           .accessibilityText(this.store.snapshot?.thread.status === 'active' ? '补充当前任务' : '发送消息')

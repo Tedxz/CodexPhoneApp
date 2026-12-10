@@ -218,3 +218,20 @@ test('question dismissal persistence validates records and separates server, tar
     assert.equal(parsed.length, 2);
   }
 });
+
+test('submission receipts do not answer questions before their own confirmation', () => {
+  for (const helpers of [questions, nativeQuestions]) {
+    for (const delivery of ['sending', 'submitted', 'unknown', 'failed'] as const)
+      assert.equal(
+        helpers.questionsAnswered([qid(0)], [{ ...answerItem, delivery, status: delivery }]),
+        false,
+      );
+    assert.equal(
+      helpers.questionsAnswered(
+        [qid(0)],
+        [{ ...answerItem, delivery: 'confirmed', status: 'confirmed' }],
+      ),
+      true,
+    );
+  }
+});

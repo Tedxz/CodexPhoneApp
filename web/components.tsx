@@ -98,6 +98,16 @@ export function Message({
     turnStatus: '任务状态',
     contextCompaction: '上下文整理',
   };
+  const deliveryLabel =
+    item.role === 'user' && item.delivery
+      ? {
+          sending: '正在提交',
+          submitted: '已提交，等待后端确认',
+          confirmed: '',
+          unknown: '结果待确认',
+          failed: '发送失败',
+        }[item.delivery]
+      : '';
   if (!item.role)
     return (
       <details className="tool-card" open={item.type === 'error' || item.type === 'turnStatus'}>
@@ -129,6 +139,11 @@ export function Message({
           </div>
         )}
       </div>
+      {deliveryLabel && (
+        <p className={`message-delivery ${item.delivery}`} role="status">
+          {deliveryLabel}
+        </p>
+      )}
     </article>
   );
 }

@@ -151,3 +151,30 @@ test('native history rejects raw patches and removes oversized stale replacement
   cache.put('', snapshot());
   assert.equal(cache.get('', 'thread'), undefined);
 });
+
+test('native durable history preserves user delivery states without treating them as confirmation', () => {
+  for (const delivery of ['sending', 'submitted', 'unknown', 'failed', 'confirmed'] as const) {
+    const cache = new SnapshotCache();
+    const original = snapshot(delivery);
+    original.items = [
+      {
+        id: 'user',
+        turnId: 'turn',
+        type: 'userMessage',
+        role: 'user',
+        text: 'original input',
+        delivery,
+        status: delivery,
+      },
+    ];
+    cache.put('scope', original);
+    const restored = new SnapshotCache();
+    restored.restore(cache.dump());
+    const saved = restored.get('scope', delivery)!;
+    assert.equal(saved.items[0].text, 'original input');
+    assert.equal(saved.items[0].delivery, delivery);
+    assert.equal(saved.items[0].status, delivery);
+    assert.equal(saved.readOnly, true);
+    assert.ok(historySync.validHistoryBase(saved));
+  }
+});

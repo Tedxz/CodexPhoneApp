@@ -55,7 +55,8 @@ export class SessionReminderTracker {
   }
 
   private rememberAnswers(scope: string, threadId: string, item: ConversationItem): void {
-    if (item.role !== 'user') return;
+    if (item.role !== 'user' || (item.delivery !== undefined && item.delivery !== 'confirmed'))
+      return;
     for (const id of item.answeredQuestionIds || []) {
       if (id) this.claim(reminderKey(scope, threadId, 'answer', id));
     }

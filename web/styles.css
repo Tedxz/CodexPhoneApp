@@ -1225,6 +1225,18 @@ input.search::placeholder {
   padding: 13px 18px;
   white-space: pre-wrap;
 }
+.message-delivery {
+  margin: 4px 2px 0;
+  color: #78846e;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.message-delivery.unknown {
+  color: #8a692e;
+}
+.message-delivery.failed {
+  color: #a54a3a;
+}
 .message.assistant {
   padding-right: 3%;
 }

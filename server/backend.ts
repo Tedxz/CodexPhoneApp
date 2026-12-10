@@ -29,4 +29,6 @@ export type BackendAdapter = Pick<
     /** Lightweight external-change validation for a currently watched session. */
     checkHistory?: (threadId: string) => void;
     invalidateCatalog?: () => void;
+    /** Persist final local send receipts after disconnecting, without retrying operations. */
+    flushSentMessages?: () => Promise<void>;
   };

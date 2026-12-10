@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AgyAdapter } from '../server/agy.js';
+import { AgySentMessageStore } from '../server/agy-sent-messages.js';
 import { CodexError } from '../server/codex.js';
 import type { AgyMessageTimeHistory } from '../server/agy-message-time-match.js';
 import type { AcpTransport } from '../server/acp.js';
@@ -509,7 +510,8 @@ test('agy pending and rejected prompts keep the previous preview, and a confirme
   await tick();
   assert.equal((await adapter.listThreads()).data[0].preview, '历史问题');
   transport.fail(transport.methods('session/prompt')[0].id, -32602, 'not accepted');
-  await assert.rejects(rejected);
+  await rejected;
+  await tick();
   assert.equal((await adapter.listThreads()).data[0].preview, '历史问题');
   const accepted = adapter.send({ threadId: 'saved', text: '最终  用户\n提问' });
   await tick();
@@ -896,85 +898,104 @@ test('agy explicit full recovery rereads external changes and invalidates old hi
   await assert.rejects(adapter.snapshot('saved', first.nextCursor!), { code: 'INVALID_CURSOR' });
 });
 
-test('agy waits for its prompt reply and never acknowledges unrelated idle output or pipe flush', async (t) => {
-  const { adapter, transport, events } = fixture(t);
+test('agy publishes submitted user text promptly without treating assistant output as confirmation', async (t) => {
+  const { adapter, transport, events } = fixture(t, { requestTimeoutMs: 20 });
   await adapter.createThread({ cwd: '/project' });
-  let accepted = false;
-  const sent = adapter.send({ threadId: 'created', text: 'new prompt' }).then((v) => {
-    accepted = true;
-    return v;
-  });
-  await tick();
-  assert.equal(accepted, false);
-  const pending = (await adapter.snapshot('created')).items[0];
-  assert.equal(pending.role, undefined);
-  assert.notEqual(pending.type, 'userMessage');
+  const result = (await adapter.send({ threadId: 'created', text: 'new prompt' })) as {
+    turnId: string;
+    itemId: string;
+    status: string;
+    delivery: string;
+  };
+  assert.equal(result.status, 'submitted');
+  assert.equal(result.delivery, 'submitted');
+  const initial = (await adapter.snapshot('created')).items[0];
+  assert.equal(initial.role, 'user');
+  assert.equal(initial.type, 'userMessage');
+  assert.equal(initial.text, 'new prompt');
+  assert.equal(initial.id, result.itemId);
+  assert.equal(initial.delivery, 'submitted');
+  assert.equal(initial.status, initial.delivery);
+  assert.ok(events.some((e) => e.type === 'item.updated' && e.item.delivery === 'sending'));
   transport.update('created', {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: 'answer' },
   });
-  await tick();
-  assert.equal(accepted, false);
-  const snapshot = await adapter.snapshot('created');
+  await delay(30);
+  const running = await adapter.snapshot('created');
+  assert.equal(running.thread.activeTurnId, result.turnId);
   assert.deepEqual(
-    snapshot.items.map((i) => i.role),
-    [undefined, 'assistant'],
+    running.items.map((i) => i.role),
+    ['user', 'assistant'],
   );
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
+  assert.equal(running.items[0].delivery, 'submitted', 'a long task is not an unknown write');
   transport.reply(transport.methods('session/prompt')[0].id, {
     stopReason: 'end_turn',
     usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 },
   });
-  const result = (await sent) as { turnId: string };
-  assert.ok(result.turnId);
-  const confirmed = events.find((e) => e.type === 'item.updated' && e.item.role === 'user');
-  assert.equal(confirmed?.type === 'item.updated' && confirmed.item.id, pending.id);
   await tick();
-  const metadata = events.filter((e) => e.type === 'thread.metadata.updated').at(-1);
-  assert.equal(
-    metadata?.type === 'thread.metadata.updated' && metadata.metadata.tokenUsage?.last?.totalTokens,
-    12,
-  );
-  assert.ok(events.some((e) => e.type === 'turn.completed' && e.status === 'completed'));
+  const finished = await adapter.snapshot('created');
+  assert.equal(finished.items[0].delivery, 'confirmed');
+  assert.equal(finished.thread.status, 'idle');
+  assert.equal(finished.thread.activeTurnId, undefined);
+  assert.equal(finished.metadata?.tokenUsage?.last?.totalTokens, 12);
+  assert.equal(events.filter((e) => e.type === 'turn.completed').length, 1);
 });
 
-test('agy rejects a refused prompt without a falsely accepted history item', async (t) => {
+test('agy preserves refused user text as failed instead of pretending it was confirmed', async (t) => {
   const { adapter, transport, events } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  const sent = adapter.send({ threadId: 'created', text: 'rejected' });
-  await tick();
+  await adapter.send({ threadId: 'created', text: 'rejected' });
   transport.fail(transport.methods('session/prompt')[0].id, -32602, 'invalid input');
-  await assert.rejects(sent, { code: 'AGY_-32602' });
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
+  await tick();
+  const snapshot = await adapter.snapshot('created');
+  const user = snapshot.items.find((i) => i.role === 'user')!;
+  assert.equal(user.text, 'rejected');
+  assert.equal(user.delivery, 'failed');
+  assert.equal(user.status, 'failed');
+  assert.equal(snapshot.thread.activeTurnId, undefined);
+  assert.equal(snapshot.thread.status, 'systemError');
+  assert.equal(
+    events.some((e) => e.type === 'item.updated' && e.item.delivery === 'confirmed'),
+    false,
+  );
 });
 
-test('agy preserves a confirmed user message when the corresponding prompt later fails', async (t) => {
-  const { adapter, transport, events } = fixture(t);
+test('agy rejects an already known prompt refusal before reporting submission', async (t) => {
+  const { adapter, transport } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  const sent = adapter.send({ threadId: 'created', text: 'accepted before execution failed' });
-  await tick();
+  transport.handler = (message) => {
+    if (message.method !== 'session/prompt') return false;
+    transport.fail(message.id, -32602, 'invalid input');
+    return true;
+  };
+  await assert.rejects(adapter.send({ threadId: 'created', text: 'refused immediately' }), {
+    code: 'AGY_-32602',
+  });
+  assert.equal((await adapter.snapshot('created')).items[0].delivery, 'failed');
+});
+
+test('agy preserves a confirmed user message when its execution later fails', async (t) => {
+  const { adapter, transport } = fixture(t);
+  await adapter.createThread({ cwd: '/project' });
+  const result = (await adapter.send({ threadId: 'created', text: 'accepted input' })) as {
+    itemId: string;
+  };
   transport.update('created', {
     sessionUpdate: 'user_message_chunk',
-    content: { type: 'text', text: 'accepted before execution failed' },
+    content: { type: 'text', text: 'accepted input' },
   });
-  const { turnId } = (await sent) as { turnId: string };
-  const confirmed = events.find((e) => e.type === 'item.updated' && e.item.role === 'user');
-  assert.ok(confirmed?.type === 'item.updated');
   transport.fail(transport.methods('session/prompt')[0].id, -32603, 'execution failed');
   await tick();
-  const userUpdates = events.filter(
-    (e) => e.type === 'item.updated' && e.item.id === confirmed.item.id,
-  );
-  const lastUserUpdate = userUpdates.at(-1);
-  assert.equal(lastUserUpdate?.type === 'item.updated' && lastUserUpdate.item.role, 'user');
-  const failed = events.find((e) => e.type === 'item.updated' && e.item.status === 'failed');
-  assert.ok(failed?.type === 'item.updated');
-  assert.notEqual(failed.item.id, confirmed.item.id);
-  assert.equal(failed.item.turnId, turnId);
-  assert.match(failed.item.text, /本轮执行失败.*请核对结果/);
+  const snapshot = await adapter.snapshot('created');
+  assert.equal(snapshot.items.find((i) => i.id === result.itemId)?.delivery, 'confirmed');
+  const failure = snapshot.items.find((i) => i.type === 'turnStatus' && i.status === 'failed');
+  assert.ok(failure);
+  assert.notEqual(failure.id, result.itemId);
+  assert.match(failure.text, /本轮执行失败.*请核对结果/);
 });
 
-test('agy treats a failed write without a close event as unknown and forces history reconciliation', async (t) => {
+test('agy uncertain writes keep visible unknown user text and never accept stale replies', async (t) => {
   const { adapter, transport, events } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
   transport.handler = (message) => {
@@ -988,170 +1009,433 @@ test('agy treats a failed write without a close event as unknown and forces hist
   await tick();
   assert.equal(transport.closed, true);
   assert.equal(adapter.connection.connected, false);
-  assert.equal(adapter.connection.errorCode, 'OUTCOME_UNKNOWN');
-  assert.equal(transport.methods('session/prompt').length, 1);
-  assert.equal(
-    events.filter(
-      (e) => e.type === 'item.updated' && (e.item.role === 'user' || e.item.status === 'failed'),
-    ).length,
-    0,
-  );
-  const placeholder = events.find((e) => e.type === 'item.updated');
-  assert.ok(placeholder?.type === 'item.updated');
-  assert.equal(placeholder.item.status, 'pending');
+  const last = events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').at(-1);
+  assert.ok(last?.type === 'item.updated');
+  assert.equal(last.item.text, 'possibly delivered');
+  assert.equal(last.item.delivery, 'unknown');
+  assert.equal(last.item.status, 'unknown');
   transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
   await tick();
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
+  assert.equal(
+    events.some((e) => e.type === 'item.updated' && e.item.delivery === 'confirmed'),
+    false,
+  );
+  assert.equal(transport.methods('session/prompt').length, 1);
 });
 
-test('agy never joins different or missing echo message IDs into a prompt acknowledgement', async (t) => {
+test('agy never joins different or missing echo IDs into a submission confirmation', async (t) => {
   for (const ids of [
     ['one', 'two'],
     [undefined, undefined],
   ]) {
-    const { adapter, transport, events } = fixture(t);
+    const { adapter, transport } = fixture(t);
     await adapter.createThread({ cwd: '/project' });
-    let accepted = false;
-    const sent = adapter.send({ threadId: 'created', text: 'new message' }).then(() => {
-      accepted = true;
-    });
-    await tick();
+    const result = (await adapter.send({ threadId: 'created', text: 'new message' })) as {
+      itemId: string;
+    };
     for (const [n, text] of ['new ', 'message'].entries())
       transport.update('created', {
         sessionUpdate: 'user_message_chunk',
         ...(ids[n] ? { messageId: ids[n] } : {}),
         content: { type: 'text', text },
       });
-    await tick();
-    assert.equal(accepted, false);
     assert.equal(
-      events.filter(
-        (e) => e.type === 'item.updated' && e.item.role === 'user' && e.item.text === 'new message',
-      ).length,
-      0,
+      (await adapter.snapshot('created')).items.find((i) => i.id === result.itemId)?.delivery,
+      'submitted',
     );
     transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
-    await sent;
-    assert.equal(accepted, true);
+    await tick();
+    assert.equal(
+      (await adapter.snapshot('created')).items.find((i) => i.id === result.itemId)?.delivery,
+      'confirmed',
+    );
   }
 });
 
-test('agy text echo cannot acknowledge a prompt containing images', async (t) => {
+test('agy text echo cannot confirm the image part of a submitted message', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'agy-echo-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const image = join(directory, 'test.png');
-  await writeFile(
-    image,
-    Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGdUAAAAASUVORK5CYII=',
-      'base64',
-    ),
-  );
-  const { adapter, transport, events } = fixture(t);
+  await writeFile(image, Buffer.from('89504e470d0a1a0a00000000', 'hex'));
+  const { adapter, transport } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  let accepted = false;
-  const sent = adapter
-    .send({ threadId: 'created', text: 'describe image', imagePaths: [image] })
-    .then(() => {
-      accepted = true;
-    });
-  while (!transport.methods('session/prompt').length) await tick();
-  assert.equal(transport.methods('session/prompt')[0].params.prompt[1].type, 'image');
+  const result = (await adapter.send({
+    threadId: 'created',
+    text: 'describe image',
+    imagePaths: [image],
+  })) as { itemId: string };
   transport.update('created', {
     sessionUpdate: 'user_message_chunk',
     messageId: 'image-message',
     content: { type: 'text', text: 'describe image' },
   });
-  await tick();
-  assert.equal(accepted, false);
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
+  assert.equal(
+    (await adapter.snapshot('created')).items.find((i) => i.id === result.itemId)?.delivery,
+    'submitted',
+  );
   transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
-  await sent;
-  assert.equal(accepted, true);
+  await tick();
+  assert.equal(
+    (await adapter.snapshot('created')).items.find((i) => i.id === result.itemId)?.delivery,
+    'confirmed',
+  );
 });
 
-test('agy steering is confirmed only by its own full echo or reply, never an older stream', async (t) => {
-  const { adapter, transport, events } = fixture(t);
+test('agy a unique full echo confirms its own submission and duplicate echo IDs cannot confirm another', async (t) => {
+  const { adapter, transport } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  const first = adapter.send({ threadId: 'created', text: 'first' });
-  await tick();
+  await adapter.send({ threadId: 'created', text: 'first' });
   transport.update('created', {
     sessionUpdate: 'user_message_chunk',
+    messageId: 'first-echo',
     content: { type: 'text', text: 'first' },
   });
-  const { turnId } = (await first) as { turnId: string };
-  let accepted = false;
-  const steering = adapter
-    .send({ threadId: 'created', text: 'second', expectedTurnId: turnId })
-    .then((v) => {
-      accepted = true;
-      return v;
-    });
-  await tick();
+  const second = (await adapter.send({ threadId: 'created', text: 'second' })) as {
+    itemId: string;
+  };
   transport.update('created', {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: 'older output' },
   });
-  await tick();
-  assert.equal(accepted, false);
   transport.update('created', {
     sessionUpdate: 'user_message_chunk',
-    messageId: 'steering-message',
-    content: { type: 'text', text: 'sec' },
+    messageId: 'first-echo',
+    content: { type: 'text', text: 'second' },
   });
-  await tick();
-  assert.equal(accepted, false);
-  transport.update('created', {
-    sessionUpdate: 'user_message_chunk',
-    messageId: 'steering-message',
-    content: { type: 'text', text: 'ond' },
-  });
-  await steering;
   assert.equal(
-    events.filter(
-      (e) => e.type === 'item.updated' && e.item.role === 'user' && e.item.text === 'second',
-    ).length,
-    1,
+    (await adapter.snapshot('created')).items.find((i) => i.id === second.itemId)?.delivery,
+    'submitted',
+  );
+  for (const text of ['sec', 'ond'])
+    transport.update('created', {
+      sessionUpdate: 'user_message_chunk',
+      messageId: 'second-echo',
+      content: { type: 'text', text },
+    });
+  assert.equal(
+    (await adapter.snapshot('created')).items.find((i) => i.id === second.itemId)?.delivery,
+    'confirmed',
   );
 });
 
-test('agy unknown prompt outcome blocks retry and only its own late reply confirms delivery', async (t) => {
-  const { adapter, transport, events } = fixture(t, { requestTimeoutMs: 20 });
+test('agy permits explicit following messages while earlier submissions run and finishes only after all replies', async (t) => {
+  const { adapter, transport, events } = fixture(t, { requestTimeoutMs: 10 });
   await adapter.createThread({ cwd: '/project' });
-  const sent = adapter.send({ threadId: 'created', text: 'uncertain' });
-  const assertion = assert.rejects(sent, { code: 'OUTCOME_UNKNOWN' });
-  await delay(30);
-  await assertion;
-  await assert.rejects(adapter.send({ threadId: 'created', text: 'uncertain' }), {
-    code: 'OUTCOME_UNKNOWN',
-  });
-  assert.equal(transport.methods('session/prompt').length, 1);
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
+  const first = (await adapter.send({ threadId: 'created', text: 'first' })) as {
+    turnId: string;
+    itemId: string;
+  };
+  const second = (await adapter.send({
+    threadId: 'created',
+    text: 'second',
+    expectedTurnId: first.turnId,
+  })) as { turnId: string; itemId: string };
+  assert.equal(second.turnId, first.turnId);
+  await delay(20);
   transport.update('created', {
-    sessionUpdate: 'agent_message_chunk',
-    content: { type: 'text', text: 'late response' },
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: 'second' },
   });
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
+  assert.deepEqual(
+    (await adapter.snapshot('created')).items
+      .filter((i) => i.role === 'user')
+      .map((i) => i.delivery),
+    ['submitted', 'submitted'],
+  );
+  transport.reply(transport.methods('session/prompt')[1].id, { stopReason: 'end_turn' });
+  await tick();
+  const middle = await adapter.snapshot('created');
+  assert.equal(middle.thread.activeTurnId, first.turnId);
+  assert.equal(middle.items.find((i) => i.id === first.itemId)?.delivery, 'submitted');
+  assert.equal(middle.items.find((i) => i.id === second.itemId)?.delivery, 'confirmed');
+  assert.equal(events.filter((e) => e.type === 'turn.completed').length, 0);
   transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
   await tick();
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 1);
+  const finished = await adapter.snapshot('created');
+  assert.equal(finished.thread.status, 'idle');
+  assert.equal(finished.thread.activeTurnId, undefined);
+  assert.equal(events.filter((e) => e.type === 'turn.completed').length, 1);
 });
 
-test('agy disconnect expires approvals and rejects pending mutations without replay', async (t) => {
+test('agy repeated text needs its own RPC response even after an earlier identical prompt finishes', async (t) => {
+  const { adapter, transport } = fixture(t);
+  await adapter.createThread({ cwd: '/project' });
+  const first = (await adapter.send({ threadId: 'created', text: 'same text' })) as {
+    itemId: string;
+  };
+  const second = (await adapter.send({ threadId: 'created', text: 'same text' })) as {
+    itemId: string;
+  };
+  transport.update('created', {
+    sessionUpdate: 'user_message_chunk',
+    messageId: 'ambiguous',
+    content: { type: 'text', text: 'same text' },
+  });
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await tick();
+  transport.update('created', {
+    sessionUpdate: 'user_message_chunk',
+    messageId: 'late-first-echo',
+    content: { type: 'text', text: 'same text' },
+  });
+  const middle = await adapter.snapshot('created');
+  assert.equal(middle.items.find((i) => i.id === first.itemId)?.delivery, 'confirmed');
+  assert.equal(middle.items.find((i) => i.id === second.itemId)?.delivery, 'submitted');
+  transport.reply(transport.methods('session/prompt')[1].id, { stopReason: 'end_turn' });
+  await tick();
+  assert.equal(
+    (await adapter.snapshot('created')).items.find((i) => i.id === second.itemId)?.delivery,
+    'confirmed',
+  );
+});
+
+test('agy concurrent submissions preserve an unrelated incoming user message without confirming either', async (t) => {
+  const { adapter, transport } = fixture(t);
+  await adapter.createThread({ cwd: '/project' });
+  await adapter.send({ threadId: 'created', text: 'first local instruction' });
+  await adapter.send({ threadId: 'created', text: 'second local instruction' });
+  transport.update('created', {
+    sessionUpdate: 'user_message_chunk',
+    messageId: 'external-input',
+    content: { type: 'text', text: 'a clearly different third-party request' },
+  });
+  const snapshot = await adapter.snapshot('created');
+  assert.deepEqual(
+    snapshot.items.map((i) => i.text),
+    [
+      'first local instruction',
+      'second local instruction',
+      'a clearly different third-party request',
+    ],
+  );
+  assert.deepEqual(
+    snapshot.items.map((i) => i.delivery),
+    ['submitted', 'submitted', undefined],
+  );
+  assert.equal(snapshot.thread.status, 'active');
+});
+
+test('agy disconnect marks only unconfirmed submissions unknown without replaying them', async (t) => {
   const { adapter, transport, events } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  const sent = adapter.send({ threadId: 'created', text: 'pending' });
-  await tick();
-  const assertion = assert.rejects(sent, { code: 'OUTCOME_UNKNOWN' });
-  transport.emit('close', new Error('network down'));
-  await assertion;
+  const first = (await adapter.send({ threadId: 'created', text: 'confirmed' })) as {
+    itemId: string;
+  };
   transport.update('created', {
-    sessionUpdate: 'agent_message_chunk',
-    content: { type: 'text', text: 'stale' },
+    sessionUpdate: 'user_message_chunk',
+    content: { type: 'text', text: 'confirmed' },
   });
+  const second = (await adapter.send({ threadId: 'created', text: 'pending' })) as {
+    itemId: string;
+  };
+  transport.emit('close', new Error('network down'));
+  await tick();
+  const updates = events.filter((e) => e.type === 'item.updated');
+  const last = (id: string) =>
+    updates.filter((e) => e.type === 'item.updated' && e.item.id === id).at(-1);
+  const a = last(first.itemId),
+    b = last(second.itemId);
+  assert.equal(a?.type === 'item.updated' && a.item.delivery, 'confirmed');
+  assert.equal(b?.type === 'item.updated' && b.item.delivery, 'unknown');
   assert.equal(adapter.connection.connected, false);
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role).length, 0);
-  assert.equal(transport.methods('session/prompt').length, 1);
+  assert.equal(transport.methods('session/prompt').length, 2);
+});
+
+test('agy persists sending before writing ACP and serializes subsequent delivery states', async (t) => {
+  const saved: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { adapter, transport } = fixture(t, {
+    sentMessages: {
+      load: async () => [],
+      async save(_threadId, item, anchors) {
+        if (item.delivery === 'sending') {
+          assert.ok(Array.isArray(anchors));
+          await gate;
+        }
+        saved.push(item.delivery!);
+      },
+    },
+  });
+  await adapter.createThread({ cwd: '/project' });
+  const sending = adapter.send({ threadId: 'created', text: 'durable input' });
+  await tick();
+  assert.equal(transport.methods('session/prompt').length, 0);
+  assert.equal((await adapter.snapshot('created')).items[0].delivery, 'sending');
+  await assert.rejects(adapter.send({ threadId: 'created', text: 'concurrent' }), {
+    code: 'SEND_PENDING',
+  });
+  release();
+  await sending;
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await tick();
+  assert.deepEqual(saved, ['sending', 'submitted', 'confirmed']);
+});
+
+test('agy failed initial message persistence never sends ACP or claims an active task', async (t) => {
+  const { adapter, transport } = fixture(t, {
+    sentMessages: {
+      load: async () => [],
+      save: async () => {
+        throw new Error('disk full');
+      },
+    },
+  });
+  await adapter.createThread({ cwd: '/project' });
+  await assert.rejects(adapter.send({ threadId: 'created', text: 'unsaved' }), {
+    code: 'SEND_RECORD_UNAVAILABLE',
+  });
+  const snapshot = await adapter.snapshot('created');
+  assert.equal(transport.methods('session/prompt').length, 0);
+  assert.equal(snapshot.items[0].delivery, 'failed');
+  assert.equal(snapshot.thread.activeTurnId, undefined);
+});
+
+test('agy complete replay retains journal input and validates timestamps only against native messages', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'agy-journal-'));
+  const store = new AgySentMessageStore(directory, 'test-target');
+  const nativeMessages = [
+    { type: 'userMessage' as const, text: '历史问题' },
+    { type: 'agentMessage' as const, text: '历史回复' },
+    { type: 'agentMessage' as const, text: 'phone reply' },
+  ];
+  const { adapter, transport } = fixture(t, {
+    sentMessages: store,
+    loadMessageTimes: async () => recordedTimes(nativeMessages),
+  });
+  t.after(async () => {
+    adapter.close();
+    await adapter.flushSentMessages();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await adapter.subscribe('saved');
+  const result = (await adapter.send({ threadId: 'saved', text: 'phone input' })) as {
+    itemId: string;
+  };
+  transport.update('saved', {
+    sessionUpdate: 'agent_message_chunk',
+    messageId: 'phone-reply',
+    content: { type: 'text', text: 'phone reply' },
+  });
+  transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
+  await tick();
+  const original = (await adapter.snapshot('saved')).items.find((i) => i.id === result.itemId)!;
+  transport.history.push({
+    sessionUpdate: 'agent_message_chunk',
+    messageId: 'phone-reply',
+    content: { type: 'text', text: 'phone reply' },
+  });
+  await adapter.refreshSnapshot('saved');
+  await tick();
+  const refreshed = await adapter.snapshot('saved');
+  assert.deepEqual(
+    refreshed.items.map((i) => i.text),
+    ['历史问题', '历史回复', 'phone input', 'phone reply'],
+  );
+  const user = refreshed.items.find((i) => i.id === result.itemId)!;
+  assert.equal(user.delivery, 'confirmed');
+  assert.equal(user.createdAt, original.createdAt);
+  assert.equal(refreshed.items.find((i) => i.text === 'phone reply')?.createdAt, 1_770_000_002_000);
+  assert.equal(refreshed.thread.status, 'idle');
+  assert.equal(transport.methods('session/prompt').length, 1, 'history repair never resends input');
+});
+
+test('agy restored submissions are visible unknown facts, not active tasks or automatic retries', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'agy-journal-restore-'));
+  const originalStore = new AgySentMessageStore(directory, 'test-target');
+  await originalStore.save('saved', {
+    id: 'old-input',
+    turnId: 'old-turn',
+    type: 'userMessage',
+    role: 'user',
+    text: 'manually checked input',
+    delivery: 'submitted',
+    status: 'submitted',
+    createdAt: Date.now(),
+  });
+  const recoveredStore = new AgySentMessageStore(directory, 'test-target');
+  const { adapter, transport } = fixture(t, { sentMessages: recoveredStore });
+  t.after(async () => {
+    adapter.close();
+    await adapter.flushSentMessages();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await adapter.listThreads();
+  const stale = (
+    adapter as unknown as {
+      sessions: Map<string, { thread: { activeTurnId?: string } }>;
+    }
+  ).sessions.get('saved')!;
+  stale.thread.activeTurnId = 'obsolete-local-turn';
+  const restored = await adapter.subscribe('saved');
+  assert.equal(restored.items.find((i) => i.id === 'old-input')?.delivery, 'unknown');
+  assert.equal(restored.thread.activeTurnId, undefined);
+  assert.equal(restored.thread.status, 'idle');
+  assert.equal(restored.thread.preview, '历史问题');
+  assert.equal(transport.methods('session/prompt').length, 0);
+  const submitted = (await adapter.send({ threadId: 'saved', text: 'manually checked input' })) as {
+    itemId: string;
+  };
+  assert.equal(
+    transport.methods('session/prompt').length,
+    1,
+    'an explicit manual send is not permanently blocked by an old generation',
+  );
+  adapter.close();
+  await adapter.flushSentMessages();
+  const saved = await recoveredStore.load('saved');
+  assert.equal(
+    saved.find((record) => record.item.id === submitted.itemId)?.item.delivery,
+    'unknown',
+  );
+});
+
+test('agy shutdown flush waits for the unknown transition of a submitted message', async (t) => {
+  const states: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { adapter } = fixture(t, {
+    sentMessages: {
+      load: async () => [],
+      save: async (_id, item) => {
+        if (item.delivery === 'unknown') await gate;
+        states.push(item.delivery!);
+      },
+    },
+  });
+  await adapter.createThread({ cwd: '/project' });
+  await adapter.send({ threadId: 'created', text: 'still running when closed' });
+  adapter.close();
+  let flushed = false;
+  const flushing = adapter.flushSentMessages().then(() => {
+    flushed = true;
+  });
+  await tick();
+  assert.equal(flushed, false);
+  release();
+  await flushing;
+  assert.deepEqual(states, ['sending', 'submitted', 'unknown']);
+});
+
+test('agy journal read failure preserves native history with an explicit warning', async (t) => {
+  const { adapter } = fixture(t, {
+    sentMessages: {
+      load: async () => {
+        throw new Error('corrupt file');
+      },
+      save: async () => {},
+    },
+  });
+  const snapshot = await adapter.subscribe('saved');
+  assert.deepEqual(
+    snapshot.items.map((i) => i.text),
+    ['历史问题', '历史回复'],
+  );
+  assert.match(snapshot.warning!, /发送记录暂不可用/);
 });
 
 test('agy single-use approvals preserve original command details and never upgrade to always allow', async (t) => {
@@ -1310,48 +1594,44 @@ test('agy timed out replay tears down the connection and ignores late historical
   assert.equal(events.filter((e) => e.type === 'item.updated').length, 0);
 });
 
-test('agy pending approvals immediately release send as uncertain so legacy clients can respond', async (t) => {
-  const { adapter, transport, events } = fixture(t);
+test('agy approvals remain usable after a prompt is submitted without changing delivery to unknown', async (t) => {
+  const { adapter, transport } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  const sent = adapter.send({ threadId: 'created', text: 'needs permission' });
-  await tick();
+  await adapter.send({ threadId: 'created', text: 'needs permission' });
   transport.request(61, 'session/request_permission', {
     sessionId: 'created',
     toolCall: { toolCallId: 'tool', title: 'Run printf', rawInput: { CommandLine: 'printf OK' } },
     options: [{ optionId: 'once', kind: 'allow_once' }],
   });
-  await assert.rejects(sent, { code: 'OUTCOME_UNKNOWN' });
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 0);
-  await assert.rejects(adapter.send({ threadId: 'created', text: 'needs permission' }), {
-    code: 'OUTCOME_UNKNOWN',
-  });
-  const pending = (await adapter.snapshot('created')).pendingRequests[0];
-  await adapter.respond(pending.id, { decision: 'accept' });
+  const snapshot = await adapter.snapshot('created');
+  assert.equal(snapshot.items[0].delivery, 'submitted');
+  assert.equal(snapshot.pendingRequests.length, 1);
+  await adapter.respond(snapshot.pendingRequests[0].id, { decision: 'accept' });
   transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'end_turn' });
   await tick();
-  assert.equal(events.filter((e) => e.type === 'item.updated' && e.item.role === 'user').length, 1);
+  assert.equal((await adapter.snapshot('created')).items[0].delivery, 'confirmed');
   assert.equal(transport.methods('session/prompt').length, 1);
 });
 
-test('agy cancellation answers open permission requests and keeps unknown send unconfirmed until reply', async (t) => {
+test('agy cancellation leaves submission unconfirmed until its own final response', async (t) => {
   const { adapter, transport, events } = fixture(t);
   await adapter.createThread({ cwd: '/project' });
-  const sent = adapter.send({ threadId: 'created', text: 'cancelled prompt' });
-  await tick();
+  await adapter.send({ threadId: 'created', text: 'cancelled prompt' });
   transport.request(62, 'session/request_permission', {
     sessionId: 'created',
     toolCall: { toolCallId: 'tool', title: 'Run' },
     options: [{ optionId: 'yes', kind: 'allow_once' }],
   });
-  await assert.rejects(sent, { code: 'OUTCOME_UNKNOWN' });
   const snapshot = await adapter.snapshot('created');
   await adapter.interrupt('created', snapshot.thread.activeTurnId!);
   assert.deepEqual(transport.sent.find((m) => m.id === 62 && m.result)?.result, {
     outcome: { outcome: 'cancelled' },
   });
   assert.equal(transport.methods('session/cancel').length, 1);
+  assert.equal((await adapter.snapshot('created')).items[0].delivery, 'submitted');
   transport.reply(transport.methods('session/prompt')[0].id, { stopReason: 'cancelled' });
   await tick();
+  assert.equal((await adapter.snapshot('created')).items[0].delivery, 'confirmed');
   assert.ok(events.some((e) => e.type === 'turn.completed' && e.status === 'interrupted'));
 });
 

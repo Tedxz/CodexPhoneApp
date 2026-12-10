@@ -72,6 +72,7 @@ export function toolLabel(type: string): string {
 }
 
 export function itemStatus(status: string): string {
+  if (status === 'pending') return '待确认';
   if (status === 'inProgress') return '进行中';
   if (status === 'completed') return '已完成';
   if (status === 'failed') return '失败';

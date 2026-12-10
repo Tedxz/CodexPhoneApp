@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import type { BackendAdapter } from './backend.js';
 import { StdioAcpTransport, type AcpTransport } from './acp.js';
@@ -8,6 +8,11 @@ import { associateAgyQuota } from './agy-quota.js';
 import { isAgyPreviewSessionId } from './agy-previews.js';
 import { userMessagePreview } from './thread-preview.js';
 import { applyAgyMessageTimes, type AgyMessageTimeHistory } from './agy-message-time-match.js';
+import {
+  mergeAgySentMessages,
+  type AgySentMessage,
+  type AgySentMessages,
+} from './agy-sent-messages.js';
 import type {
   Capabilities,
   ConnectionState,
@@ -76,7 +81,8 @@ interface Session {
   metadata?: ThreadMetadata;
   warning?: string;
   promptCount: number;
-  echo: { text: string; offset: number }[];
+  echoTexts: Set<string>;
+  echoMessageIds: Set<string>;
   prompts: PromptReceipt[];
   previewRevision: number;
   previewReadAt: number;
@@ -88,6 +94,8 @@ interface Session {
   historyCheck?: Promise<void>;
   historyBaselineRead?: Promise<void>;
   timeHydrationNeeded: boolean;
+  /** Only native ACP items may establish the complete sequence used for DB timestamps. */
+  timeHydrationSource?: ConversationItem[];
   contentVersion: number;
 }
 interface PromptReceipt {
@@ -96,10 +104,9 @@ interface PromptReceipt {
   confirmed: boolean;
   offset: number;
   hasImages: boolean;
+  echoAllowed: boolean;
+  failure?: Error;
   echoMessageId?: string;
-  resolve(): void;
-  reject(error: Error): void;
-  timer?: NodeJS.Timeout;
 }
 interface Approval {
   wireId: WireId;
@@ -122,6 +129,7 @@ export interface AgyAdapterOptions {
   loadMessageTimes?: (threadId: string) => Promise<AgyMessageTimeHistory>;
   /** Fingerprint of committed step content, independent of catalog access timestamps. */
   loadHistoryRevision?: (threadId: string) => Promise<string | undefined>;
+  sentMessages?: AgySentMessages;
   /** Test/configuration knobs; neither expires a completed transcript. */
   catalogMaxAgeMs?: number;
   historyCheckIntervalMs?: number;
@@ -146,6 +154,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private sessions = new Map<string, Session>();
   private transcriptBytes = 0;
   private loads = new Map<string, Promise<Session>>();
+  private sentMessageWrites = new Map<string, Promise<void>>();
   private approvals = new Map<string, Approval>();
   private agentCapabilities: Obj = {};
   private modelCache?: { at: number; value: ModelOption[] };
@@ -289,13 +298,12 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       session.historyDirty = false;
       session.historyCheck = undefined;
       session.historyBaselineRead = undefined;
+      session.timeHydrationSource = undefined;
       session.promptCount = 0;
-      session.echo = [];
+      session.echoTexts.clear();
+      session.echoMessageIds.clear();
       for (const prompt of session.prompts) {
-        if (prompt.timer) clearTimeout(prompt.timer);
-        prompt.reject(
-          new CodexError('OUTCOME_UNKNOWN', 'agy 连接中断，消息是否接收尚未确认，请先同步核对'),
-        );
+        if (!prompt.confirmed) this.publishDelivery(session, prompt, 'unknown');
       }
       session.prompts = [];
       if (session.thread.status === 'active') {
@@ -327,6 +335,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     if (this.retry) clearTimeout(this.retry);
     this.retry = undefined;
     this.disconnected(new CodexError('DISCONNECTED', 'agy ACP 已关闭'));
+  }
+  /** Await receipt persistence after close, including transitions queued by an in-flight send. */
+  async flushSentMessages(): Promise<void> {
+    const failures: unknown[] = [];
+    while (this.sentMessageWrites.size) {
+      const results = await Promise.allSettled([...this.sentMessageWrites.values()]);
+      for (const result of results) if (result.status === 'rejected') failures.push(result.reason);
+    }
+    if (failures.length) throw new AggregateError(failures, '发送记录未能全部保存');
   }
   private request(
     method: string,
@@ -432,7 +449,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         modes: [],
         settings: {},
         promptCount: 0,
-        echo: [],
+        echoTexts: new Set(),
+        echoMessageIds: new Set(),
         prompts: [],
         previewRevision: 0,
         previewReadAt: 0,
@@ -560,7 +578,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private historyPreview(session: Session): void {
     for (let index = session.order.length - 1; index >= 0; index--) {
       const item = session.items.get(session.order[index])!;
-      if (item.role === 'user') {
+      if (item.role === 'user' && (!item.delivery || item.delivery === 'confirmed')) {
         this.setPreview(session, item.text || (item.images?.length ? '[图片]' : ''));
         return;
       }
@@ -681,6 +699,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         previousOrder = session.order,
         previousTools = session.tools,
         previousStableIds = session.stableItemIds,
+        previousTimeSource = session.timeHydrationSource,
         previousComplete = session.loaded,
         previousBytes = session.bytes;
       this.transcriptBytes -= session.bytes;
@@ -697,6 +716,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       session.loading = true;
       session.lastUsedAt = this.now();
       session.timeHydrationNeeded = true;
+      session.timeHydrationSource = undefined;
       try {
         // The revision must bracket the replay. A read taken only after load
         // could otherwise bless newer external steps as the version of old text.
@@ -714,6 +734,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         session.loaded = true;
         session.historyVersion++;
         session.thread.status = 'idle';
+        delete session.thread.activeTurnId;
         session.warning = undefined;
         this.configuration(session, result);
         const restored = applyAgyMessageTimes(
@@ -728,6 +749,34 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         for (const item of restored)
           if (item !== session.items.get(item.id)) this.put(session, item, false);
         if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+        let journalWarning = '';
+        if (this.options.sentMessages) {
+          let records: AgySentMessage[] | undefined;
+          try {
+            // The adapter queues transitions before invoking the store. A load
+            // must not overtake an already confirmed transition still awaiting I/O.
+            await this.sentMessageWrites.get(id);
+            records = await this.options.sentMessages.load(id);
+          } catch {
+            journalWarning = '本机发送记录暂不可用，当前历史可能缺少手机发出的消息';
+          }
+          if (generation !== this.generation)
+            throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+          if (records?.length) {
+            const native = session.order.map((itemId) => session.items.get(itemId)!);
+            const merged = mergeAgySentMessages(native, records);
+            session.timeHydrationSource = native;
+            this.transcriptBytes -= session.bytes;
+            session.bytes = 0;
+            session.items.clear();
+            session.order = [];
+            for (const item of merged) {
+              this.put(session, item, false);
+              if (generation !== this.generation)
+                throw new CodexError('DISCONNECTED', 'agy 连接已变化');
+            }
+          }
+        }
         const afterRevision = await this.readHistoryRevision(session);
         if (generation !== this.generation) throw new CodexError('DISCONNECTED', 'agy 连接已变化');
         session.historyRevision =
@@ -743,6 +792,8 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           session.warning = session.historyDirty
             ? '加载期间会话在其他客户端发生变化，将继续核对历史；也可手动完整同步'
             : '历史更新校验暂不可用；当前显示已读取内容，可手动完整同步';
+        if (journalWarning)
+          session.warning = [session.warning, journalWarning].filter(Boolean).join('；');
         this.hydrateMessageTimes(session, generation);
         this.historyPreview(session);
         return session;
@@ -754,6 +805,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           session.order = previousOrder;
           session.tools = previousTools;
           session.stableItemIds = previousStableIds;
+          session.timeHydrationSource = previousTimeSource;
         }
         // ACP load replays through untagged notifications. After a timeout there
         // is no safe way to distinguish late replay from the next load.
@@ -884,7 +936,9 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private hydrateMessageTimes(session: Session, generation: number): void {
     if (!this.options.loadMessageTimes || this.stopped || !this._connection.connected) return;
     const items = session.items;
-    const captured = session.order.map((id) => items.get(id)!);
+    const source = session.timeHydrationSource;
+    const captured = source ?? session.order.map((id) => items.get(id)!);
+    const contentVersion = session.contentVersion;
     if (!captured.some((item) => item.type === 'userMessage' || item.type === 'agentMessage'))
       return;
     let read = this.messageTimeReads.get(session.thread.id);
@@ -914,13 +968,25 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           !this._connection.connected
         )
           return;
+        if (source && session.contentVersion !== contentVersion) {
+          session.timeHydrationNeeded = true;
+          return;
+        }
         const current = session.order.map((id) => items.get(id)!);
         const currentById = new Map(current.map((item) => [item.id, item]));
         let changed = false;
-        for (const item of applyAgyMessageTimes(current, { history })) {
+        for (const item of applyAgyMessageTimes(source ?? current, { history })) {
           const previous = currentById.get(item.id);
-          if (item === previous || items.get(item.id) !== previous) continue;
-          this.put(session, item, false);
+          if (
+            !previous ||
+            item.createdAt === undefined ||
+            item.createdAt === previous.createdAt ||
+            item.type !== previous.type ||
+            item.text !== previous.text ||
+            items.get(item.id) !== previous
+          )
+            continue;
+          this.put(session, { ...previous, createdAt: item.createdAt }, false);
           if (generation !== this.generation) return;
           changed = true;
         }
@@ -1252,6 +1318,38 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       '当前 agy ACP 未映射权限配置，不能切换 Codex 权限模式',
     );
   }
+  private saveSentMessage(
+    session: Session,
+    item: ConversationItem,
+    anchors?: ConversationItem[],
+  ): Promise<void> {
+    const store = this.options.sentMessages;
+    if (!store) return Promise.resolve();
+    const id = session.thread.id;
+    const saved = structuredClone(item);
+    const savedAnchors = anchors ? structuredClone(anchors) : undefined;
+    const pending = (this.sentMessageWrites.get(id) ?? Promise.resolve())
+      .catch(() => {})
+      .then(() => store.save(id, saved, savedAnchors))
+      .finally(() => {
+        if (this.sentMessageWrites.get(id) === pending) this.sentMessageWrites.delete(id);
+      });
+    this.sentMessageWrites.set(id, pending);
+    return pending;
+  }
+  private publishDelivery(
+    session: Session,
+    receipt: PromptReceipt,
+    delivery: NonNullable<ConversationItem['delivery']>,
+  ): void {
+    if (receipt.item.delivery === delivery) return;
+    receipt.item = { ...receipt.item, delivery, status: delivery };
+    this.put(session, receipt.item);
+    void this.saveSentMessage(session, receipt.item).catch(() => {
+      session.warning = '消息状态暂未保存，请保留当前会话并核对发送结果';
+      this.event({ type: 'resync', threadId: session.thread.id });
+    });
+  }
   private put(session: Session, item: ConversationItem, broadcast = true): void {
     const bytes = Buffer.byteLength(JSON.stringify(item));
     const previousBytes = session.items.has(item.id)
@@ -1306,6 +1404,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       session.writable = false;
       session.historyRevision = undefined;
       session.historyDirty = false;
+      session.timeHydrationSource = undefined;
       session.historyVersion++;
       session.contentVersion++;
       if (this.transcriptBytes + additionalBytes <= limit) return;
@@ -1320,8 +1419,10 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     session.mutating = true;
     try {
       if (!session.writable) throw new CodexError('READ_ONLY', '请先接入该会话再发送消息');
-      if (session.prompts.some((prompt) => !prompt.confirmed))
+      if (session.prompts.some((prompt) => prompt.item.delivery === 'unknown'))
         throw new CodexError('OUTCOME_UNKNOWN', '上条消息尚未确认，请先同步核对，不会重复发送');
+      if (this.flights.size >= 240)
+        throw new CodexError('SEND_PENDING', '节点仍在处理较多请求，请等待已有请求完成后再发送');
       if (input.expectedTurnId && input.expectedTurnId !== session.thread.activeTurnId)
         throw new CodexError('TURN_CHANGED', '当前任务已变化，请同步后重试');
       await this.settings(session, input, assertAuthorized);
@@ -1354,12 +1455,6 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       )
         throw new CodexError('DISCONNECTED', 'agy 已断开，尚未发送');
       const turnId = session.thread.activeTurnId ?? randomUUID();
-      session.thread.activeTurnId = turnId;
-      session.thread.status = 'active';
-      session.thread.updatedAt = Date.now();
-      session.promptCount++;
-      session.streamKey = undefined;
-      session.streamType = undefined;
       const item: ConversationItem = {
         id: randomUUID(),
         turnId,
@@ -1369,37 +1464,48 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           input.text +
           (input.imagePaths?.length ? `\n[附加 ${input.imagePaths.length} 张图片]` : ''),
         createdAt: Date.now(),
+        delivery: 'sending',
+        status: 'sending',
+        ...(input.imagePaths?.length ? { images: [...input.imagePaths] } : {}),
       };
-      let receipt!: PromptReceipt;
-      const accepted = new Promise<void>((resolve, reject) => {
-        receipt = {
-          item,
-          text: input.text,
-          confirmed: false,
-          offset: 0,
-          hasImages: !!input.imagePaths?.length,
-          resolve,
-          reject,
-        };
-        receipt.timer = setTimeout(
-          () =>
-            reject(
-              new CodexError('OUTCOME_UNKNOWN', 'agy 尚未确认接收消息，请同步后核对，不会自动重发'),
-            ),
-          this.options.requestTimeoutMs ?? 30_000,
-        );
-        receipt.timer.unref();
-      });
-      void accepted.catch(() => {});
+      const textHash = createHash('sha256').update(input.text).digest('hex');
+      const receipt: PromptReceipt = {
+        item,
+        text: input.text,
+        confirmed: false,
+        offset: 0,
+        hasImages: !!input.imagePaths?.length,
+        // Repeated text cannot be associated with a particular RPC by echo alone.
+        echoAllowed: session.echoTexts.size < 4096 && !session.echoTexts.has(textHash),
+      };
+      const anchors = session.order.slice(-8).map((id) => session.items.get(id)!);
+      this.put(session, item);
+      try {
+        await this.saveSentMessage(session, item, anchors);
+      } catch {
+        this.publishDelivery(session, receipt, 'failed');
+        throw new CodexError('SEND_RECORD_UNAVAILABLE', '消息记录未能保存，尚未发送，请稍后重试');
+      }
+      try {
+        assertAuthorized?.();
+        if (generation !== this.generation || !this._connection.connected || !session.writable)
+          throw new CodexError('DISCONNECTED', 'agy 已断开，尚未发送');
+        if (this.flights.size >= 240)
+          throw new CodexError('SEND_PENDING', '节点仍在处理较多请求，当前消息尚未发送');
+      } catch (error) {
+        this.publishDelivery(session, receipt, 'failed');
+        throw error;
+      }
+      if (session.echoTexts.size < 4096) session.echoTexts.add(textHash);
+      for (const previous of session.prompts)
+        if (previous.text === input.text) previous.echoAllowed = receipt.echoAllowed = false;
+      session.thread.activeTurnId = turnId;
+      session.thread.status = 'active';
+      session.thread.updatedAt = Date.now();
+      session.promptCount++;
+      session.streamKey = undefined;
+      session.streamType = undefined;
       session.prompts.push(receipt);
-      this.put(session, {
-        id: item.id,
-        turnId,
-        type: 'turnStatus',
-        status: 'pending',
-        text: `消息待确认\n\n${item.text}`,
-        createdAt: item.createdAt,
-      });
       this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
       const call = this.request('session/prompt', { sessionId: input.threadId, prompt }, true, 0);
       void call.result.then(
@@ -1450,12 +1556,12 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
             );
             return;
           }
-          if (receipt.timer) clearTimeout(receipt.timer);
-          receipt.reject(error);
+          receipt.failure = error;
           session.prompts = session.prompts.filter((p) => p !== receipt);
           session.promptCount = Math.max(0, session.promptCount - 1);
+          if (!receipt.confirmed) this.publishDelivery(session, receipt, 'failed');
           this.put(session, {
-            id: receipt.confirmed ? randomUUID() : item.id,
+            id: randomUUID(),
             turnId,
             type: 'turnStatus',
             text: `${receipt.confirmed ? '本轮执行失败' : '发送请求失败'}：${errorMessage(error)}；请核对结果${receipt.confirmed ? '' : `\n\n${item.text}`}`,
@@ -1466,8 +1572,16 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
         },
       );
       await call.written;
-      await accepted;
-      return { turnId, status: session.promptCount ? 'inProgress' : 'completed' };
+      if (generation !== this.generation)
+        throw new CodexError('OUTCOME_UNKNOWN', '连接已变化，消息提交结果待核对，不会自动重发');
+      if (receipt.failure) throw receipt.failure;
+      if (!receipt.confirmed) this.publishDelivery(session, receipt, 'submitted');
+      return {
+        turnId,
+        itemId: receipt.item.id,
+        status: session.promptCount ? 'submitted' : 'completed',
+        delivery: receipt.item.delivery,
+      };
     } finally {
       session.mutating = false;
     }
@@ -1475,15 +1589,15 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
   private confirmPrompt(session: Session, receipt: PromptReceipt): void {
     if (receipt.confirmed) return;
     receipt.confirmed = true;
-    if (receipt.timer) clearTimeout(receipt.timer);
-    this.put(session, receipt.item);
+    if (receipt.echoMessageId && session.echoMessageIds.size < 4096)
+      session.echoMessageIds.add(receipt.echoMessageId);
+    this.publishDelivery(session, receipt, 'confirmed');
     this.setPreview(
       session,
       receipt.text.trim() ? receipt.text : receipt.hasImages ? '[图片]' : '',
     );
     session.streamKey = undefined;
     session.streamType = undefined;
-    receipt.resolve();
   }
   private finish(
     session: Session,
@@ -1496,7 +1610,6 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
     session.thread.lastActivityAt = Date.now();
     session.streamKey = undefined;
     session.streamType = undefined;
-    session.echo = [];
     this.event({ type: 'thread.changed', thread: { ...session.thread } }, session);
     this.event({ type: 'turn.completed', threadId: session.thread.id, turnId, status }, session);
     for (const [id, approval] of this.approvals)
@@ -1587,11 +1700,18 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       const text = textContent(update.content);
       if (!text) return;
       if (kind === 'user_message_chunk' && !session.loading) {
-        // A text echo cannot acknowledge the image part of a multimodal prompt.
-        if (session.prompts.some((p) => !p.confirmed && p.hasImages)) return;
-        const receipt = session.prompts.find((p) => !p.confirmed && p.text);
+        const messageId = str(update.messageId);
+        if (messageId && session.echoMessageIds.has(messageId)) return;
+        const unconfirmed = session.prompts.filter((p) => !p.confirmed);
+        // ACP does not associate echoes with request IDs. Concurrent prompts,
+        // repeated text, and image input need their own final RPC responses.
+        const ambiguous =
+          unconfirmed.length > 1 || unconfirmed.some((p) => p.hasImages || !p.echoAllowed);
+        // Ambiguous echoes do not establish delivery, but a clearly different
+        // user's message is still genuine incoming conversation content.
+        if (ambiguous && unconfirmed.some((p) => p.text.includes(text))) return;
+        const receipt = ambiguous ? undefined : unconfirmed[0];
         if (receipt) {
-          const messageId = str(update.messageId);
           if (
             receipt.offset &&
             (!messageId ||
@@ -1603,6 +1723,7 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
           }
           if (text === receipt.text) {
             receipt.offset = text.length;
+            receipt.echoMessageId = messageId || undefined;
             this.confirmPrompt(session, receipt);
             return;
           } else if (messageId && receipt.text.slice(receipt.offset).startsWith(text)) {
@@ -1795,19 +1916,6 @@ export class AgyAdapter extends EventEmitter implements BackendAdapter {
       }
     }
     this.approvals.set(id, approval);
-    // Legacy clients disable approval/stop controls while turn.send is pending.
-    // Release that wait as uncertain, without claiming acceptance or allowing
-    // a retry, so the user can answer the very request blocking this turn.
-    for (const receipt of session.prompts)
-      if (!receipt.confirmed) {
-        if (receipt.timer) clearTimeout(receipt.timer);
-        receipt.reject(
-          new CodexError(
-            'OUTCOME_UNKNOWN',
-            'agy 需要先处理待办，消息结果待确认；请回答问题或处理审批，不要重复发送',
-          ),
-        );
-      }
     this.event({ type: 'request.pending', request: { ...request } }, session);
   }
   private formQuestions(params: Obj): InputQuestion[] | undefined {

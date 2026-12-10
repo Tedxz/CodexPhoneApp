@@ -172,6 +172,9 @@ export function validHistoryBase(snapshot: ThreadSnapshot): boolean {
         !version ||
         typeof item.id !== 'string' ||
         !item.id ||
+        (item.delivery !== undefined &&
+          (!['sending', 'submitted', 'confirmed', 'unknown', 'failed'].includes(item.delivery) ||
+            item.status !== item.delivery)) ||
         seen.has(item.id) ||
         item.id !== version.id ||
         historyItemHash(item) !== version.hash

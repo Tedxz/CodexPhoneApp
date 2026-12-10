@@ -40,6 +40,8 @@ export interface ConversationItem {
   /** Recorded item start/send time in Unix milliseconds; absent when unknown. */
   createdAt?: number;
   status?: string;
+  /** Local send receipt, not inferred from assistant output. Mirrored in status for v1 history hashes. */
+  delivery?: 'sending' | 'submitted' | 'confirmed' | 'unknown' | 'failed';
   images?: string[];
   /** Async questions attached to an assistant message, with stable reply IDs. */
   questions?: InputQuestion[];

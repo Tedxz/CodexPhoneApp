@@ -52,7 +52,13 @@ export function activityRows(
   for (let index = 0; index < items.length; index++) {
     const item = items[index];
     // Preserve every question-bearing item, including an empty question array.
-    if (!item.role && item.questions === undefined) continue;
+    // Old gateways represented submitted input as a pending status card. Keep
+    // that original text visible during rolling client/server upgrades too.
+    const legacyPendingInput =
+      item.type === 'turnStatus' &&
+      item.status === 'pending' &&
+      item.text.startsWith('消息待确认\n\n');
+    if (!item.role && item.questions === undefined && !legacyPendingInput) continue;
     if (start < index) {
       appendActivity(index, `activity:${item.id}`);
     }

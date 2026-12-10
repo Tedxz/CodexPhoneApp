@@ -36,6 +36,8 @@ import { sanitizeDiagnosticReport } from '../shared/diagnostics';
 import { diagnostics } from './diagnostics';
 import { readLatestSnapshot, SnapshotReads } from './sync';
 import { readIncrementalHistory } from './history-read';
+import { remainingDraftAttachments, remainingDraftText } from './draft-submission';
+import { MessageDeliveries } from './message-delivery';
 import {
   SnapshotPreviewCache,
   snapshotPreview,
@@ -364,6 +366,7 @@ function TargetWorkspace({
   const [genericOutcomeUnknown, setOutcomeUnknown] = useState(false);
   const [creationOutcomeUnknown, setCreationOutcomeUnknown] = useState(false);
   const uncertainThreads = useRef(new Set<string>());
+  const messageDeliveries = useRef(new MessageDeliveries());
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [threads, setThreads] = useState<ThreadSummary[]>([]);
   const [nextThreads, setNextThreads] = useState<string | null>(null);
@@ -485,7 +488,8 @@ function TargetWorkspace({
           anchor: captureTimelineAnchor(timeline.current),
         };
       }
-      if (next && !preview && !previewOnlyRef.current) {
+      if (next && !next.cache && !preview && !previewOnlyRef.current) {
+        messageDeliveries.current.reconcileSnapshot(next);
         if (
           next.thread.id !== snapshotRef.current?.thread.id ||
           next.thread.title !== snapshotRef.current?.thread.title ||
@@ -552,8 +556,10 @@ function TargetWorkspace({
   const reviewingAsyncQuestion = useRef(false);
   const fileInput = useRef<HTMLInputElement>(null);
   const transportReady = live && !!boot?.connection.connected;
+  const deliveryOutcomePending = messageDeliveries.current.hasUnknown(selected.current);
   const outcomeUnknown =
     genericOutcomeUnknown ||
+    deliveryOutcomePending ||
     asyncSubmissions.current.hasUnknown(selected.current) ||
     requestSubmissions.current.hasUnknown(selected.current);
   const syncView = describeSync({
@@ -672,6 +678,7 @@ function TargetWorkspace({
     client.current?.close();
     client.current = null;
     asyncSubmissions.current.clear();
+    messageDeliveries.current.clear();
     requestSubmissions.current.clear();
     permissionChanges.current.clear();
     nameChanges.current.clear();
@@ -1621,6 +1628,7 @@ function TargetWorkspace({
     if (
       !snapshot ||
       !ready ||
+      messageDeliveries.current.hasUnknown(snapshot.thread.id) ||
       previewOnlyRef.current ||
       snapshotRef.current?.readOnly ||
       historyOnly ||
@@ -1647,21 +1655,36 @@ function TargetWorkspace({
           : settings),
       });
       if (revision !== authRevision.current) return;
-      storeDraft(id, '', targetId);
-      attachmentDrafts.current.delete(id);
-      if (selection === selectionRevision.current) {
-        setDraft('');
-        setAttachments([]);
+      storeDraft(id, remainingDraftText(readDraft(id, targetId), text), targetId);
+      attachmentDrafts.current.set(
+        id,
+        remainingDraftAttachments(attachmentDrafts.current.get(id) || [], images),
+      );
+      if (id === selected.current) {
+        setDraft((current) => remainingDraftText(current, text));
+        setAttachments((current) => remainingDraftAttachments(current, images));
         reviewingAsyncQuestion.current = false;
         nearBottom.current = true;
       }
-      if (selection === selectionRevision.current) await syncSnapshot();
     } catch (e) {
       commandFailure(e, id, revision, selection);
+      return;
     } finally {
       if (revision === authRevision.current && selection === selectionRevision.current)
         setSending(false);
     }
+    if (revision !== authRevision.current || selection !== selectionRevision.current) return;
+    // A read failure after the receipt cannot change the submitted message's delivery state.
+    void syncSnapshot().catch((error) => {
+      if (
+        error instanceof StaleTargetRequest ||
+        revision !== authRevision.current ||
+        selection !== selectionRevision.current
+      )
+        return;
+      setNotice('消息已提交，但最新会话同步失败。请刷新核对，无需重复提交。');
+      setError(describeError(error));
+    });
   }
   function dismissAsyncQuestion(
     threadId: string,
@@ -1707,6 +1730,7 @@ function TargetWorkspace({
       current.thread.id !== selected.current ||
       !!asyncSubmissions.current.get(current.thread.id, itemId) ||
       !ready ||
+      messageDeliveries.current.hasUnknown(current.thread.id) ||
       previewOnlyRef.current ||
       historyOnly ||
       current.readOnly ||
@@ -1741,8 +1765,13 @@ function TargetWorkspace({
     updateAsyncSubmissions((value) => value + 1);
     setError('');
     setNotice('');
+    let sentItemId: string | undefined;
     try {
-      await liveClient.command('turn.send', prepared.params);
+      const receipt = await liveClient.command<{ itemId?: string } | null>(
+        'turn.send',
+        prepared.params,
+      );
+      sentItemId = typeof receipt?.itemId === 'string' ? receipt.itemId : undefined;
     } catch (error) {
       if (revision !== authRevision.current) return;
       const pending = asyncSubmissions.current.finish(
@@ -1759,15 +1788,24 @@ function TargetWorkspace({
       return;
     }
     if (revision !== authRevision.current) return;
-    if (!asyncSubmissions.current.finish(submission, 'sent')) return;
+    if (!asyncSubmissions.current.finish(submission, 'sent', sentItemId)) return;
+    if (
+      snapshotRef.current?.thread.id === id &&
+      !snapshotRef.current.cache &&
+      !previewOnlyRef.current
+    )
+      asyncSubmissions.current.reconcile(id, snapshotRef.current.items);
+    // Unknown delivery can arrive and be checked before this RPC receipt arrives.
+    if (sentItemId && messageDeliveries.current.wasAcknowledged(id, sentItemId))
+      asyncSubmissions.current.finish(submission);
     updateAsyncSubmissions((value) => value + 1);
     if (!isCurrent()) return;
     try {
       await syncSnapshot();
     } catch (error) {
       if (!isCurrent()) return;
-      setNotice('回答已发送，但最新会话同步失败。请刷新核对，无需重复提交。');
-      setFailure(error);
+      setNotice('回答已提交，但最新会话同步失败。请刷新核对，无需重复提交。');
+      setError(describeError(error));
     }
   }
   function applyThreadName(threadId: string, title: string) {
@@ -2441,6 +2479,7 @@ function TargetWorkspace({
           confirmOutcome={() => {
             if (selected.current) {
               uncertainThreads.current.delete(selected.current);
+              messageDeliveries.current.confirmUnknown(selected.current);
               asyncSubmissions.current.confirmUnknown(selected.current);
               requestSubmissions.current.confirmUnknown(selected.current);
               permissionChanges.current.confirmUnknown(selected.current);
@@ -2571,7 +2610,13 @@ function TargetWorkspace({
                               )
                             }
                             state={asyncSubmissions.current.get(snapshot.thread.id, item.id)}
-                            connected={ready && !readOnly && !sending && !uploading}
+                            connected={
+                              ready &&
+                              !deliveryOutcomePending &&
+                              !readOnly &&
+                              !sending &&
+                              !uploading
+                            }
                             answer={(answers) => answerAsyncQuestions(item.id, answers)}
                           />
                         )}
@@ -2833,6 +2878,7 @@ function TargetWorkspace({
                       title={snapshot.thread.status === 'active' ? '追加到当前任务' : '发送消息'}
                       disabled={
                         !ready ||
+                        deliveryOutcomePending ||
                         readOnly ||
                         sending ||
                         uploading ||
@@ -2850,7 +2896,9 @@ function TargetWorkspace({
                   ? notice || '草稿与图片已保留。只读时无法发送、停止任务或处理确认。'
                   : snapshot.thread.canAcceptDirectInput === false
                     ? '此会话暂不接受远程输入，请在电脑处理。'
-                    : notice || '任务在你的电脑上运行。关闭页面不会停止任务。'}
+                    : deliveryOutcomePending
+                      ? '请先核对待确认消息并点击“我已核对”，再发送新的内容。'
+                      : notice || '任务在你的电脑上运行。关闭页面不会停止任务。'}
               </div>
             </form>
           </>

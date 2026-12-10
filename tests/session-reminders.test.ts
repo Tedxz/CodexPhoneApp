@@ -348,3 +348,38 @@ test('snapshot floors are thread scoped and storage is bounded and tolerant of i
   assert.deepEqual(tracker.observe(scope, envelope(done('turn-1099'), 1119)), []);
   assert.deepEqual(tracker.observe(scope, envelope(done('stale'), 1)), []);
 });
+
+test('unconfirmed input cannot silence an unanswered question notification', () => {
+  for (const delivery of ['sending', 'submitted', 'unknown', 'failed', 'confirmed'] as const) {
+    const tracker = new SessionReminderTracker();
+    const initial = snapshot();
+    initial.items = [];
+    initial.pendingRequests = [];
+    tracker.seed(scope, initial);
+    tracker.observe(
+      scope,
+      envelope(
+        {
+          type: 'item.updated',
+          threadId: 'thread-1',
+          item: {
+            id: 'receipt',
+            turnId: 'turn-1',
+            type: 'userMessage',
+            role: 'user',
+            text: 'answer',
+            answeredQuestionIds: ['q1'],
+            delivery,
+            status: delivery,
+          },
+        },
+        11,
+      ),
+    );
+    const notices = tracker.observe(
+      scope,
+      envelope(ask({ ...question, questions: question.questions!.slice(0, 1) }), 12),
+    );
+    assert.equal(notices.length, delivery === 'confirmed' ? 0 : 1);
+  }
+});

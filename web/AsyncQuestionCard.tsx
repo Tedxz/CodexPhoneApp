@@ -29,7 +29,7 @@ export function AsyncQuestionCard({
     : state === 'sending'
       ? '正在提交回答…'
       : state === 'sent'
-        ? '回答已发送，等待会话确认'
+        ? '回答已提交，等待后端确认'
         : state === 'unknown'
           ? '回答结果待确认'
           : !activeQuestions.length

@@ -2,6 +2,7 @@ import { ConversationItem } from '../model/Protocol';
 import { activityDetailText } from '../model/ActivityGroups';
 import { MarkdownText } from './MarkdownText';
 import { messageTime } from '../model/Timeline';
+import { messageDeliveryLabel } from '../model/MessageDelivery';
 import { ERROR, GREEN, HAIRLINE, INK, MUTED, PALE_GREEN, RADIUS_CONTROL, SURFACE_SUBTLE, itemStatus, toolLabel } from './Theme';
 
 @Component
@@ -27,6 +28,13 @@ export struct MessageCard {
             .maxLines(1)
             .accessibilityText(`消息时间：${messageTime(this.item.createdAt)}`)
         }.width('100%')
+        if (messageDeliveryLabel(this.item)) {
+          Text(messageDeliveryLabel(this.item))
+            .fontSize(12)
+            .fontColor(this.item.delivery === 'unknown' || this.item.delivery === 'failed' ? ERROR : MUTED)
+            .width('100%')
+            .accessibilityText(`消息状态：${messageDeliveryLabel(this.item)}`)
+        }
         if (this.item.text || this.item.role === 'assistant') {
           MarkdownText({ text: this.item.text })
         }

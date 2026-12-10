@@ -18,6 +18,7 @@ import {
 import { CodexAdapter, CodexError } from './codex.js';
 import type { BackendAdapter } from './backend.js';
 import { AgyAdapter, type AgyAdapterOptions } from './agy.js';
+import { AgySentMessageStore } from './agy-sent-messages.js';
 import { ensureNodeHost, type NodeHostInstallation } from './node-host-deploy.js';
 import { HostAcpTransport } from './node-host-transport.js';
 import { loadAgyRateLimits } from './agy-quota.js';
@@ -561,6 +562,10 @@ class AgyRemoteTarget implements TargetRuntime {
           signal: this.directoryAbort.signal,
         }),
     );
+    adapterOptions.sentMessages = new AgySentMessageStore(
+      dataDir,
+      JSON.stringify([config.id, config.sshHost, config.agy.executable, config.agy.cwd]),
+    );
     if (config.transport !== 'ssh-stdio') {
       adapterOptions.transportFactory = () => {
         if (!this.installation || this.stopped)
@@ -760,6 +765,7 @@ class AgyRemoteTarget implements TargetRuntime {
     this.codex.off('event', this.onEvent);
     this.codex.close();
     this.directoryAbort.abort();
+    await this.codex.flushSentMessages?.();
   }
 }
 

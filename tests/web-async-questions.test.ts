@@ -150,6 +150,49 @@ test('Web accepted history settles only its submitted question and preserves oth
   assert.equal(tracker.hasUnknown('other-thread'), true);
 });
 
+test('Web provisional answer metadata cannot confirm a submitted answer, and its receipt tracks delivery by message ID', () => {
+  const tracker = new AsyncAnswerSubmissions();
+  const entry = tracker.begin('thread', 'card', [question.id])!;
+  tracker.finish(entry, 'sent', answerItem.id);
+  for (const delivery of ['sending', 'submitted', 'unknown', 'failed'] as const) {
+    const otherMessage = { ...answerItem, id: 'duplicate-text', delivery };
+    assert.deepEqual(tracker.reconcile('thread', [questionItem, otherMessage]), []);
+    assert.equal(tracker.get('thread', 'card'), 'sent');
+  }
+  tracker.reconcile('thread', [{ ...answerItem, delivery: 'unknown' }]);
+  assert.equal(tracker.get('thread', 'card'), 'unknown');
+  tracker.confirmUnknown('thread');
+  assert.equal(tracker.get('thread', 'card'), undefined);
+  const retry = tracker.begin('thread', 'card', [question.id])!;
+  tracker.finish(retry, 'sent', 'new-attempt');
+  tracker.reconcile('thread', [{ ...answerItem, delivery: 'failed' }]);
+  assert.equal(tracker.get('thread', 'card'), 'sent');
+  tracker.reconcile('thread', [{ ...answerItem, id: 'new-attempt', delivery: 'failed' }]);
+  assert.equal(tracker.get('thread', 'card'), undefined);
+});
+
+test('Web submitted answers remain pending until confirmed metadata arrives, without claiming successful execution', () => {
+  const tracker = new AsyncAnswerSubmissions();
+  const entry = tracker.begin('thread', 'card', [question.id])!;
+  tracker.finish(entry, 'sent', answerItem.id);
+  tracker.reconcile('thread', [{ ...answerItem, delivery: 'submitted' }]);
+  assert.equal(tracker.get('thread', 'card'), 'sent');
+  const html = renderToStaticMarkup(
+    createElement(AsyncQuestionCard, {
+      questions: [question],
+      connected: true,
+      state: 'sent',
+      answer: async () => {},
+    }),
+  );
+  assert.match(html, /回答已提交，等待后端确认/);
+  assert.doesNotMatch(html, /已回答|已执行|已成功/);
+  assert.deepEqual(tracker.reconcile('thread', [{ ...answerItem, delivery: 'confirmed' }]), [
+    entry,
+  ]);
+  assert.equal(tracker.get('thread', 'card'), undefined);
+});
+
 test('Web question cards show options and free text, disable offline submission, and render confirmed answers without a resend button', () => {
   const offline = renderToStaticMarkup(
     createElement(AsyncQuestionCard, {

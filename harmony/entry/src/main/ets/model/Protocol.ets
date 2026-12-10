@@ -40,6 +40,8 @@ export interface ConversationItem {
   text: string;
   createdAt?: number;
   status?: string;
+  /** Local send receipt, not inferred from assistant output. Mirrored in status for v1 history hashes. */
+  delivery?: 'sending' | 'submitted' | 'confirmed' | 'unknown' | 'failed';
   images?: string[];
   questions?: InputQuestion[];
   answeredQuestionIds?: string[];

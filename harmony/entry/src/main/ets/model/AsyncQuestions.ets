@@ -72,7 +72,8 @@ export function questionsAnswered(questionIds: string[], items: ConversationItem
   if (questionIds.length === 0) return false;
   const answered = new Set<string>();
   for (const item of items) {
-    if (item.role !== 'user') continue;
+    if (item.role !== 'user' || (item.delivery !== undefined && item.delivery !== 'confirmed'))
+      continue;
     for (const id of item.answeredQuestionIds || []) answered.add(id);
   }
   return questionIds.every((id: string) => answered.has(id));

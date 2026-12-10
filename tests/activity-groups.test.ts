@@ -275,3 +275,28 @@ test('summaries count known categories compactly and include explicit running an
   );
   assert.equal(activitySummary([item('unknown', 'futureTool')]), '1 项活动 · 1 其他');
 });
+
+test('pending user input remains visible with both old and new gateways', () => {
+  const legacy = {
+    ...item('pending', 'turnStatus'),
+    status: 'pending',
+    text: '消息待确认\n\noriginal input',
+  };
+  const modern = {
+    ...dialogue('modern', 'user'),
+    delivery: 'submitted' as const,
+    status: 'submitted',
+  };
+  assert.deepEqual(
+    activityRows([item('tool'), legacy, dialogue('answer'), modern]).map((r) => [
+      r.kind,
+      r.items[0].id,
+    ]),
+    [
+      ['activity', 'tool'],
+      ['item', 'pending'],
+      ['item', 'answer'],
+      ['item', 'modern'],
+    ],
+  );
+});

@@ -101,6 +101,30 @@ test('Web completed activities start collapsed as one summary while retaining or
   assert.ok(html.indexOf('data-message-id="reply"') > html.lastIndexOf('</details>'));
 });
 
+test('Web pending input stays visible between folded activities on new and legacy gateways', () => {
+  for (const pending of [
+    {
+      ...item('pending', 'userMessage', 'user'),
+      delivery: 'submitted' as const,
+      status: 'submitted',
+    },
+    { ...item('pending', 'turnStatus'), status: 'pending', text: '消息待确认\n\n用户的完整消息' },
+  ]) {
+    const html = renderTimeline([
+      item('before', 'reasoning'),
+      pending,
+      item('after', 'commandExecution'),
+    ]);
+    assert.equal((html.match(/class="activity-group"/g) || []).length, 2);
+    const firstEnd = html.indexOf('</div></details>');
+    const pendingStart = html.indexOf('data-timeline-anchor="item:pending"');
+    assert.ok(pendingStart > firstEnd);
+    assert.ok(pendingStart < html.lastIndexOf('<details class="activity-group">'));
+    if (pending.role) assert.match(html, /已提交，等待后端确认/);
+    else assert.match(html, /<details class="tool-card" open=""/);
+  }
+});
+
 test('Web folds trailing activities while leaving asynchronous question controls outside groups', () => {
   const question = {
     ...item('question', 'dynamicToolCall'),
