@@ -3,6 +3,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  statSync,
   writeFileSync,
   unlinkSync,
   renameSync,
@@ -56,10 +57,19 @@ function validateIdentity(key: unknown, type: unknown): asserts key is string {
     throw new AuthError(400, '客户端身份无效');
 }
 
+interface CachedDeviceFile {
+  ino: number;
+  mtimeMs: number;
+  size: number;
+  record: DeviceRecord;
+}
+
 export class AuthStore {
   private pairs: string;
   private devices: string;
   private lock: string;
+  private fileCache = new Map<string, CachedDeviceFile>();
+  private tokenIndex = new Map<string, string>();
   constructor(
     dataDir: string,
     private now = Date.now,
@@ -72,6 +82,7 @@ export class AuthStore {
     mkdirSync(this.lock, { recursive: true, mode: 0o700 });
   }
   createPairing(): { token: string; expiresAt: number } {
+    this.pruneExpiredPairings();
     const token = randomBytes(32).toString('base64url');
     const expiresAt = this.now() + 5 * 60_000;
     writeFileSync(join(this.pairs, hash(token) + '.json'), JSON.stringify({ expiresAt }), {
@@ -79,6 +90,23 @@ export class AuthStore {
       mode: 0o600,
     });
     return { token, expiresAt };
+  }
+  private pruneExpiredPairings(): void {
+    const now = this.now();
+    try {
+      for (const file of readdirSync(this.pairs)) {
+        if (!/^[a-f0-9]{64}\.json$/.test(file)) continue;
+        const full = join(this.pairs, file);
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8')) as { expiresAt?: unknown };
+          if (typeof parsed.expiresAt === 'number' && parsed.expiresAt <= now) unlinkSync(full);
+        } catch {
+          /* Ignore concurrent consumption or unreadable files. */
+        }
+      }
+    } catch {
+      /* Pairings directory cleanup is best-effort. */
+    }
   }
   pair(
     token: string,
@@ -177,11 +205,11 @@ export class AuthStore {
       .map((x) => this.publicDevice(x));
   }
   authenticate(token: string | undefined): Device | null {
-    const record = this.find(this.records(), token);
+    const record = this.findCached(token) ?? this.find(this.records(), token);
     return record ? this.publicDevice(record) : null;
   }
   touch(token: string | undefined): Device | null {
-    const record = this.find(this.records(), token);
+    const record = this.findCached(token) ?? this.find(this.records(), token);
     if (!record) return null;
     const digest = hash(token!);
     const credential = this.credentials(record).find((c) => c.tokenHash === digest)!;
@@ -254,9 +282,22 @@ export class AuthStore {
   }
   private write(record: DeviceRecord) {
     const temporary = join(this.devices, `.${record.id}.${randomUUID()}.tmp`);
+    const file = record.id + '.json';
+    const target = join(this.devices, file);
     try {
       writeFileSync(temporary, JSON.stringify(record), { flag: 'wx', mode: 0o600 });
-      renameSync(temporary, join(this.devices, record.id + '.json'));
+      renameSync(temporary, target);
+      try {
+        const info = statSync(target);
+        this.cacheDevice(file, {
+          ino: info.ino,
+          mtimeMs: info.mtimeMs,
+          size: info.size,
+          record: structuredClone(record),
+        });
+      } catch {
+        this.evictDevice(file);
+      }
     } finally {
       try {
         unlinkSync(temporary);
@@ -266,24 +307,79 @@ export class AuthStore {
     }
   }
   private remove(id: string): boolean {
+    const file = id + '.json';
+    this.evictDevice(file);
     try {
-      unlinkSync(join(this.devices, id + '.json'));
+      unlinkSync(join(this.devices, file));
       return true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
       throw error;
     }
   }
-  private records(): DeviceRecord[] {
-    return readdirSync(this.devices)
-      .filter((x) => /^[a-f0-9-]{36}\.json$/.test(x))
-      .flatMap((file) => {
-        try {
-          return [JSON.parse(readFileSync(join(this.devices, file), 'utf8')) as DeviceRecord];
-        } catch {
-          return [];
-        }
+  private cacheDevice(file: string, entry: CachedDeviceFile): void {
+    this.evictDevice(file);
+    this.fileCache.set(file, entry);
+    for (const credential of this.credentials(entry.record))
+      this.tokenIndex.set(credential.tokenHash, file);
+  }
+  private evictDevice(file: string): void {
+    const existing = this.fileCache.get(file);
+    if (!existing) return;
+    this.fileCache.delete(file);
+    for (const credential of this.credentials(existing.record)) {
+      if (this.tokenIndex.get(credential.tokenHash) === file)
+        this.tokenIndex.delete(credential.tokenHash);
+    }
+  }
+  private readDeviceFile(file: string): DeviceRecord | undefined {
+    const full = join(this.devices, file);
+    try {
+      const info = statSync(full);
+      const cached = this.fileCache.get(file);
+      if (
+        cached &&
+        cached.ino === info.ino &&
+        cached.mtimeMs === info.mtimeMs &&
+        cached.size === info.size
+      ) {
+        return cached.record;
+      }
+      const record = JSON.parse(readFileSync(full, 'utf8')) as DeviceRecord;
+      this.cacheDevice(file, {
+        ino: info.ino,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        record,
       });
+      return record;
+    } catch {
+      this.evictDevice(file);
+      return undefined;
+    }
+  }
+  private findCached(token: string | undefined): DeviceRecord | undefined {
+    if (!token || !tokenPattern.test(token)) return undefined;
+    const digest = hash(token);
+    const file = this.tokenIndex.get(digest);
+    if (!file) return undefined;
+    const record = this.readDeviceFile(file);
+    if (!record) return undefined;
+    return this.credentials(record).some((c) => c.tokenHash === digest && c.expiresAt > this.now())
+      ? record
+      : undefined;
+  }
+  private records(): DeviceRecord[] {
+    const files = new Set(readdirSync(this.devices).filter((x) => /^[a-f0-9-]{36}\.json$/.test(x)));
+    for (const cachedFile of [...this.fileCache.keys()]) {
+      if (!files.has(cachedFile)) this.evictDevice(cachedFile);
+    }
+    const list: DeviceRecord[] = [];
+    for (const file of files) {
+      const record = this.readDeviceFile(file);
+      if (record) list.push(structuredClone(record));
+    }
+    return list;
   }
   private mutate<T>(operation: () => T): T {
     // File-backed bakery lock: each contender owns a unique, never-reused file.

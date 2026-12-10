@@ -20,6 +20,7 @@ export interface Upload {
 }
 export class UploadStore {
   private dir: string;
+  private pathToId = new Map<string, string>();
   constructor(
     dataDir: string,
     private readonly urlPrefix = '/api/v1/uploads',
@@ -43,12 +44,13 @@ export class UploadStore {
       this.dir,
       id + { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp' }[mime],
     );
+    const entry: Upload = { id, path, mime, createdAt: Date.now(), attached: false };
     writeFileSync(path, bytes, { mode: 0o600, flag: 'wx' });
-    writeFileSync(
-      join(this.dir, id + '.json'),
-      JSON.stringify({ id, path, mime, createdAt: Date.now(), attached: false }),
-      { mode: 0o600, flag: 'wx' },
-    );
+    writeFileSync(join(this.dir, id + '.json'), JSON.stringify(entry), {
+      mode: 0o600,
+      flag: 'wx',
+    });
+    this.indexEntry(entry);
     return { id, url: `${this.urlPrefix}/${id}` };
   }
   get(id: string): Upload | undefined {
@@ -99,12 +101,23 @@ export class UploadStore {
     if (!entry || entry.attached) return;
     unlinkSync(entry.path);
     unlinkSync(join(this.dir, id + '.json'));
+    this.unindexEntry(entry);
+  }
+  private indexEntry(entry: Upload): void {
+    this.pathToId.set(entry.path, entry.id);
+    if (entry.remotePath) this.pathToId.set(entry.remotePath, entry.id);
+  }
+  private unindexEntry(entry: Upload): void {
+    if (this.pathToId.get(entry.path) === entry.id) this.pathToId.delete(entry.path);
+    if (entry.remotePath && this.pathToId.get(entry.remotePath) === entry.id)
+      this.pathToId.delete(entry.remotePath);
   }
   private write(entry: Upload): void {
     const temp = join(this.dir, `${entry.id}.${randomUUID()}.tmp`);
     try {
       writeFileSync(temp, JSON.stringify(entry), { mode: 0o600, flag: 'wx' });
       renameSync(temp, join(this.dir, entry.id + '.json'));
+      this.indexEntry(entry);
     } finally {
       try {
         unlinkSync(temp);
@@ -114,8 +127,8 @@ export class UploadStore {
     }
   }
   urlForPath(path: string): string | undefined {
-    const entry = this.all().find((entry) => entry.path === path || entry.remotePath === path);
-    return entry ? `${this.urlPrefix}/${entry.id}` : undefined;
+    const id = this.pathToId.get(path);
+    return id ? `${this.urlPrefix}/${id}` : undefined;
   }
   private all(): Upload[] {
     return readdirSync(this.dir)
@@ -134,8 +147,11 @@ export class UploadStore {
           unlinkSync(item.path);
           unlinkSync(join(this.dir, item.id + '.json'));
         } catch {
+          this.indexEntry(item);
           /* Retry next startup. */
         }
+      } else {
+        this.indexEntry(item);
       }
   }
 }

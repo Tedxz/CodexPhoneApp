@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
+import { memo, useEffect, useRef, useState } from 'react';
+import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { activityDetailText } from '../shared/activity-groups';
 import type {
@@ -56,63 +56,60 @@ export function Icon({
     </svg>
   );
 }
-export function Markdown({ text }: { text: string }) {
+const MARKDOWN_PLUGINS = [remarkGfm];
+const MARKDOWN_COMPONENTS: Components = {
+  a: ({ href, children }) =>
+    href && /^https?:\/\//i.test(href) ? (
+      <a href={href} target="_blank" rel="noreferrer">
+        {children}
+      </a>
+    ) : (
+      <span>{children}</span>
+    ),
+  img: ({ alt }) => <span className="notice">[图片：{alt || '附件'}]</span>,
+};
+const ITEM_LABELS: Record<string, string> = {
+  commandExecution: '命令执行',
+  fileChange: '文件变更',
+  reasoning: '思考摘要',
+  plan: '执行计划',
+  diff: '变更汇总',
+  mcpToolCall: '工具调用',
+  dynamicToolCall: '工具调用',
+  error: '执行异常',
+  turnStatus: '任务状态',
+  contextCompaction: '上下文整理',
+};
+const DELIVERY_LABELS: Record<NonNullable<ConversationItem['delivery']>, string> = {
+  sending: '正在提交',
+  submitted: '已提交，等待后端确认',
+  confirmed: '',
+  unknown: '结果待确认',
+  failed: '发送失败',
+};
+
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className="markdown">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        skipHtml
-        components={{
-          a: ({ href, children }) =>
-            href && /^https?:\/\//i.test(href) ? (
-              <a href={href} target="_blank" rel="noreferrer">
-                {children}
-              </a>
-            ) : (
-              <span>{children}</span>
-            ),
-          img: ({ alt }) => <span className="notice">[图片：{alt || '附件'}]</span>,
-        }}
-      >
+      <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} skipHtml components={MARKDOWN_COMPONENTS}>
         {text}
       </ReactMarkdown>
     </div>
   );
-}
-export function Message({
+});
+export const Message = memo(function Message({
   item,
   targetId = 'local',
 }: {
   item: ConversationItem;
   targetId?: string;
 }) {
-  const labels: Record<string, string> = {
-    commandExecution: '命令执行',
-    fileChange: '文件变更',
-    reasoning: '思考摘要',
-    plan: '执行计划',
-    diff: '变更汇总',
-    mcpToolCall: '工具调用',
-    dynamicToolCall: '工具调用',
-    error: '执行异常',
-    turnStatus: '任务状态',
-    contextCompaction: '上下文整理',
-  };
-  const deliveryLabel =
-    item.role === 'user' && item.delivery
-      ? {
-          sending: '正在提交',
-          submitted: '已提交，等待后端确认',
-          confirmed: '',
-          unknown: '结果待确认',
-          failed: '发送失败',
-        }[item.delivery]
-      : '';
+  const deliveryLabel = item.role === 'user' && item.delivery ? DELIVERY_LABELS[item.delivery] : '';
   if (!item.role)
     return (
       <details className="tool-card" open={item.type === 'error' || item.type === 'turnStatus'}>
         <summary>
-          {labels[item.type] || item.type}
+          {ITEM_LABELS[item.type] || item.type}
           <span>{item.status === 'inProgress' ? '进行中' : item.status || ''}</span>
         </summary>
         <pre>{activityDetailText(item)}</pre>
@@ -146,7 +143,7 @@ export function Message({
       )}
     </article>
   );
-}
+});
 export function MessageTime({ createdAt }: { createdAt?: number }) {
   const date = validMessageTime(createdAt) ? new Date(createdAt) : undefined;
   return (

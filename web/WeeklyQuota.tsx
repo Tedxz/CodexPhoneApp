@@ -62,17 +62,19 @@ export function weeklyQuotaView(
   };
 }
 
-const timeLabel = (value: number) =>
-  new Intl.DateTimeFormat('zh-CN', {
-    month: 'numeric',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(value);
+const quotaTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const usageNumberFormatter = new Intl.NumberFormat('zh-CN');
+
+const timeLabel = (value: number) => quotaTimeFormatter.format(value);
 
 export function usageNumber(value?: number): string {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0
-    ? new Intl.NumberFormat('zh-CN').format(value)
+    ? usageNumberFormatter.format(value)
     : '—';
 }
 

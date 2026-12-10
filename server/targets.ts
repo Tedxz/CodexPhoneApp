@@ -91,7 +91,10 @@ class RemoteTarget implements TargetRuntime {
   private backendReady = false;
   private backendFailed = false;
   private imageFailed = false;
-  private preparing = new Map<string, Promise<void>>();
+  private preparing = new Map<
+    string,
+    { promise: Promise<void>; controller: AbortController; waiters: number }
+  >();
   private readonly imagePreparationTimeoutMs: number;
   constructor(
     private readonly config: SshCodexTargetConfig,
@@ -255,41 +258,101 @@ class RemoteTarget implements TargetRuntime {
     const entries = this.uploads.entries(ids);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.imagePreparationTimeoutMs);
+    const raceAbort = (pending: {
+      promise: Promise<void>;
+      controller: AbortController;
+      waiters: number;
+    }): Promise<void> => {
+      if (controller.signal.aborted)
+        return Promise.reject(
+          new CodexError('IMAGE_TRANSFER_TIMEOUT', '远端图片准备超时，尚未发送消息'),
+        );
+      return new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          if (pending.waiters <= 1) {
+            pending.controller.abort();
+            return;
+          }
+          reject(new CodexError('IMAGE_TRANSFER_TIMEOUT', '远端图片准备超时，尚未发送消息'));
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+        pending.promise.then(
+          () => {
+            controller.signal.removeEventListener('abort', onAbort);
+            resolve();
+          },
+          (error) => {
+            controller.signal.removeEventListener('abort', onAbort);
+            reject(error);
+          },
+        );
+      });
+    };
+    let transferFailure = false;
     try {
       for (const entry of entries) {
-        if (controller.signal.aborted)
+        if (controller.signal.aborted) {
+          transferFailure = true;
           throw new CodexError('IMAGE_TRANSFER_TIMEOUT', '远端图片准备超时，尚未发送消息');
+        }
         if (entry.remotePath) continue;
         let pending = this.preparing.get(entry.id);
         if (!pending) {
           const remoteFile = posix.join(this.config.uploadDir, basename(entry.path));
           this.uploads.recordRemotePendingPath(entry.id, remoteFile);
-          pending = this.transfer
-            .upload(entry.path, remoteFile, controller.signal)
+          const uploadController = new AbortController();
+          const task = {
+            controller: uploadController,
+            waiters: 0,
+            promise: Promise.resolve(),
+          };
+          task.promise = this.transfer
+            .upload(entry.path, remoteFile, uploadController.signal)
             .then(() => {
               this.uploads.recordRemotePath(entry.id, remoteFile);
             })
             .finally(() => {
-              this.preparing.delete(entry.id);
+              if (this.preparing.get(entry.id) === task) this.preparing.delete(entry.id);
             });
+          // Avoid unhandled rejections when all callers time out before the underlying upload settles.
+          void task.promise.catch(() => {});
+          pending = task;
           this.preparing.set(entry.id, pending);
         }
-        await pending;
+        pending.waiters++;
+        try {
+          await raceAbort(pending);
+        } catch (error) {
+          const remaining = pending.waiters - 1;
+          if (remaining === 0) {
+            pending.controller.abort();
+            transferFailure = true;
+          } else if (!(error instanceof CodexError && error.code === 'IMAGE_TRANSFER_TIMEOUT')) {
+            transferFailure = true;
+          }
+          throw error;
+        } finally {
+          pending.waiters--;
+        }
       }
-      if (controller.signal.aborted)
+      if (controller.signal.aborted) {
+        transferFailure = true;
         throw new CodexError('IMAGE_TRANSFER_TIMEOUT', '远端图片准备超时，尚未发送消息');
+      }
       return this.uploads.attachRemote(ids);
     } catch (error) {
-      this.imageReady = false;
-      this.imageFailed = true;
-      this.changed();
-      if (!this.imageTimer && !this.stopped) {
-        const generation = this.generation;
-        this.imageTimer = setTimeout(() => {
-          this.imageTimer = undefined;
-          void this.checkImages(generation);
-        }, 30_000);
-        this.imageTimer.unref();
+      if (transferFailure) {
+        this.imageReady = false;
+        this.imageFailed = true;
+        this.changed();
+        if (!this.imageTimer && !this.stopped) {
+          const generation = this.generation;
+          this.imageTimer = setTimeout(() => {
+            this.imageTimer = undefined;
+            void this.checkImages(generation);
+          }, 30_000);
+          this.imageTimer.unref();
+        }
       }
       throw error;
     } finally {

@@ -52,6 +52,7 @@ import {
   unansweredQuestions,
   type QuestionDismissal,
 } from '../shared/async-questions';
+import { MessageComposer, type MessageComposerHandle } from './MessageComposer';
 import { readQuestionDismissals, storeQuestionDismissal } from './question-dismissals';
 import {
   creationLocation,
@@ -131,32 +132,33 @@ const initialBrowserQuery: BrowserQuery = { mode: 'all', workspace: null, search
 const catalogQueryKey = (query: BrowserQuery) =>
   JSON.stringify([query.mode, query.workspace, query.search.trim().slice(0, 200)]);
 const cachedOwnerKey = 'codex-phone:history-owner:v1';
-const timeLabel = (time: number) =>
-  time
-    ? new Intl.DateTimeFormat('zh-CN', {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(time)
-    : '';
+const appTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const timeLabel = (time: number) => (time ? appTimeFormatter.format(time) : '');
 export function App() {
   const [directory, setDirectory] = useState<TargetDirectory | null>(null);
   const [targetId, setTargetId] = useState(readSelectedTarget);
   const [directoryError, setDirectoryError] = useState('');
   const requestVersion = useRef(0);
+  const unauthenticated = useRef(false);
   const attachmentStore = useRef(new Map<string, Map<string, Attachment[]>>());
   const refreshDirectory = useCallback(async () => {
     const version = ++requestVersion.current;
     try {
       const next = await loadTargetDirectory();
       if (version !== requestVersion.current) return;
+      unauthenticated.current = false;
       setDirectory(next);
       setDirectoryError('');
     } catch (error) {
       if (version !== requestVersion.current) return;
       if (error instanceof ApiError && error.status === 401) {
         // No machine request is made before login. Discovery runs again after pairing.
+        unauthenticated.current = true;
         setDirectory((current) => current || { targets: [], legacy: true });
       } else setDirectoryError(describeError(error));
     }
@@ -164,7 +166,8 @@ export function App() {
   useEffect(() => {
     void refreshDirectory();
     const visible = () => {
-      if (document.visibilityState === 'visible') void refreshDirectory();
+      if (document.visibilityState === 'visible' && !unauthenticated.current)
+        void refreshDirectory();
     };
     const timer = setInterval(visible, 10000);
     document.addEventListener('visibilitychange', visible);
@@ -414,8 +417,7 @@ function TargetWorkspace({
   const nameChanges = useRef(new ThreadNameChanges());
   const [, updateNameChanges] = useState(0);
   const [settings, setSettings] = useState<SessionSettings>({});
-  const [modelControlsOpen, setModelControlsOpen] = useState(false);
-  const [draft, setDraft] = useState('');
+  const composerRef = useRef<MessageComposerHandle>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const attachmentDrafts = useRef(attachmentsByThread);
   const [sendingDraft, setSending] = useState(false);
@@ -546,7 +548,8 @@ function TargetWorkspace({
   const tracker = useRef(new SnapshotTracker());
   const browserQueryRef = useRef(browserQuery);
   const loadListVersion = useRef(0);
-  const updateContextPrompt = useCallback(() => {
+  const contextPromptFrame = useRef<number | null>(null);
+  const measureContextPrompt = useCallback(() => {
     const container = timeline.current;
     let promptId: string | null = null;
     if (container) {
@@ -570,8 +573,20 @@ function TargetWorkspace({
     }
     setContextPromptId(promptId);
   }, []);
+  const updateContextPrompt = useCallback(() => {
+    if (contextPromptFrame.current !== null) return;
+    contextPromptFrame.current = requestAnimationFrame(() => {
+      contextPromptFrame.current = null;
+      measureContextPrompt();
+    });
+  }, [measureContextPrompt]);
+  useEffect(
+    () => () => {
+      if (contextPromptFrame.current !== null) cancelAnimationFrame(contextPromptFrame.current);
+    },
+    [],
+  );
   const reviewingAsyncQuestion = useRef(false);
-  const fileInput = useRef<HTMLInputElement>(null);
   const transportReady = live && !!boot?.connection.connected;
   const deliveryOutcomePending = messageDeliveries.current.hasUnknown(selected.current);
   const outcomeUnknown =
@@ -735,7 +750,7 @@ function TargetWorkspace({
   const chooseTarget = (id: string) => {
     if (id === targetId) return;
     if (selected.current) {
-      storeDraft(selected.current, draft, targetId);
+      composerRef.current?.flushDraft();
       attachmentDrafts.current.set(selected.current, attachments);
     }
     invalidateWorkspace();
@@ -784,7 +799,7 @@ function TargetWorkspace({
     setListError('');
     setAttachments([]);
     attachmentDrafts.current.clear();
-    setDraft('');
+    composerRef.current?.setDraft('');
     setModal(null);
     setLoading(false);
     setSending(false);
@@ -1462,13 +1477,8 @@ function TargetWorkspace({
     snapshot?.settings?.mode,
   ]);
   useEffect(() => {
-    setModelControlsOpen(false);
     setExpandedPrompt(null);
   }, [snapshot?.thread.id]);
-  useEffect(() => {
-    if (!ready || readOnly || snapshot?.thread.status === 'active' || sending)
-      setModelControlsOpen(false);
-  }, [ready, readOnly, snapshot?.thread.status, sending]);
   useLayoutEffect(() => {
     const previous = readingAnchor.current;
     readingAnchor.current = undefined;
@@ -1555,7 +1565,7 @@ function TargetWorkspace({
     setMobileChat(true);
     setError('');
     setNotice('');
-    setDraft(readDraft(id, targetId));
+    composerRef.current?.flushDraft();
     setAttachments(attachmentDrafts.current.get(id) || []);
     reviewingAsyncQuestion.current = false;
     nearBottom.current = true;
@@ -1628,7 +1638,7 @@ function TargetWorkspace({
       setPairing(false);
     }
   }
-  async function refreshNewProjects(opening = false) {
+  async function refreshNewProjects(opening = false, initialProject = newProject) {
     const revision = authRevision.current;
     const version = ++newProjectsVersion.current;
     const preferredPath = browserQueryRef.current.workspace;
@@ -1644,7 +1654,7 @@ function TargetWorkspace({
       setNewProjects(incoming.projects);
       setNewProjectsWarning(incoming.projectsWarning || '');
       setNewProject((current) =>
-        selectCreationProject(incoming.projects, current, preferredPath, opening, newProject),
+        selectCreationProject(incoming.projects, current, preferredPath, opening, initialProject),
       );
     } catch (error) {
       if (!isCurrent()) return;
@@ -1659,19 +1669,18 @@ function TargetWorkspace({
   }
   function openNewThread() {
     newDialogOpen.current = true;
+    const initialProject = selectCreationProject(
+      boot?.projects || [],
+      newProject,
+      browserQueryRef.current.workspace,
+      true,
+    );
     setNewProjects(boot?.projects || []);
     setNewProjectsWarning(boot?.projectsWarning || '');
-    setNewProject(
-      selectCreationProject(
-        boot?.projects || [],
-        newProject,
-        browserQueryRef.current.workspace,
-        true,
-      ),
-    );
+    setNewProject(initialProject);
     setNewSettings({});
     setModal('new');
-    void refreshNewProjects(true);
+    void refreshNewProjects(true, initialProject);
   }
   async function createThread(event: FormEvent) {
     event.preventDefault();
@@ -1716,7 +1725,7 @@ function TargetWorkspace({
       setMobileChat(true);
       commitSnapshot(tracker.current.reconcile(null, incoming));
       notifications.seed(incoming);
-      setDraft('');
+      composerRef.current?.setDraft('');
       setAttachments([]);
       const query = browserQueryRef.current;
       if (query.mode === 'workspaces')
@@ -1734,8 +1743,7 @@ function TargetWorkspace({
       if (revision === authRevision.current) setCreating(false);
     }
   }
-  async function send(event: FormEvent) {
-    event.preventDefault();
+  async function send(text: string) {
     if (
       !snapshot ||
       !ready ||
@@ -1751,7 +1759,6 @@ function TargetWorkspace({
     const id = snapshot.thread.id;
     const revision = authRevision.current;
     const selection = selectionRevision.current;
-    const text = draft;
     const images = attachments;
     setSending(true);
     setError('');
@@ -1772,7 +1779,7 @@ function TargetWorkspace({
         remainingDraftAttachments(attachmentDrafts.current.get(id) || [], images),
       );
       if (id === selected.current) {
-        setDraft((current) => remainingDraftText(current, text));
+        composerRef.current?.consumeSubmitted(id, text);
         setAttachments((current) => remainingDraftAttachments(current, images));
         reviewingAsyncQuestion.current = false;
         nearBottom.current = true;
@@ -2157,9 +2164,9 @@ function TargetWorkspace({
       commandFailure(error, current.thread.id, revision, selection);
     }
   }
-  async function upload(files: FileList | null) {
+  async function upload(files: File[]) {
     if (
-      !files?.length ||
+      !files.length ||
       !ready ||
       previewOnlyRef.current ||
       !selected.current ||
@@ -2198,10 +2205,8 @@ function TargetWorkspace({
       if (revision === authRevision.current && selection === selectionRevision.current)
         setFailure(e);
     } finally {
-      if (revision === authRevision.current && selection === selectionRevision.current) {
+      if (revision === authRevision.current && selection === selectionRevision.current)
         setUploading(false);
-        if (fileInput.current) fileInput.current.value = '';
-      }
     }
   }
   async function restoreEditing() {
@@ -2530,7 +2535,10 @@ function TargetWorkspace({
           <button
             className="icon-button mobile-only"
             aria-label="返回会话列表"
-            onClick={() => setMobileChat(false)}
+            onClick={() => {
+              mobileChatRef.current = false;
+              setMobileChat(false);
+            }}
           >
             <Icon name="back" />
           </button>
@@ -2844,200 +2852,71 @@ function TargetWorkspace({
                 {dismissalState.error}
               </p>
             )}
-            <form className="composer" onSubmit={send}>
-              {modelControlsOpen && (
-                <div className="composer-model-panel" id="composer-model-settings">
-                  <ModelControls
-                    models={models}
-                    value={settings}
-                    onChange={(value) => {
-                      if (!snapshotRef.current?.readOnly) setSettings(value);
-                    }}
-                    disabled={!ready || readOnly || snapshot.thread.status === 'active' || sending}
-                    planAvailable={boot.capabilities.planMode}
-                  />
-                </div>
-              )}
-              {!!attachments.length && (
-                <div className="attachment-list">
-                  {attachments.map((image) => (
-                    <div className="attachment" key={image.id}>
-                      <img src={image.url} alt={image.name} />
-                      <span>{image.name}</span>
-                      <button
-                        type="button"
-                        aria-label={`移除 ${image.name}`}
-                        disabled={readOnly || sending || uploading}
-                        onClick={() => {
-                          if (snapshotRef.current?.readOnly) return;
-                          const updated = attachments.filter((x) => x.id !== image.id);
-                          setAttachments(updated);
-                          attachmentDrafts.current.set(snapshot.thread.id, updated);
-                        }}
-                      >
-                        <Icon name="close" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              <div className="composer-row">
-                <textarea
-                  aria-label="发送给 Codex 的消息"
-                  value={draft}
-                  placeholder={
-                    historyOnly
-                      ? '正在读取历史，实时同步恢复后可发送'
-                      : readOnly
-                        ? '只读模式，恢复编辑后可发送消息'
-                        : snapshot.thread.status === 'active'
-                          ? '追加一条指令…'
-                          : '描述你想做的事…'
+            <MessageComposer
+              ref={composerRef}
+              targetId={targetId}
+              snapshot={snapshot}
+              models={models}
+              settings={settings}
+              onChangeSettings={(value) => {
+                if (!snapshotRef.current?.readOnly) setSettings(value);
+              }}
+              selectedModelLabel={selectedModelLabel}
+              selectedEffortLabel={selectedEffortLabel}
+              planAvailable={boot.capabilities.planMode}
+              imagesAvailable={boot.capabilities.images}
+              attachments={attachments}
+              onRemoveAttachment={(imageId) => {
+                if (snapshotRef.current?.readOnly) return;
+                const updated = attachments.filter((x) => x.id !== imageId);
+                setAttachments(updated);
+                attachmentDrafts.current.set(snapshot.thread.id, updated);
+              }}
+              onUploadFiles={(files) => void upload(files)}
+              ready={ready}
+              readOnly={readOnly}
+              historyOnly={historyOnly}
+              sending={sending}
+              uploading={uploading}
+              deliveryOutcomePending={deliveryOutcomePending}
+              notice={notice}
+              onSend={(text) => void send(text)}
+              onInterrupt={() => void interruptTurn()}
+              quotaControl={
+                <WeeklyQuota
+                  key={snapshot.thread.id}
+                  data={rateLimits}
+                  model={selectedModelId}
+                  connected={transportReady}
+                  snapshot={snapshot}
+                  locateRequest={locateRequest}
+                  permissionOptions={
+                    permissionOptions?.threadId === snapshot.thread.id
+                      ? permissionOptions.data
+                      : undefined
                   }
-                  maxLength={64000}
-                  rows={3}
-                  disabled={readOnly || sending}
-                  onChange={(e) => {
-                    if (snapshotRef.current?.readOnly) return;
-                    setDraft(e.target.value);
-                    storeDraft(snapshot.thread.id, e.target.value, targetId);
-                  }}
-                  onKeyDown={(e) => {
-                    if (
-                      e.key === 'Enter' &&
-                      (e.metaKey || e.ctrlKey) &&
-                      !e.nativeEvent.isComposing
-                    ) {
-                      e.preventDefault();
-                      e.currentTarget.form?.requestSubmit();
-                    }
+                  permissionState={permissionChanges.current.get(snapshot.thread.id)}
+                  permissionDisabledReason={
+                    readOnly
+                      ? '当前会话只读，恢复编辑后可切换。'
+                      : !transportReady
+                        ? '连接恢复后可切换权限模式。'
+                        : !ready
+                          ? '正在同步或操作结果待核对，恢复后可切换权限模式。'
+                          : snapshot.thread.status !== 'idle'
+                            ? '任务结束并恢复空闲后可切换权限模式。'
+                            : sending
+                              ? '正在提交其他操作，请稍后再试。'
+                              : undefined
+                  }
+                  applyPermissions={(profileId) => void changePermissions(profileId)}
+                  refresh={() => {
+                    void syncSnapshot(false, true).catch(setFailure);
+                    void loadPermissionOptions();
                   }}
                 />
-                <div className="composer-tools">
-                  <div className="composer-preferences">
-                    <button
-                      type="button"
-                      className="composer-model-button"
-                      aria-label={`模型与思考强度：${selectedModelLabel} · ${selectedEffortLabel}${settings.mode === 'plan' ? ' · Plan' : ''}`}
-                      aria-expanded={modelControlsOpen}
-                      aria-controls="composer-model-settings"
-                      title={`${selectedModelLabel} · ${selectedEffortLabel}`}
-                      disabled={
-                        !ready || readOnly || snapshot.thread.status === 'active' || sending
-                      }
-                      onClick={() => setModelControlsOpen((open) => !open)}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Escape') setModelControlsOpen(false);
-                      }}
-                    >
-                      <span className="composer-model-name">{selectedModelLabel}</span>
-                      <span className="composer-effort">{selectedEffortLabel}</span>
-                      {settings.mode === 'plan' && <span className="composer-plan">Plan</span>}
-                      <svg viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                        <path d="m5 6.5 3 3 3-3" />
-                      </svg>
-                    </button>
-                    <WeeklyQuota
-                      key={snapshot.thread.id}
-                      data={rateLimits}
-                      model={selectedModelId}
-                      connected={transportReady}
-                      snapshot={snapshot}
-                      locateRequest={locateRequest}
-                      permissionOptions={
-                        permissionOptions?.threadId === snapshot.thread.id
-                          ? permissionOptions.data
-                          : undefined
-                      }
-                      permissionState={permissionChanges.current.get(snapshot.thread.id)}
-                      permissionDisabledReason={
-                        readOnly
-                          ? '当前会话只读，恢复编辑后可切换。'
-                          : !transportReady
-                            ? '连接恢复后可切换权限模式。'
-                            : !ready
-                              ? '正在同步或操作结果待核对，恢复后可切换权限模式。'
-                              : snapshot.thread.status !== 'idle'
-                                ? '任务结束并恢复空闲后可切换权限模式。'
-                                : sending
-                                  ? '正在提交其他操作，请稍后再试。'
-                                  : undefined
-                      }
-                      applyPermissions={(profileId) => void changePermissions(profileId)}
-                      refresh={() => {
-                        void syncSnapshot(false, true).catch(setFailure);
-                        void loadPermissionOptions();
-                      }}
-                    />
-                  </div>
-                  <input
-                    ref={fileInput}
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    multiple
-                    hidden
-                    disabled={readOnly}
-                    onChange={(e) => void upload(e.target.files)}
-                  />
-                  <button
-                    type="button"
-                    className="icon-button composer-image-button"
-                    aria-label="添加图片"
-                    title={uploading ? '正在上传图片…' : '添加图片'}
-                    disabled={
-                      !ready ||
-                      readOnly ||
-                      !boot.capabilities.images ||
-                      uploading ||
-                      sending ||
-                      attachments.length >= 8
-                    }
-                    onClick={() => fileInput.current?.click()}
-                  >
-                    {uploading ? <span className="spinner" /> : <Icon name="image" />}
-                  </button>
-                  <div className="input-actions">
-                    {snapshot.thread.activeTurnId && (
-                      <button
-                        type="button"
-                        className="secondary composer-stop-button"
-                        aria-label="停止"
-                        title="停止当前任务"
-                        disabled={!ready || readOnly}
-                        onClick={() => void interruptTurn()}
-                      >
-                        <Icon name="stop" />
-                      </button>
-                    )}
-                    <button
-                      className="send-button primary"
-                      aria-label="发送消息"
-                      title={snapshot.thread.status === 'active' ? '追加到当前任务' : '发送消息'}
-                      disabled={
-                        !ready ||
-                        deliveryOutcomePending ||
-                        readOnly ||
-                        sending ||
-                        uploading ||
-                        (!draft.trim() && !attachments.length) ||
-                        snapshot.thread.canAcceptDirectInput === false
-                      }
-                    >
-                      {sending ? <span className="spinner" /> : <Icon name="send" />}
-                    </button>
-                  </div>
-                </div>
-              </div>
-              <div className="composer-caption" role="status">
-                {readOnly
-                  ? notice || '草稿与图片已保留。只读时无法发送、停止任务或处理确认。'
-                  : snapshot.thread.canAcceptDirectInput === false
-                    ? '此会话暂不接受远程输入，请在电脑处理。'
-                    : deliveryOutcomePending
-                      ? '请先核对待确认消息并点击“我已核对”，再发送新的内容。'
-                      : notice || '任务在你的电脑上运行。关闭页面不会停止任务。'}
-              </div>
-            </form>
+              }
+            />
           </>
         )}
       </main>

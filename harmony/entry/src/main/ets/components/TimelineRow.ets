@@ -7,49 +7,61 @@ import { RequestCard } from './RequestCard';
 import { ERROR, GREEN, MUTED } from './Theme';
 
 @Component
+struct TimelineQuestionSection {
+  @Prop item: ConversationItem = { id: '', turnId: '', type: '', text: '' };
+  @ObjectLink store: AppStore;
+
+  build() {
+    Column({ space: 10 }) {
+      if (this.store.asyncAnswerState(this.item) === 'answered') {
+        Text('已回答').fontSize(13).fontColor(GREEN).width('100%').padding(12)
+      } else {
+        if (this.store.asyncQuestionRequests(this.item).length > 0) {
+          RequestCard({ request: this.store.asyncQuestionRequests(this.item)[0],
+            connected: this.store.ready && !this.store.readOnly && !this.store.asyncAnswerState(this.item) && !this.store.permissionChangeState && !this.store.deliveryOutcomePending,
+            busy: this.store.busy || this.store.sending || this.store.retryingWrite,
+            dismissible: true, dismissalDisabled: !!this.store.asyncAnswerState(this.item),
+            onDismissQuestion: (questionId: string) => this.store.setAsyncQuestionIgnored(this.item.id, questionId, true),
+            onAnswer: (id: string, _decision: string, answers: QuestionAnswer[]) => {
+              this.store.answerAsyncQuestions(id, answers);
+            } })
+        }
+        ForEach(this.store.ignoredAsyncQuestions(this.item), (question: InputQuestion) => {
+          Row({ space: 10 }) {
+            Column({ space: 4 }) {
+              Text('已忽略').fontSize(12).fontColor(MUTED)
+              Text(question.question).fontSize(13).lineHeight(20).fontColor(MUTED).width('100%')
+            }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+            Button('恢复').id(`restore-question:${this.item.id}:${question.id}`)
+              .height(36).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
+              .enabled(this.store.canIgnoreAsyncQuestion(this.item.id, question.id))
+              .onClick(() => this.store.setAsyncQuestionIgnored(this.item.id, question.id, false))
+          }.width('100%').padding(12)
+        }, (question: InputQuestion) => `${question.id}:${question.question}`)
+        if (this.store.asyncAnswerState(this.item) === 'sent') {
+          Text('回答已提交，等待后端确认；请勿重复提交。')
+            .fontSize(13).fontColor(GREEN).width('100%').padding(12)
+        } else if (this.store.asyncAnswerState(this.item) === 'unknown') {
+          Text('回答结果待确认。请先同步并核对会话，再点击上方“我已核对”。')
+            .fontSize(13).lineHeight(20).fontColor(MUTED).width('100%').padding(12)
+        }
+      }
+    }.width('100%')
+  }
+}
+
+@Component
 struct TimelineItem {
   @ObjectLink model: TimelineItemModel;
-  @ObjectLink store: AppStore;
+  store: AppStore | undefined = undefined;
   onToggleTool: (id: string) => void = () => {};
 
   build() {
     Column({ space: 10 }) {
-      MessageCard({ item: this.model.item, imageSource: (path: string): string => this.store.imageUrl(path),
+      MessageCard({ item: this.model.item, imageSource: (path: string): string => this.store ? this.store.imageUrl(path) : '',
         expanded: this.model.expanded, onToggle: this.onToggleTool })
-      if (this.model.item.questions?.length) {
-        if (this.store.asyncAnswerState(this.model.item) === 'answered') {
-          Text('已回答').fontSize(13).fontColor(GREEN).width('100%').padding(12)
-        } else {
-          if (this.store.asyncQuestionRequests(this.model.item).length > 0) {
-            RequestCard({ request: this.store.asyncQuestionRequests(this.model.item)[0],
-              connected: this.store.ready && !this.store.readOnly && !this.store.asyncAnswerState(this.model.item) && !this.store.permissionChangeState && !this.store.deliveryOutcomePending,
-              busy: this.store.busy || this.store.sending || this.store.retryingWrite,
-              dismissible: true, dismissalDisabled: !!this.store.asyncAnswerState(this.model.item),
-              onDismissQuestion: (questionId: string) => this.store.setAsyncQuestionIgnored(this.model.item.id, questionId, true),
-              onAnswer: (id: string, _decision: string, answers: QuestionAnswer[]) => {
-                this.store.answerAsyncQuestions(id, answers);
-              } })
-          }
-          ForEach(this.store.ignoredAsyncQuestions(this.model.item), (question: InputQuestion) => {
-            Row({ space: 10 }) {
-              Column({ space: 4 }) {
-                Text('已忽略').fontSize(12).fontColor(MUTED)
-                Text(question.question).fontSize(13).lineHeight(20).fontColor(MUTED).width('100%')
-              }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-              Button('恢复').id(`restore-question:${this.model.item.id}:${question.id}`)
-                .height(36).fontSize(12).fontColor(GREEN).backgroundColor(Color.Transparent)
-                .enabled(this.store.canIgnoreAsyncQuestion(this.model.item.id, question.id))
-                .onClick(() => this.store.setAsyncQuestionIgnored(this.model.item.id, question.id, false))
-            }.width('100%').padding(12)
-          }, (question: InputQuestion) => JSON.stringify(question))
-          if (this.store.asyncAnswerState(this.model.item) === 'sent') {
-            Text('回答已提交，等待后端确认；请勿重复提交。')
-              .fontSize(13).fontColor(GREEN).width('100%').padding(12)
-          } else if (this.store.asyncAnswerState(this.model.item) === 'unknown') {
-            Text('回答结果待确认。请先同步并核对会话，再点击上方“我已核对”。')
-              .fontSize(13).lineHeight(20).fontColor(MUTED).width('100%').padding(12)
-          }
-        }
+      if (this.model.item.questions?.length && this.store) {
+        TimelineQuestionSection({ item: this.model.item, store: this.store })
       }
     }.id(`timeline-item:${this.model.item.id}`).width('100%')
   }
@@ -60,7 +72,7 @@ struct TimelineItem {
 @Component
 export struct TimelineRow {
   @ObjectLink model: TimelineRowModel;
-  @ObjectLink store: AppStore;
+  store: AppStore | undefined = undefined;
   onToggleTool: (id: string) => void = () => {};
   onToggleActivity: (id: string) => void = () => {};
 

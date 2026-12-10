@@ -11607,3 +11607,85 @@ test('Harmony oversized prefetched histories stop periodic full downloads until 
     store.dispose();
   }
 });
+
+test('Harmony session vault isolates a damaged server record without hiding healthy servers', async () => {
+  const module = mockedVault();
+  const vault = new module.SessionVault();
+  await vault.saveProfile(
+    new module.ServerProfile(
+      'healthy-1',
+      'https://healthy.example',
+      `codex_phone=${token}`,
+      'Mate',
+      '正常电脑',
+    ),
+  );
+  module.entries.set(
+    'codex-phone.server.broken-1',
+    new Map<string, Uint8Array>([
+      ['alias', new TextEncoder().encode('codex-phone.server.broken-1')],
+      ['label', new TextEncoder().encode('codex-phone.server.v2')],
+      ['secret', new TextEncoder().encode('{broken-json')],
+    ]),
+  );
+  const profiles = await new module.SessionVault().list();
+  assert.equal(profiles.length, 1);
+  assert.equal(profiles[0].id, 'healthy-1');
+  assert.equal(profiles[0].origin, 'https://healthy.example');
+});
+
+test('Harmony clears unknown delivery lock when history confirms the message without a delivery field', () => {
+  const { store, activate } = mockedStore();
+  activate();
+  store.screen = 'chat';
+  store.selected = 't-delivery';
+  store.previewOnly = false;
+  store.historyOnly = false;
+  const baseThread: ThreadSummary = {
+    id: 't-delivery',
+    title: 'Delivery',
+    preview: 'hi',
+    cwd: '/work',
+    updatedAt: 100,
+    status: 'idle',
+  };
+  try {
+    store.snapshot = {
+      thread: baseThread,
+      items: [
+        {
+          id: 'u1',
+          turnId: 'turn-1',
+          type: 'userMessage',
+          role: 'user',
+          text: 'hi',
+          delivery: 'unknown',
+        },
+      ],
+      nextCursor: null,
+      pendingRequests: [],
+    };
+    (store as unknown as { reconcileDeliveryOutcomes(): void }).reconcileDeliveryOutcomes();
+    assert.equal(store.deliveryOutcomePending, true);
+    assert.equal(store.outcomeUnknown, true);
+    store.snapshot = {
+      thread: baseThread,
+      items: [
+        {
+          id: 'u1',
+          turnId: 'turn-1',
+          type: 'userMessage',
+          role: 'user',
+          text: 'hi',
+        },
+      ],
+      nextCursor: null,
+      pendingRequests: [],
+    };
+    (store as unknown as { reconcileDeliveryOutcomes(): void }).reconcileDeliveryOutcomes();
+    assert.equal(store.deliveryOutcomePending, false);
+    assert.equal(store.outcomeUnknown, false);
+  } finally {
+    store.dispose();
+  }
+});

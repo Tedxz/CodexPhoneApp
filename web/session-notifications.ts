@@ -82,6 +82,7 @@ export class BrowserSessionNotifications {
   private readonly scope: string;
   private readonly key: string;
   private lastSeen = '';
+  private lastSeenVersion = -1;
   private enabled = false;
   private active = true;
   private generation = 0;
@@ -103,6 +104,7 @@ export class BrowserSessionNotifications {
       this.enabled = storage.getItem(this.key) === 'enabled';
       this.lastSeen = storage.getItem(`${this.key}:seen`) || '';
       if (this.lastSeen) this.tracker.restore(this.lastSeen);
+      this.lastSeenVersion = this.tracker.seenVersion();
     } catch {
       this.error = '通知偏好无法读取，本次默认关闭提醒。';
       this.enabled = false;
@@ -325,12 +327,16 @@ export class BrowserSessionNotifications {
   }
 
   private persistSeen(): void {
+    const version = this.tracker.seenVersion();
+    if (version === this.lastSeenVersion) return;
     const seen = this.tracker.dump();
+    this.lastSeenVersion = version;
     if (seen === this.lastSeen) return;
     this.lastSeen = seen;
     try {
       this.storage.setItem(`${this.key}:seen`, seen);
     } catch {
+      this.lastSeenVersion = -1;
       this.error = '未能保存通知记录，重新打开浏览器后可能重复提醒。';
       this.changed();
     }

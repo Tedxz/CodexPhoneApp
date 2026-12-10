@@ -59,6 +59,7 @@ export class SessionNotifications {
   private prefs: preferences.Preferences | undefined = undefined;
   private tracker: SessionReminderTracker = new SessionReminderTracker();
   private persistedSeen: string = '';
+  private persistedSeenVersion: number = -1;
   private writes: Promise<void> = Promise.resolve();
   private publications: Promise<void> = Promise.resolve();
   private pendingPublications: PendingPublication[] = [];
@@ -74,6 +75,7 @@ export class SessionNotifications {
       const seen = await this.prefs.get('reminders.seen', '');
       if (typeof seen === 'string') this.tracker.restore(seen);
       this.persistedSeen = this.tracker.dump();
+      this.persistedSeenVersion = this.tracker.seenVersion();
       const registry = await this.prefs.get('reminders.registry', '');
       if (typeof registry === 'string' && registry) {
         try {
@@ -133,14 +135,22 @@ export class SessionNotifications {
   }
 
   private persistSeen(): Promise<void> {
+    const version = this.tracker.seenVersion();
+    if (version === this.persistedSeenVersion) return this.writes;
     const seen = this.tracker.dump();
+    this.persistedSeenVersion = version;
     if (seen === this.persistedSeen) return this.writes;
     this.persistedSeen = seen;
     this.writes = this.writes.then(async () => {
       if (!this.prefs) return;
       await this.prefs.put('reminders.seen', seen);
       await this.prefs.flush();
-    }).catch(() => { this.persistedSeen = ''; this.message = '提醒去重记录尚未保存，重启后可能重复提醒。'; this.onChange(); });
+    }).catch(() => {
+      this.persistedSeen = '';
+      this.persistedSeenVersion = -1;
+      this.message = '提醒去重记录尚未保存，重启后可能重复提醒。';
+      this.onChange();
+    });
     return this.writes;
   }
 

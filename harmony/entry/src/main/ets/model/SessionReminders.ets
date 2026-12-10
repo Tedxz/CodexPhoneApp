@@ -33,6 +33,7 @@ function reminderKey(scope: string, threadId: string, category: string, id: stri
  */
 export class SessionReminderTracker {
   private seen: string[] = [];
+  private seenRevision: number = 0;
   private cursors: Map<string, ReminderCursor> = new Map();
   private snapshotFloors: Map<string, ReminderCursor> = new Map();
   private subagents: Map<string, boolean> = new Map();
@@ -52,6 +53,7 @@ export class SessionReminderTracker {
   private claim(key: string): boolean {
     if (!key || key.length > KEY_LIMIT || this.seen.includes(key)) return false;
     this.seen = this.seen.concat([key]).slice(-SEEN_LIMIT);
+    this.seenRevision++;
     return true;
   }
 
@@ -168,6 +170,10 @@ export class SessionReminderTracker {
     return unanswered ? [{ id: id, threadId: threadId, kind: 'question' }] : [];
   }
 
+  seenVersion(): number {
+    return this.seenRevision;
+  }
+
   dump(): string {
     return JSON.stringify(this.seen);
   }
@@ -188,6 +194,7 @@ export class SessionReminderTracker {
   }
 
   clear(): void {
+    if (this.seen.length > 0) this.seenRevision++;
     this.seen = [];
     this.cursors.clear();
     this.snapshotFloors.clear();

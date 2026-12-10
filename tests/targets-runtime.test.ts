@@ -730,3 +730,39 @@ test('agy directory probes abort on target shutdown without waiting for SSH time
     /已关闭/,
   );
 });
+
+test('concurrent remote image preparation does not abort a shared upload when only the first caller times out', async () => {
+  const f = fixture(25);
+  let finishUpload!: () => void;
+  let aborted = false;
+  let uploads = 0;
+  f.transfer.upload = async (_local: string, _remote: string, signal?: AbortSignal) => {
+    uploads++;
+    signal?.addEventListener('abort', () => {
+      aborted = true;
+    });
+    await new Promise<void>((resolve, reject) => {
+      finishUpload = resolve;
+      signal?.addEventListener('abort', () => reject(new Error('staging aborted')), { once: true });
+    });
+  };
+  try {
+    f.manager.start();
+    await delay(0);
+    const target = f.manager.get('remote')!;
+    const saved = target.uploads.save(png, 'image/png');
+    const first = target.prepareImages([saved.id]);
+    await delay(15);
+    const second = target.prepareImages([saved.id]);
+    await assert.rejects(first, { code: 'IMAGE_TRANSFER_TIMEOUT' });
+    assert.equal(aborted, false);
+    assert.equal(uploads, 1);
+    finishUpload();
+    const paths = await second;
+    assert.equal(paths.length, 1);
+    assert.equal(target.uploads.get(saved.id)?.attached, true);
+    assert.equal(target.capabilities.images, true);
+  } finally {
+    await f.close();
+  }
+});

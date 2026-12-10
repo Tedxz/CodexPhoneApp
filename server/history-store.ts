@@ -145,7 +145,7 @@ export class HistoryStore {
     await this.ready;
     this.save(scope, snapshot);
   }
-  private save(scope: string, snapshot: ThreadSnapshot): void {
+  private save(scope: string, snapshot: ThreadSnapshot, preNormalized = false): void {
     if (
       this.closed ||
       snapshot.delta ||
@@ -161,7 +161,9 @@ export class HistoryStore {
       scope,
       threadId: snapshot.thread.id,
       savedAt,
-      snapshot: this.display(snapshot, savedAt),
+      snapshot: preNormalized
+        ? { ...snapshot, cache: { savedAt } }
+        : this.display(snapshot, savedAt),
     };
     const bytes = Buffer.byteLength(JSON.stringify(entry));
     if (bytes > this.limits.entryBytes) {
@@ -198,37 +200,51 @@ export class HistoryStore {
     if (!id) return;
     const entry = this.entries.get(keyFor(scope, id));
     if (!entry) return;
-    const snapshot = structuredClone(entry.snapshot);
-    delete snapshot.cache;
-    const previous = new Map(snapshot.history?.items.map((item) => [item.id, item.hash]) ?? []);
+    const current = entry.snapshot;
+    let thread = current.thread;
+    let items = current.items;
+    let contextUser = current.contextUser;
+    const previous = new Map(current.history?.items.map((item) => [item.id, item.hash]) ?? []);
     let changedId: string | undefined;
-    if (event.type === 'thread.changed') snapshot.thread = event.thread;
-    else if (event.type === 'item.updated') {
+    if (event.type === 'thread.changed') {
+      thread = structuredClone(event.thread);
+    } else if (event.type === 'item.updated') {
       changedId = event.item.id;
-      const index = snapshot.items.findIndex((item) => item.id === event.item.id);
-      if (index < 0) snapshot.items.push(event.item);
-      else snapshot.items[index] = event.item;
-      if (snapshot.items.length > 80) {
-        const removed = snapshot.items.splice(0, snapshot.items.length - 80);
-        snapshot.contextUser =
-          removed.reverse().find((item) => item.role === 'user') ?? snapshot.contextUser;
+      const clonedItem = structuredClone(event.item);
+      items = current.items.slice();
+      const index = items.findIndex((item) => item.id === event.item.id);
+      if (index < 0) items.push(clonedItem);
+      else items[index] = clonedItem;
+      if (items.length > 80) {
+        const removed = items.splice(0, items.length - 80);
+        contextUser = removed.reverse().find((item) => item.role === 'user') ?? contextUser;
       }
     } else if (event.type === 'item.delta') {
       changedId = event.itemId;
-      const item = snapshot.items.find((item) => item.id === event.itemId);
-      if (!item) return;
-      item.text += event.delta;
+      const index = current.items.findIndex((item) => item.id === event.itemId);
+      if (index < 0) return;
+      items = current.items.slice();
+      items[index] = { ...current.items[index], text: current.items[index].text + event.delta };
     } else return;
     // Streaming a short delta must not hash every unchanged tool transcript again.
-    const versions = snapshot.items.map((item) => ({
+    const versions = items.map((item) => ({
       id: item.id,
       hash:
         item.id === changedId || !previous.has(item.id)
           ? historyItemHash(item)
           : previous.get(item.id)!,
     }));
-    snapshot.history = { items: versions, revision: historyRevision(versions) };
-    this.save(scope, snapshot);
+    const next: ThreadSnapshot = {
+      thread,
+      items,
+      contextUser,
+      settings: current.settings,
+      nextCursor: null,
+      pendingRequests: [],
+      readOnly: true,
+      history: { items: versions, revision: historyRevision(versions) },
+    };
+    this.save(scope, next, true);
   }
   private schedule(): void {
     if (this.timer || this.closed) return;

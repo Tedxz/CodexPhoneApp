@@ -45,15 +45,13 @@ interface ThreadBrowserProps {
   onPrefetchCandidates?: (threads: ThreadVisibilitySummary[]) => void;
 }
 
-const timeLabel = (time: number) =>
-  time
-    ? new Intl.DateTimeFormat('zh-CN', {
-        month: 'short',
-        day: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      }).format(time)
-    : '';
+const threadTimeFormatter = new Intl.DateTimeFormat('zh-CN', {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+const timeLabel = (time: number) => (time ? threadTimeFormatter.format(time) : '');
 
 export function ThreadBrowser({
   threadNames = [],
@@ -540,6 +538,9 @@ function WorkspaceGroup({
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
   const generation = useRef(0);
+  const loadedCwd = useRef<string | null>(null);
+  const lastRetry = useRef(0);
+  const hasPaginated = useRef(false);
   const displayedThreads = visibleThreads(
     applyThreadNames(threads, threadNames),
     visibility,
@@ -548,17 +549,37 @@ function WorkspaceGroup({
   );
   useEffect(() => {
     const version = ++generation.current;
-    if (!expanded) return;
+    if (!expanded) {
+      loadedCwd.current = null;
+      hasPaginated.current = false;
+      return;
+    }
+    const reset = loadedCwd.current !== item.cwd || lastRetry.current !== retry;
+    loadedCwd.current = item.cwd;
+    lastRetry.current = retry;
+    if (reset) {
+      hasPaginated.current = false;
+      setCursor(null);
+    }
     setBusy(true);
     setError('');
-    setCursor(null);
+    const mergeFirstPage = (page: { data: ThreadSummary[]; nextCursor: string | null }) => {
+      if (reset || !hasPaginated.current) {
+        setThreads(page.data);
+        return;
+      }
+      setThreads((previous) => {
+        const freshIds = new Set(page.data.map((thread) => thread.id));
+        return [...page.data, ...previous.filter((thread) => !freshIds.has(thread.id))];
+      });
+    };
     void load(item.cwd, undefined, (page) => {
-      if (version === generation.current) setThreads(page.data);
+      if (version === generation.current) mergeFirstPage(page);
     })
       .then((page) => {
         if (version !== generation.current) return;
-        setThreads(page.data);
-        setCursor(page.nextCursor);
+        mergeFirstPage(page);
+        if (reset || !hasPaginated.current) setCursor(page.nextCursor);
       })
       .catch((e: unknown) => {
         if (version === generation.current) setError(e instanceof Error ? e.message : '加载失败');
@@ -578,6 +599,7 @@ function WorkspaceGroup({
     try {
       const page = await load(item.cwd, cursor);
       if (version !== generation.current) return;
+      hasPaginated.current = true;
       setThreads((previous) => [
         ...previous,
         ...page.data.filter((t) => !previous.some((p) => p.id === t.id)),

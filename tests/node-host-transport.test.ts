@@ -5,7 +5,7 @@ import { PassThrough, Writable } from 'node:stream';
 import type { ChildProcess } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { SshAgyTargetConfig } from '../server/config.js';
-import type { NodeHostInstallation } from '../server/node-host-deploy.js';
+import { NodeHostError, type NodeHostInstallation } from '../server/node-host-deploy.js';
 import {
   HostAcpTransport,
   type HostAcpTransportOptions,
@@ -340,6 +340,23 @@ test('Host bounds initial waiting input and fails unconfirmed startup without la
     await rejected;
     assert.equal(f.errors[0]?.code, 'HOST_CONNECT_TIMEOUT');
     assert.ok(f.children.every((child) => child.stdin.frames.length === 1));
+  } finally {
+    f.transport.close();
+  }
+});
+
+test('Host transport preserves specific NodeHostError codes and messages during preparation', async () => {
+  const f = fixture({
+    installation: undefined,
+    ensure: async () => {
+      throw new NodeHostError('HOST_LINGER_REQUIRED');
+    },
+  });
+  try {
+    await until(() => f.errors.length === 1);
+    assert.equal(f.errors[0].code, 'HOST_LINGER_REQUIRED');
+    assert.equal(f.transport.state.errorCode, 'HOST_LINGER_REQUIRED');
+    assert.match(f.errors[0].message, /linger/i);
   } finally {
     f.transport.close();
   }

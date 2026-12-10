@@ -1138,6 +1138,21 @@ struct Index {
     .width('100%').backgroundColor(Color.Transparent).alignItems(VerticalAlign.Top)
   }
 
+  private threadRowKey(thread: ThreadSummary): string {
+    return `${thread.id}:${thread.updatedAt}:${thread.lastActivityAt ?? ''}:${thread.status}:${thread.title}:${thread.preview}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`;
+  }
+
+  private workspaceRowKey(workspace: WorkspaceSummary): string {
+    const expanded = this.store.expandedWorkspaces.includes(workspace.cwd);
+    const base = `${workspace.cwd}:${workspace.name}:${workspace.threadCount}:${workspace.activeCount}:${workspace.updatedAt}:${expanded}:${this.store.includeHiddenThreads}`;
+    if (!expanded) return base;
+    const page = this.store.workspacePage(workspace.cwd);
+    const displayed = this.store.displayedWorkspaceThreads(workspace.cwd)
+      .map((thread: ThreadSummary) => `${thread.id}:${thread.updatedAt}:${thread.status}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`)
+      .join(',');
+    return `${base}:${page.busy}:${page.error}:${page.cursor}:${page.threads.length}:${displayed}`;
+  }
+
   @Builder
   workspaceSection(id: string) {
     if (this.workspaceItems(id).length > 0) {
@@ -1159,7 +1174,7 @@ struct Index {
               Column({ space: 6 }) {
                 ForEach(this.store.displayedWorkspaceThreads(workspace.cwd), (thread: ThreadSummary) => {
                   this.threadRow(thread)
-                }, (thread: ThreadSummary) => `${JSON.stringify(thread)}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`)
+                }, (thread: ThreadSummary) => this.threadRowKey(thread))
                 if (this.store.workspacePage(workspace.cwd).busy) {
                   Text('正在加载会话…').fontSize(12).fontColor(MUTED)
                 }
@@ -1189,9 +1204,7 @@ struct Index {
             }
           }.width('100%')
         }
-      }, (workspace: WorkspaceSummary) => JSON.stringify(workspace) + JSON.stringify(this.store.workspacePage(workspace.cwd)) +
-        `${this.store.expandedWorkspaces.includes(workspace.cwd)}:${this.store.includeHiddenThreads}:` +
-        JSON.stringify(this.store.displayedWorkspaceThreads(workspace.cwd).map((thread: ThreadSummary) => `${thread.id}:${this.store.hiddenReason(thread)}`)))
+      }, (workspace: WorkspaceSummary) => this.workspaceRowKey(workspace))
     }
   }
 
@@ -1373,7 +1386,7 @@ struct Index {
       } else {
         ForEach(this.store.displayedThreads, (thread: ThreadSummary) => {
           ListItem() { this.threadRow(thread) }
-        }, (thread: ThreadSummary) => `${JSON.stringify(thread)}:${this.store.hiddenReason(thread)}:${this.store.isThreadUnread(thread)}`)
+        }, (thread: ThreadSummary) => this.threadRowKey(thread))
       }
       if (this.store.listBusy) {
         ListItem() {

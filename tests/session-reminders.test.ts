@@ -383,3 +383,42 @@ test('unconfirmed input cannot silence an unanswered question notification', () 
     assert.equal(notices.length, delivery === 'confirmed' ? 0 : 1);
   }
 });
+
+test('seenVersion stays stable across streaming deltas and advances only when deduplication state changes', () => {
+  const tracker = new SessionReminderTracker();
+  const initialVersion = tracker.seenVersion();
+  tracker.observe(
+    scope,
+    envelope(
+      { type: 'item.delta', threadId: 'thread-1', itemId: 'm1', turnId: 't1', delta: 'a' },
+      1,
+    ),
+  );
+  tracker.observe(
+    scope,
+    envelope(
+      { type: 'item.delta', threadId: 'thread-1', itemId: 'm1', turnId: 't1', delta: 'b' },
+      2,
+    ),
+  );
+  assert.equal(tracker.seenVersion(), initialVersion);
+  tracker.observe(
+    scope,
+    envelope(
+      { type: 'turn.completed', threadId: 'thread-1', turnId: 't1', status: 'completed' },
+      3,
+    ),
+  );
+  const afterTurn = tracker.seenVersion();
+  assert.ok(afterTurn > initialVersion);
+  tracker.observe(
+    scope,
+    envelope(
+      { type: 'item.delta', threadId: 'thread-1', itemId: 'm2', turnId: 't2', delta: 'c' },
+      4,
+    ),
+  );
+  assert.equal(tracker.seenVersion(), afterTurn);
+  tracker.clear();
+  assert.ok(tracker.seenVersion() > afterTurn);
+});

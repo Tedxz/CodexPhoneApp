@@ -6,7 +6,12 @@ import type { AcpTransport } from './acp.js';
 import type { SshAgyTargetConfig } from './config.js';
 import { CodexError } from './codex.js';
 import { spawnManaged, type CommandSpawner } from './ssh.js';
-import { ensureNodeHost, nodeHostSshArgs, type NodeHostInstallation } from './node-host-deploy.js';
+import {
+  ensureNodeHost,
+  NodeHostError,
+  nodeHostSshArgs,
+  type NodeHostInstallation,
+} from './node-host-deploy.js';
 
 export interface HostTransportState {
   connected: boolean;
@@ -126,8 +131,12 @@ export class HostAcpTransport extends EventEmitter implements AcpTransport {
     } catch (error) {
       if (!this.stopped)
         this.failed(
-          error instanceof CodexError ? error.code : 'HOST_UNAVAILABLE',
-          '无法准备节点 Host，请检查节点连接与部署状态',
+          error instanceof CodexError || error instanceof NodeHostError
+            ? error.code
+            : 'HOST_UNAVAILABLE',
+          error instanceof NodeHostError
+            ? error.message
+            : '无法准备节点 Host，请检查节点连接与部署状态',
         );
     }
   }

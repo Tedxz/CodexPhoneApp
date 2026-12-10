@@ -855,7 +855,7 @@ export class AppStore {
       const key = JSON.stringify([threadKey, item.id]);
       if (item.delivery === 'unknown' && !this.acknowledgedDeliveryItems.has(key)) {
         this.deliveryUnknownItems.set(key, threadKey);
-      } else if (item.delivery === 'confirmed' || item.delivery === 'failed') {
+      } else if (item.delivery === undefined || item.delivery === 'confirmed' || item.delivery === 'failed') {
         this.deliveryUnknownItems.delete(key);
       }
     }
@@ -1198,9 +1198,8 @@ export class AppStore {
   }
 
   private async probeServer(entry: ServerEntry, version: number): Promise<void> {
-    if (!entry.profile.cookie) { entry.error = '需要配对'; this.servers = this.servers.slice(); return; }
+    if (!entry.profile.cookie) { entry.error = '需要配对'; return; }
     entry.loading = true;
-    this.servers = this.servers.slice();
     const api = new GatewayApi(entry.profile.origin, entry.profile.cookie);
     try {
       let targets: TargetSummary[];
@@ -1231,7 +1230,7 @@ export class AppStore {
         entry.error = '登录已失效，请重新配对';
       }
     } finally {
-      if (version === this.catalogVersion && this.servers.includes(entry)) { entry.loading = false; this.servers = this.servers.slice(); }
+      if (version === this.catalogVersion && this.servers.includes(entry)) { entry.loading = false; }
     }
   }
 
@@ -3003,6 +3002,9 @@ export class AppStore {
     this.threadReadIndex.clear();
     this.threadReadWritable = false;
     this.threadNameUpdates = [];
+    this.renameScope = '';
+    this.renameName = '';
+    this.renameError = '';
     this.notificationBaselines.clear();
     this.threadNameRevision++;
     this.questionDismissals = [];

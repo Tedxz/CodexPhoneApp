@@ -84,6 +84,35 @@ test('uploads reject MIME spoofing, SVG, oversized data and unowned paths', () =
     const [path] = store.attach([saved.id]);
     assert.equal(store.urlForPath(path), saved.url);
     assert.equal(store.get(saved.id)?.attached, true);
+    const removable = store.save(png, 'image/png');
+    const removablePath = store.get(removable.id)!.path;
+    assert.equal(store.urlForPath(removablePath), removable.url);
+    store.remove(removable.id);
+    assert.equal(store.urlForPath(removablePath), undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('AuthStore cache sees cross-instance revocation immediately and prunes expired pairing files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'phone-auth-cache-'));
+  let now = 1000;
+  try {
+    const gateway = new AuthStore(dir, () => now);
+    const cli = new AuthStore(dir, () => now);
+    const stale = gateway.createPairing();
+    assert.ok(stale.token);
+    const active = gateway.createPairing();
+    const paired = gateway.pair(active.token, 'Phone');
+    assert.ok(paired);
+    assert.equal(gateway.authenticate(paired.token)?.id, paired.device.id);
+    // Cross-process revocation must invalidate cached authentication immediately.
+    assert.equal(cli.revoke(paired.device.id), true);
+    assert.equal(gateway.authenticate(paired.token), null);
+    // Expired unconsumed pairing files are pruned when creating new pairings.
+    now += 6 * 60_000;
+    gateway.createPairing();
+    assert.equal(readdirSync(join(dir, 'pairings')).length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

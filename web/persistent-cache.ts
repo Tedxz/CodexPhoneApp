@@ -272,6 +272,50 @@ export class PersistentWorkspaceCache {
   }
 }
 
+interface CacheIndexEntry {
+  scope: string;
+  owner: string;
+  touched: number;
+  bytes: number;
+}
+let scopeIndex: Map<string, CacheIndexEntry> | undefined;
+let writesSinceSync = 0;
+
+function readIndex(store: IDBObjectStore): Promise<Map<string, CacheIndexEntry>> {
+  return new Promise((resolve, reject) => {
+    const index = new Map<string, CacheIndexEntry>();
+    const req = store.openCursor();
+    req.onsuccess = () => {
+      const cursor = req.result;
+      if (!cursor) {
+        resolve(index);
+        return;
+      }
+      const entry = cursor.value as CacheRecord;
+      index.set(entry.scope, {
+        scope: entry.scope,
+        owner: entry.owner,
+        touched: entry.touched,
+        bytes: entry.bytes,
+      });
+      cursor.continue();
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function pruneIndex(store: IDBObjectStore, index: Map<string, CacheIndexEntry>): void {
+  const ordered = [...index.values()].sort((a, b) => b.touched - a.touched);
+  let bytes = 0;
+  ordered.forEach((entry, position) => {
+    bytes += entry.bytes;
+    if (position >= 32 || bytes > 64 * 1024 * 1024) {
+      store.delete(entry.scope);
+      index.delete(entry.scope);
+    }
+  });
+}
+
 let database: Promise<IDBDatabase> | undefined;
 function openDatabase(): Promise<IDBDatabase> {
   if (!database)
@@ -295,22 +339,46 @@ export const browserCacheStorage: CacheStorage = {
   },
   async write(record) {
     const db = await openDatabase();
+    const shouldSync = !scopeIndex || ++writesSinceSync >= 20;
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction('scopes', 'readwrite');
       const store = tx.objectStore('scopes');
       store.put(record);
-      const read = store.getAll();
-      read.onsuccess = () => {
-        const records = (read.result as CacheRecord[]).sort((a, b) => b.touched - a.touched);
-        let bytes = 0;
-        records.forEach((entry, index) => {
-          bytes += entry.bytes;
-          if (index >= 32 || bytes > 64 * 1024 * 1024) store.delete(entry.scope);
+      if (shouldSync) {
+        writesSinceSync = 0;
+        void readIndex(store).then(
+          (index) => {
+            index.set(record.scope, {
+              scope: record.scope,
+              owner: record.owner,
+              touched: record.touched,
+              bytes: record.bytes,
+            });
+            pruneIndex(store, index);
+            scopeIndex = index;
+          },
+          () => {
+            /* Transaction error handler propagates failures. */
+          },
+        );
+      } else {
+        scopeIndex!.set(record.scope, {
+          scope: record.scope,
+          owner: record.owner,
+          touched: record.touched,
+          bytes: record.bytes,
         });
-      };
+        pruneIndex(store, scopeIndex!);
+      }
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
+      tx.onerror = () => {
+        scopeIndex = undefined;
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        scopeIndex = undefined;
+        reject(tx.error);
+      };
     });
   },
   async removeOwner(owner) {
@@ -318,14 +386,26 @@ export const browserCacheStorage: CacheStorage = {
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction('scopes', 'readwrite');
       const store = tx.objectStore('scopes');
-      const request = store.getAll();
-      request.onsuccess = () => {
-        for (const record of request.result as CacheRecord[])
-          if (record.owner === owner) store.delete(record.scope);
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const record = cursor.value as CacheRecord;
+        if (record.owner === owner) {
+          cursor.delete();
+          scopeIndex?.delete(record.scope);
+        }
+        cursor.continue();
       };
       tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error);
+      tx.onerror = () => {
+        scopeIndex = undefined;
+        reject(tx.error);
+      };
+      tx.onabort = () => {
+        scopeIndex = undefined;
+        reject(tx.error);
+      };
     });
   },
 };

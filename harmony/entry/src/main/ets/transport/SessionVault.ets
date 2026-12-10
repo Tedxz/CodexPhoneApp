@@ -214,21 +214,33 @@ export class SessionVault {
         if (found.length < 40) break;
       }
       const profiles: ServerProfile[] = [];
+      const decoder = util.TextDecoder.create('utf-8');
       for (const attributes of all) {
         const alias = attributes.get(asset.Tag.ALIAS);
-        if (!(alias instanceof Uint8Array)) throw new Error('invalid');
+        if (!(alias instanceof Uint8Array)) continue;
         const exact: asset.AssetMap = new Map();
         exact.set(asset.Tag.ALIAS, alias);
         exact.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ALL);
-        const entries = await asset.query(exact);
-        if (entries.length !== 1) throw new Error('invalid');
+        let entries: asset.AssetMap[];
+        try { entries = await asset.query(exact); }
+        catch (caught) {
+          if ((caught as BusinessError).code === 24000002) continue;
+          throw caught as Error;
+        }
+        if (entries.length !== 1) continue;
         const secret = entries[0].get(asset.Tag.SECRET);
-        if (!(secret instanceof Uint8Array)) throw new Error('invalid');
-        const value = JSON.parse(util.TextDecoder.create('utf-8').decodeToString(secret)) as ServerProfile;
-        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(value.id) || normalizeOrigin(value.origin) !== value.origin ||
-          (value.cookie && !isSessionCookie(value.cookie)) || typeof value.name !== 'string') throw new Error('invalid');
-        if (util.TextDecoder.create('utf-8').decodeToString(alias) !== `codex-phone.server.${value.id}`) throw new Error('invalid');
-        profiles.push(new ServerProfile(value.id, value.origin, value.cookie, value.deviceName, value.name, value.lastTargetId, value.updatedAt));
+        if (!(secret instanceof Uint8Array)) continue;
+        try {
+          const value = JSON.parse(decoder.decodeToString(secret)) as ServerProfile;
+          if (!value || typeof value !== 'object' || typeof value.id !== 'string' ||
+            typeof value.origin !== 'string' || typeof value.name !== 'string') continue;
+          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(value.id) || normalizeOrigin(value.origin) !== value.origin ||
+            (value.cookie && !isSessionCookie(value.cookie))) continue;
+          if (decoder.decodeToString(alias) !== `codex-phone.server.${value.id}`) continue;
+          profiles.push(new ServerProfile(value.id, value.origin, value.cookie, value.deviceName, value.name, value.lastTargetId, value.updatedAt));
+        } catch {
+          /* Isolate damaged single server entries so remaining servers stay accessible. */
+        }
       }
       return profiles;
     } catch (caught) {
